@@ -284,6 +284,4 @@ SELECT pg_catalog.setval('public.player_id_seq', 3112, true);
 
 SELECT pg_catalog.setval('public.team_id_seq', 642, true);
 
-SELECT pg_catalog.setval('public.team_player_id_seq', 3719, true);
-
 SELECT pg_catalog.setval('public.tournament_id_seq', 23, true);
