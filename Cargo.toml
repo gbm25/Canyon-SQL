@@ -8,6 +8,8 @@ homepage.workspace = true
 readme.workspace = true
 license.workspace = true
 description.workspace = true
+# `tests/` is its own package: don't pick its files up as this package's tests
+autotests = false
 
 [workspace]
 members = [
