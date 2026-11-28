@@ -1,8 +1,11 @@
 //! Ops applied to a model in memory: the property tests' oracle, and the SQL Server rebuild's source.
 
 use super::diff::{rename_column_in_model, rename_table_in, retarget_references};
-use crate::dialect::{fk_name, pk_name, restated};
-use crate::model::{Compat, Generated, Logical, QualifiedName, SchemaModel, TableDef, compat};
+use crate::dialect::{fk_name, pk_name, renamed_column_uniques, restated, uq_name};
+use crate::model::{
+    Compat, ForeignKey, Generated, Ident, Logical, QualifiedName, SchemaModel, TableDef, UniqueKey,
+    compat, same_columns,
+};
 use crate::op::Op;
 
 /// Applies `ops` in order, the way the databases would. `Err` names the op that failed.
@@ -25,6 +28,34 @@ fn rename_constraints_like_the_dialect(t: &mut TableDef, from: &QualifiedName, t
         if fk.name.as_ref() == Some(&fk_name(from, &fk.columns)) {
             fk.name = Some(fk_name(to, &fk.columns));
         }
+    }
+    for u in &mut t.unique_keys {
+        if u.name.as_ref() == Some(&uq_name(from, &u.columns)) {
+            u.name = Some(uq_name(to, &u.columns));
+        }
+    }
+}
+
+/// The name of `u` in `table`: its own, or the one the dialect gave it.
+fn unique_name(table: &QualifiedName, u: &UniqueKey) -> Ident {
+    u.name.clone().unwrap_or_else(|| uq_name(table, &u.columns))
+}
+
+/// The target of `fk` has a primary key or a UNIQUE on exactly its columns, or on
+/// columns they start (MySQL takes an index's left part). A target the model doesn't
+/// have (another schema) isn't checked.
+fn check_target(m: &SchemaModel, fk: &ForeignKey) -> Result<(), String> {
+    let Some(target) = m.table(&fk.ref_table) else {
+        return Ok(());
+    };
+    let covers = |columns: &[Ident]| {
+        same_columns(columns, &fk.ref_columns) || columns.starts_with(&fk.ref_columns)
+    };
+    let pk = (target.primary_key.as_ref()).is_some_and(|pk| covers(&pk.columns));
+    if pk || target.unique_keys.iter().any(|u| covers(&u.columns)) {
+        Ok(())
+    } else {
+        Err(format!("`{}` has no key on those columns", fk.ref_table))
     }
 }
 
@@ -74,10 +105,46 @@ fn apply_one(m: &mut SchemaModel, op: &Op) -> Result<(), String> {
             }
             m.tables.insert(to.name.clone(), to.clone());
         }
+        // A Canyon name follows the column, as the dialects rename it
         Op::RenameColumn { table, from, to } => {
+            let names = renamed_column_uniques(m.table(table), table, from, to);
             if !rename_column_in_model(m, table, from, to) {
                 return Err("no such column, or the new name is taken".into());
             }
+            if let Some(t) = m.tables.get_mut(table) {
+                for u in &mut t.unique_keys {
+                    if let Some((_, new)) =
+                        names.iter().find(|(old, _)| u.name.as_ref() == Some(old))
+                    {
+                        u.name = Some(new.clone());
+                    }
+                }
+            }
+        }
+        // A foreign key needs a key on its target; no database drops one it uses
+        Op::AddForeignKey { table, key } => {
+            check_target(m, key)?;
+            let t = m.tables.get_mut(table).ok_or("no such table")?;
+            apply_to_table(t, op)?;
+        }
+        Op::DropPrimaryKey { table, .. } | Op::DropUnique { table, .. } => {
+            let t = m.table(table).ok_or("no such table")?;
+            let columns = match op {
+                Op::DropUnique { name, .. } => (t.unique_keys.iter())
+                    .find(|u| unique_name(table, u) == *name)
+                    .map(|u| u.columns.clone()),
+                _ => t.primary_key.as_ref().map(|pk| pk.columns.clone()),
+            };
+            if let Some(columns) = columns
+                && let Some(user) = (m.tables.values()).find(|t| {
+                    (t.foreign_keys.iter())
+                        .any(|fk| fk.ref_table == *table && same_columns(&fk.ref_columns, &columns))
+                })
+            {
+                return Err(format!("a foreign key of `{}` uses the key", user.name));
+            }
+            let t = m.tables.get_mut(table).ok_or("no such table")?;
+            apply_to_table(t, op)?;
         }
         _ => {
             let name = op.table().ok_or("op without a table")?;
@@ -96,7 +163,15 @@ fn apply_to_table(t: &mut TableDef, op: &Op) -> Result<(), String> {
             }
             t.columns.push(column.clone());
         }
+        // SQL Server refuses it, PostgreSQL drops the constraint silently: the plan
+        // drops the uniques first
         Op::DropColumn { column, .. } => {
+            if let Some(u) = t.unique_keys.iter().find(|u| u.columns.contains(column)) {
+                return Err(format!(
+                    "the column is in the UNIQUE `{}`",
+                    unique_name(&t.name, u)
+                ));
+            }
             let before = t.columns.len();
             t.columns.retain(|c| &c.name != column);
             if t.columns.len() == before {
@@ -141,6 +216,25 @@ fn apply_to_table(t: &mut TableDef, op: &Op) -> Result<(), String> {
                 return Err("no such foreign key".into());
             }
         }
+        Op::AddUnique { key, .. } => {
+            let name = unique_name(&t.name, key);
+            if t.unique_keys
+                .iter()
+                .any(|u| unique_name(&t.name, u) == name)
+            {
+                return Err(format!("a UNIQUE named `{name}` exists"));
+            }
+            t.unique_keys.push(key.clone());
+        }
+        Op::DropUnique { name, .. } => {
+            let before = t.unique_keys.len();
+            let table_name = t.name.clone();
+            t.unique_keys
+                .retain(|u| unique_name(&table_name, u) != *name);
+            if t.unique_keys.len() == before {
+                return Err("no such unique".into());
+            }
+        }
         Op::CreateSchema { .. }
         | Op::FillColumn { .. }
         | Op::CreateTable(_)
@@ -155,7 +249,7 @@ fn apply_to_table(t: &mut TableDef, op: &Op) -> Result<(), String> {
 
 /// `result` meets `desired`: same tables (desired in result), same column names, types
 /// compatible (not `Incompatible`), same nullability, same PK columns and identity, same
-/// FKs by structure.
+/// FKs by structure, every desired UNIQUE by columns (others may stay: hand-made ones).
 pub fn satisfies(result: &SchemaModel, desired: &SchemaModel) -> Result<(), String> {
     for want in desired.tables.values() {
         let t = &want.name;
@@ -213,6 +307,11 @@ pub fn satisfies(result: &SchemaModel, desired: &SchemaModel) -> Result<(), Stri
                 want.foreign_keys.len()
             ));
         }
+        for u in &want.unique_keys {
+            if !(have.unique_keys.iter()).any(|h| same_columns(&h.columns, &u.columns)) {
+                return Err(format!("{t}: UNIQUE {:?} missing", u.columns));
+            }
+        }
     }
     Ok(())
 }
@@ -220,7 +319,7 @@ pub fn satisfies(result: &SchemaModel, desired: &SchemaModel) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ColumnDef, PrimaryKey};
+    use crate::model::{ColumnDef, ForeignKey, ForeignKeyExtra, Ident, PrimaryKey, UniqueKey};
     use crate::planning::test_support::{id, q};
     use canyon_core::types::SqlType;
 
@@ -281,6 +380,137 @@ mod tests {
             },
         ];
         assert_eq!(apply_in_memory(&m, &ops).unwrap(), m);
+    }
+
+    fn with_slug_unique(name: Option<&str>) -> SchemaModel {
+        let mut m = base();
+        let t = m.tables.get_mut(&q("child")).unwrap();
+        t.unique_keys.push(UniqueKey {
+            name: name.map(Ident::from_catalog),
+            columns: vec![id("pid")],
+        });
+        m
+    }
+
+    #[test]
+    fn unique_ops() {
+        let key = UniqueKey {
+            name: None,
+            columns: vec![id("pid")],
+        };
+        let add = Op::AddUnique {
+            table: q("child"),
+            key: key.clone(),
+        };
+        let m = apply(&base(), add.clone()).unwrap();
+        assert_eq!(child(&m).unique_keys, [key]);
+        assert!(apply(&m, add).is_err(), "the same name twice");
+        // A unique the dialect named goes by that name
+        let drop = |name: &str| Op::DropUnique {
+            table: q("child"),
+            name: Ident::from_catalog(name),
+        };
+        let m = apply(&m, drop("child_pid_ukey")).unwrap();
+        assert!(child(&m).unique_keys.is_empty());
+        assert!(apply(&m, drop("child_pid_ukey")).is_err());
+        let m = with_slug_unique(Some("hand"));
+        assert!(
+            child(&apply(&m, drop("hand")).unwrap())
+                .unique_keys
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_column_a_unique_uses_cant_be_dropped() {
+        let drop = Op::DropColumn {
+            table: q("child"),
+            column: id("pid"),
+        };
+        assert!(apply(&with_slug_unique(Some("hand")), drop.clone()).is_err());
+        assert!(apply(&base(), drop).is_ok());
+    }
+
+    #[test]
+    fn renames_carry_unique_columns_and_canyon_names() {
+        let mut m = with_slug_unique(Some("child_pid_ukey"));
+        let t = m.tables.get_mut(&q("child")).unwrap();
+        t.unique_keys.push(UniqueKey {
+            name: Some(Ident::from_catalog("hand")),
+            columns: vec![id("id")],
+        });
+        let m = apply_in_memory(
+            &m,
+            &[
+                Op::RenameTable {
+                    from: q("child"),
+                    to: id("kid"),
+                },
+                Op::RenameColumn {
+                    table: q("kid"),
+                    from: id("pid"),
+                    to: id("parent"),
+                },
+            ],
+        )
+        .unwrap();
+        let names: Vec<_> = (m.table(&q("kid")).unwrap().unique_keys.iter())
+            .map(|u| (u.name.clone().unwrap().to_string(), u.columns.clone()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("kid_parent_ukey".to_owned(), vec![id("parent")]),
+                ("hand".to_owned(), vec![id("id")])
+            ]
+        );
+    }
+
+    #[test]
+    fn foreign_keys_need_a_key_and_keep_it() {
+        let fk = |column: &str| Op::AddForeignKey {
+            table: q("child"),
+            key: ForeignKey {
+                name: Some(id("child_x_fkey")),
+                columns: vec![id("id")],
+                ref_table: q("child"),
+                ref_columns: vec![id(column)],
+                extra: ForeignKeyExtra::default(),
+            },
+        };
+        assert!(apply(&base(), fk("pid")).is_err(), "no key on `pid`");
+        assert!(apply(&with_slug_unique(Some("hand")), fk("pid")).is_ok());
+        assert!(apply(&base(), fk("id")).is_ok());
+        // No database drops a key a foreign key uses
+        let drop_pk = Op::DropPrimaryKey {
+            table: q("parent"),
+            name: id("parent_pkey"),
+        };
+        assert!(apply(&base(), drop_pk.clone()).is_err());
+        let m = apply(
+            &base(),
+            Op::DropForeignKey {
+                table: q("child"),
+                name: id("child_pid_fkey"),
+            },
+        )
+        .unwrap();
+        assert!(apply(&m, drop_pk).is_ok());
+        let m = apply(&with_slug_unique(Some("hand")), fk("pid")).unwrap();
+        let drop_unique = Op::DropUnique {
+            table: q("child"),
+            name: Ident::from_catalog("hand"),
+        };
+        assert!(apply(&m, drop_unique).is_err());
+    }
+
+    #[test]
+    fn satisfies_wants_every_declared_unique_and_lets_others_be() {
+        let want = with_slug_unique(None);
+        assert!(satisfies(&base(), &want).is_err());
+        assert!(satisfies(&with_slug_unique(Some("any_name")), &want).is_ok());
+        // A hand-made one the model doesn't declare stays
+        assert!(satisfies(&with_slug_unique(Some("hand")), &base()).is_ok());
     }
 
     #[test]

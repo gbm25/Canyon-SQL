@@ -1,10 +1,10 @@
 use super::macro_tokens::MacroTokens;
-use canyon_core::query::querybuilder::syntax::table_metadata::TableMetadata;
 pub(crate) use canyon_entities::helpers::default_database_table_name_from_entity_name;
+use canyon_entities::table_name::TableName;
 use proc_macro2::{Ident, TokenStream};
 use quote::{ToTokens, quote};
 use std::borrow::Cow;
-use syn::{Attribute, Field, TypeGenerics};
+use syn::{Attribute, TypeGenerics};
 
 #[derive(Copy, Clone)]
 pub(crate) enum CanyonMethodKind {
@@ -33,8 +33,8 @@ pub(crate) fn get_struct_fields_as_column_ref_token_stream(
     skip_primary_key: bool,
     table_schema_data: &str,
 ) -> TokenStream {
-    let table_metadata = TableMetadata::from(table_schema_data);
-    let table_name = table_metadata.name.as_ref();
+    let table_metadata = TableName::parse(table_schema_data);
+    let table_name = table_metadata.name.as_str();
     let struct_fields = if skip_primary_key {
         macro_tokens.get_struct_fields_as_table_column_pairs_skipping_pk(table_name)
     } else {
@@ -47,9 +47,9 @@ pub(crate) fn get_struct_fields_as_table_column_pairs_pk_parsed(
     macro_tokens: &MacroTokens,
     table_schema_data: &str,
 ) -> Vec<TokenStream> {
-    let table_metadata = TableMetadata::from(table_schema_data);
+    let table_metadata = TableName::parse(table_schema_data);
     let struct_fields_without_pk = macro_tokens
-        .get_struct_fields_as_table_column_pairs_skipping_pk(table_metadata.name.as_ref());
+        .get_struct_fields_as_table_column_pairs_skipping_pk(table_metadata.name.as_str());
     get_fields_as_vec_of_column_refs(struct_fields_without_pk)
 }
 
@@ -95,23 +95,11 @@ pub fn compute_crud_ops_mapping_target_type_with_generics(
     }
 }
 
-pub fn field_has_target_attribute(field: &Field, target_attribute: &str) -> bool {
-    field.attrs.iter().any(|attr| {
-        attr.path()
-            .segments
-            .first()
-            .map(|segment| segment.ident == target_attribute)
-            .unwrap_or(false)
-    })
-}
-
 /// If the `canyon_entity` macro has valid attributes attached, and those attrs are the
 /// user's desired `table_name` and/or the `schema_name`, this method returns its
 /// correct form to be wired as the table name that the CRUD methods requires for generate
 /// the queries
-pub fn table_schema_parser<'a>(
-    macro_data: &MacroTokens<'_>,
-) -> Result<TableMetadata<'a>, TokenStream> {
+pub fn table_schema_parser(macro_data: &MacroTokens<'_>) -> Result<TableName, TokenStream> {
     let mut table_name: Option<Cow<'_, str>> = None;
     let mut schema: Option<Cow<'_, str>> = None;
 
@@ -121,20 +109,20 @@ pub fn table_schema_parser<'a>(
         }
     }
 
-    let mut table_meta = TableMetadata::default();
+    let mut table_meta = TableName::default();
     if let Some(schema_) = schema {
-        table_meta.schema(schema_);
+        table_meta.schema = Some(schema_.into_owned());
     }
 
     if let Some(t_name) = table_name {
-        table_meta.table_name(t_name);
+        table_meta.name = t_name.into_owned();
     } else {
         let target_type = if let Some(mapper_ty) = macro_data.retrieve_mapping_target_type() {
             mapper_ty.to_string()
         } else {
             macro_data.ty.to_string()
         };
-        table_meta.table_name(default_database_table_name_from_entity_name(&target_type));
+        table_meta.name = default_database_table_name_from_entity_name(&target_type);
     }
 
     Ok(table_meta)
@@ -161,11 +149,11 @@ fn parse_canyon_entity_attr(
     Ok(())
 }
 
-mod __impl {
+pub(crate) mod __impl {
     use proc_macro2::TokenStream;
     use syn::{Attribute, Expr, Lit, Meta, MetaNameValue, Token, punctuated::Punctuated};
 
-    pub(super) fn is_canyon_entity_attr(attr: &Attribute) -> bool {
+    pub(crate) fn is_canyon_entity_attr(attr: &Attribute) -> bool {
         attr.path()
             .segments
             .last()
@@ -228,7 +216,7 @@ mod __impl {
 #[cfg(test)]
 mod tests_for_parse_struct_field_attributes {
     use super::*;
-    use syn::{ItemStruct, parse_str};
+    use syn::parse_str;
 
     #[test]
     fn generated_column_refs_use_the_physical_table_without_the_schema() {
@@ -268,26 +256,6 @@ mod tests_for_parse_struct_field_attributes {
             update_columns,
             vec!["canyon_sql::query::ColumnRef::new(\"tournament_entries\",\"details_id\")"]
         );
-    }
-
-    #[test]
-    fn detects_target_attribute_correctly() {
-        let input = r#"
-            struct Test {
-                #[my_attr]
-                field1: String,
-                field2: i32,
-            }
-        "#;
-
-        // Parse the struct
-        let item: ItemStruct = parse_str(input).expect("Failed to parse struct");
-        let fields: Vec<_> = item.fields.iter().collect();
-
-        // Check the field with #[my_attr]
-        assert!(field_has_target_attribute(fields[0], "my_attr"));
-        // Check the field without the attribute
-        assert!(!field_has_target_attribute(fields[1], "my_attr"));
     }
 
     #[test]

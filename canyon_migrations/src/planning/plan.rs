@@ -1,13 +1,13 @@
 //! Changes + precheck results + decisions to an ordered plan, or every conflict.
 
-use super::conflict::{Conflict, Info, Warning, push_new};
+use super::conflict::{Conflict, Info, NotRestorable, Warning, push_new};
 use super::decisions::Decisions;
-use super::diff::{Change, DiffOutput, Precheck, Risk, name_in_db};
+use super::diff::{Change, DiffOutput, Precheck, Risk, name_in_db, unique_name_after_renames};
 use super::simulate::apply_in_memory;
 use crate::dialect::{DdlDialect, fk_name, pk_name};
 use crate::model::{
     ColumnDef, ForeignKey, Generated, Ident, Length, Logical, PrimaryKey, QualifiedName,
-    SchemaModel,
+    SchemaModel, TableDef, UniqueKey, same_columns,
 };
 use crate::op::{ConfirmKey, Op, Param, rebuild_description};
 use canyon_core::types::SqlType;
@@ -46,9 +46,9 @@ impl PrecheckResults {
 /// 3. create tables
 /// 4. add columns, fill NULLs
 /// 5. drop identities
-/// 6. drop primary keys
+/// 6. drop primary keys and UNIQUE constraints
 /// 7. change types and nullability
-/// 8. add primary keys
+/// 8. add primary keys and UNIQUE constraints
 /// 9. add identities, rebuild tables (SQL Server)
 /// 10. drop columns and tables
 /// 11. add foreign keys
@@ -60,9 +60,9 @@ pub fn phase(op: &Op) -> u8 {
         Op::CreateTable(_) => 3,
         Op::AddColumn { .. } | Op::FillColumn { .. } => 4,
         Op::DropIdentity { .. } => 5,
-        Op::DropPrimaryKey { .. } => 6,
+        Op::DropPrimaryKey { .. } | Op::DropUnique { .. } => 6,
         Op::AlterColumnType { .. } | Op::SetNotNull { .. } | Op::DropNotNull { .. } => 7,
-        Op::AddPrimaryKey { .. } => 8,
+        Op::AddPrimaryKey { .. } | Op::AddUnique { .. } => 8,
         Op::AddIdentity { .. } | Op::RebuildTable { .. } => 9,
         Op::DropColumn { .. } | Op::DropTable(_) => 10,
         Op::AddForeignKey { .. } => 11,
@@ -102,6 +102,7 @@ pub fn finalize<D: DdlDialect>(
         actual,
         old_names,
         conflicts: from_diff,
+        managed,
     } = diff;
     push_new(&mut conflicts, from_diff);
     let names = Names {
@@ -119,22 +120,37 @@ pub fn finalize<D: DdlDialect>(
         filled: BTreeSet::new(),
         rows: BTreeMap::new(),
         blocked: Ops::new(),
+        taken: Vec::new(),
     };
     for change in changes {
         planner.change::<D>(change, &mut ops);
     }
-    planner.repeated_fill(&ops);
+    planner.repeated_fill::<D>(&ops);
     let blocked = planner.blocked;
+    let taken = planner.taken;
 
-    add_key_dependents::<D>(&after_renames, names, &mut ops);
+    let keys = Keys {
+        model: &after_renames,
+        names,
+        managed: &managed,
+    };
+    add_key_dependents::<D>(keys, &mut ops, &mut conflicts);
+    // With the dependents in: a drop they make valid may be what frees a name
+    let taken = names_taken(&actual, &ops, taken);
+    push_new(&mut conflicts, taken);
     // An op held back by a conflict (a key with duplicates) can leave a rebuild without
     // what it needs: only a bug when nothing else stops the plan
-    if let Err(detail) = substitute_rebuilds::<D>(names, &mut ops)
+    let mut lost = Vec::new();
+    if let Err(detail) = substitute_rebuilds::<D>(keys, &mut ops, &mut lost)
         && conflicts.is_empty()
+        && lost.is_empty()
     {
         conflicts.push(Conflict::Internal(detail));
     }
+    push_new(&mut conflicts, lost);
     generated_conflicts::<D>(&after_renames, &ops, &blocked, &mut conflicts);
+    let not_restorable = not_restorable(keys, &ops);
+    push_new(&mut conflicts, not_restorable);
 
     if !conflicts.is_empty() {
         return Err(conflicts);
@@ -176,6 +192,8 @@ struct Decide<'a> {
     /// Ops held back until the user decides. Their generated-column conflicts are still
     /// reported, so one round shows every hard conflict.
     blocked: Ops,
+    /// New UNIQUE names the database has already: (the op's phase, schema, name, table).
+    taken: Vec<(u8, Option<Ident>, Ident, QualifiedName)>,
 }
 
 impl Decide<'_> {
@@ -217,11 +235,24 @@ impl Decide<'_> {
                         estimated_rows: found,
                     }
                 }
-                (Precheck::RowCount(_), Op::AddPrimaryKey { table, .. }) => {
+                (
+                    Precheck::RowCount(_),
+                    Op::AddPrimaryKey { table, .. } | Op::AddUnique { table, .. },
+                ) => {
                     self.rows.insert(table.clone(), found);
                     continue;
                 }
                 _ if found == 0 => continue,
+                // Decided once every op is known: the plan may free the name first
+                (Precheck::NameTaken { schema, name, .. }, Op::AddUnique { table, .. })
+                | (
+                    Precheck::NameTaken { schema, name, .. },
+                    Op::CreateTable(TableDef { name: table, .. }),
+                ) => {
+                    self.taken
+                        .push((phase(&op), schema.clone(), name.clone(), table.clone()));
+                    continue;
+                }
                 (Precheck::TableHasRows(_), Op::AddColumn { table, column }) => {
                     keep = false;
                     let missing = || Conflict::NotNullOnTableWithRows {
@@ -322,6 +353,13 @@ impl Decide<'_> {
                         columns: key.columns.clone(),
                     }
                 }
+                (Precheck::UniqueDuplicates { .. }, Op::AddUnique { table, key }) => {
+                    keep = false;
+                    Conflict::DuplicateUniqueValues {
+                        table: table.clone(),
+                        columns: key.columns.clone(),
+                    }
+                }
                 _ => {
                     keep = false;
                     unexpected(p, &op)
@@ -371,23 +409,55 @@ impl Decide<'_> {
 
     /// A fill writes one value on every row it touches, so a new key with any filled
     /// column can repeat as soon as there are two rows (the `Duplicates` precheck ran on
-    /// the rows before the fill). One row is fine; a key without a `RowCount` counts as
-    /// many rows.
-    fn repeated_fill(&mut self, ops: &Ops) {
+    /// the rows before the fill). So does a new nullable column in a UNIQUE where NULLs
+    /// collide (SQL Server): NULL on every row. One row is fine; a key without a
+    /// `RowCount` counts as many rows. A fill into a column that has a UNIQUE already
+    /// is refused outright: Canyon doesn't count the empty rows.
+    fn repeated_fill<D: DdlDialect>(&mut self, ops: &Ops) {
+        let many = |table: &QualifiedName| self.rows.get(table).is_none_or(|&n| n > 1);
+        let filled =
+            |table: &QualifiedName, c: &Ident| self.filled.contains(&(table.clone(), c.clone()));
+        let all_null = |table: &QualifiedName, c: &Ident| {
+            !D::UNIQUE_NULLS_DISTINCT
+                && !filled(table, c)
+                && has(
+                    ops,
+                    |op| matches!(op, Op::AddColumn { table: t, column } if t == table && column.name == *c && column.nullable),
+                )
+        };
         let found = ops.iter().filter_map(|(op, _)| match op {
             Op::AddPrimaryKey { table, key }
-                if self.rows.get(table).is_none_or(|&n| n > 1)
-                    && (key.columns.iter())
-                        .any(|c| self.filled.contains(&(table.clone(), c.clone()))) =>
+                if many(table) && key.columns.iter().any(|c| filled(table, c)) =>
             {
                 Some(Conflict::DuplicateKeyValues {
                     table: table.clone(),
                     columns: key.columns.clone(),
                 })
             }
+            Op::AddUnique { table, key }
+                if many(table)
+                    && (key.columns.iter()).any(|c| filled(table, c) || all_null(table, c)) =>
+            {
+                Some(Conflict::DuplicateUniqueValues {
+                    table: table.clone(),
+                    columns: key.columns.clone(),
+                })
+            }
             _ => None,
         });
-        push_new(self.conflicts, found.collect::<Vec<_>>());
+        let mut found: Vec<Conflict> = found.collect();
+        // The fill runs in phase 4, while the UNIQUEs the column has are still there
+        for (table, column) in &self.filled {
+            let unique = (self.after_renames.table(table))
+                .is_some_and(|t| t.unique_keys.iter().any(|u| u.columns.contains(column)));
+            if unique {
+                found.push(Conflict::FillBreaksUnique {
+                    table: table.clone(),
+                    column: column.clone(),
+                });
+            }
+        }
+        push_new(self.conflicts, found);
     }
 }
 
@@ -517,11 +587,21 @@ fn has(ops: &Ops, f: impl Fn(&Op) -> bool) -> bool {
     ops.iter().any(|(op, _)| f(op))
 }
 
+/// What the key checks look at: the model after the renames (real names), the names
+/// in the database now, and the tables with an entity.
+#[derive(Clone, Copy)]
+struct Keys<'a> {
+    model: &'a SchemaModel,
+    names: Names<'a>,
+    managed: &'a BTreeSet<QualifiedName>,
+}
+
 /// Step 2. FK sides must keep equal types while they change (MySQL), MySQL won't add or
 /// drop an identity on a column an FK uses, SQL Server refuses `ALTER COLUMN` on a key
 /// column, and no database drops a key an FK uses: drop those keys first and add them
-/// back after.
-fn add_key_dependents<D: DdlDialect>(model: &SchemaModel, names: Names<'_>, ops: &mut Ops) {
+/// back after. A key whose drop a foreign key that stays would block is a conflict.
+fn add_key_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut Vec<Conflict>) {
+    let (model, names) = (k.model, k.names);
     // The bool is a type change (not an identity one)
     let changed: Vec<(QualifiedName, Ident, bool)> = (ops.iter())
         .filter_map(|(op, _)| match op {
@@ -585,6 +665,11 @@ fn add_key_dependents<D: DdlDialect>(model: &SchemaModel, names: Names<'_>, ops:
         }
     }
 
+    if D::KEY_COLUMNS_BLOCK_TYPE_CHANGE {
+        cycle_altered_uniques(model, names, ops);
+    }
+    unique_dependents::<D>(k, ops, conflicts);
+
     // Keys pointing at a primary key that is dropped go in phase 1, before the drop
     let dropped: Vec<QualifiedName> = (ops.iter())
         .filter_map(|(op, _)| match op {
@@ -598,13 +683,240 @@ fn add_key_dependents<D: DdlDialect>(model: &SchemaModel, names: Names<'_>, ops:
         };
         for t in model.tables.values() {
             for fk in &t.foreign_keys {
-                if fk.ref_table == *table && fk.ref_columns.iter().all(|c| pk.columns.contains(c)) {
-                    let name = fk_ident(names, &t.name, fk);
-                    names.cycle_fk(&t.name, name, fk, ops);
+                if fk.ref_table != *table || !fk.ref_columns.iter().all(|c| pk.columns.contains(c))
+                {
+                    continue;
                 }
+                let name = fk_ident(names, &t.name, fk);
+                let conflict = || Conflict::KeyReferenced {
+                    table: table.clone(),
+                    columns: fk.ref_columns.clone(),
+                    referenced_by: t.name.clone(),
+                };
+                if k.blocks(ops, conflicts, t, &name, fk, conflict) {
+                    continue;
+                }
+                names.cycle_fk(&t.name, name, fk, ops);
             }
         }
     }
+}
+
+impl Keys<'_> {
+    /// `fk` (named `name` in the database now) of `t` stays after the plan, and no key
+    /// on exactly the columns it points at is left once the plan ran: adding it back
+    /// would fail. MySQL 8.4+ refuses one on the left part of a key too (6125), so only
+    /// a whole key counts. A table with an entity is left to validation, which already
+    /// says what to do; a table without one gets `conflict`. `true`: don't cycle it.
+    fn blocks(
+        &self,
+        ops: &Ops,
+        conflicts: &mut Vec<Conflict>,
+        t: &TableDef,
+        name: &Ident,
+        fk: &ForeignKey,
+        conflict: impl FnOnce() -> Conflict,
+    ) -> bool {
+        if !stays(self.names, ops, &t.name, name, fk)
+            || key_after(self.model, self.names, ops, &fk.ref_table, &fk.ref_columns)
+        {
+            return false;
+        }
+        if !self.managed.contains(&t.name) {
+            push_new(conflicts, [conflict()]);
+        }
+        true
+    }
+}
+
+/// The name a UNIQUE of `model` (`after_renames`, real names) has once the renames ran.
+fn unique_name(names: Names<'_>, table: &QualifiedName, u: &UniqueKey) -> Ident {
+    unique_name_after_renames(names.actual, &names.old_table(table), table, u)
+}
+
+fn drops_unique(ops: &Ops, table: &QualifiedName, name: &Ident) -> bool {
+    has(
+        ops,
+        |op| matches!(op, Op::DropUnique { table: t, name: n } if t == table && n == name),
+    )
+}
+
+/// SQL Server refuses `ALTER COLUMN` on a column a UNIQUE uses, for its type and for
+/// its nullability: the UNIQUE goes in phase 6 and comes back, same name, in phase 8.
+fn cycle_altered_uniques(model: &SchemaModel, names: Names<'_>, ops: &mut Ops) {
+    let altered: Vec<(QualifiedName, Ident)> = (ops.iter())
+        .filter_map(|(op, _)| match op {
+            Op::AlterColumnType { table, column } => Some((table.clone(), column.name.clone())),
+            Op::SetNotNull { table, column } | Op::DropNotNull { table, column } => {
+                Some((table.clone(), column.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    for (table, column) in &altered {
+        let Some(t) = model.table(table) else {
+            continue;
+        };
+        for u in t.unique_keys.iter().filter(|u| u.columns.contains(column)) {
+            let name = unique_name(names, table, u);
+            if drops_unique(ops, table, &name) {
+                continue;
+            }
+            ops.push((
+                Op::DropUnique {
+                    table: table.clone(),
+                    name: name.clone(),
+                },
+                Risk::Safe,
+            ));
+            ops.push((
+                Op::AddUnique {
+                    table: table.clone(),
+                    key: UniqueKey {
+                        name: Some(name),
+                        columns: u.columns.clone(),
+                    },
+                },
+                Risk::Safe,
+            ));
+        }
+    }
+}
+
+/// A dropped UNIQUE takes along the foreign keys that use it, dropped in phase 1 and
+/// added back in 11: the ones pointing at it (no database drops a key a foreign key
+/// uses) and, where it may be their index (MySQL), the ones on its columns. A key
+/// pointing at it that stays needs another key on those columns after the plan, or
+/// the plan stops here: adding it back would fail.
+fn unique_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut Vec<Conflict>) {
+    let (model, names) = (k.model, k.names);
+    let dropped: Vec<(QualifiedName, UniqueKey)> = (ops.iter())
+        .filter_map(|(op, _)| match op {
+            Op::DropUnique { table, name } => {
+                let u = (model.table(table)?.unique_keys.iter())
+                    .find(|u| unique_name(names, table, u) == *name)?;
+                Some((table.clone(), u.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    for (table, u) in &dropped {
+        for t in model.tables.values() {
+            for fk in &t.foreign_keys {
+                // MySQL lets a key point at the left part of an index
+                let prefix = D::FK_MAY_REFERENCE_INDEX_PREFIX
+                    && fk.ref_columns.len() < u.columns.len()
+                    && u.columns.starts_with(&fk.ref_columns);
+                let to_it =
+                    fk.ref_table == *table && (same_columns(&fk.ref_columns, &u.columns) || prefix);
+                let on_it = D::UNIQUE_MAY_BACK_FOREIGN_KEYS
+                    && t.name == *table
+                    && fk.columns.iter().any(|c| u.columns.contains(c));
+                if !to_it && !on_it {
+                    continue;
+                }
+                let name = fk_ident(names, &t.name, fk);
+                let conflict = || Conflict::UniqueReferenced {
+                    table: table.clone(),
+                    columns: u.columns.clone(),
+                    referenced_by: t.name.clone(),
+                };
+                if to_it && k.blocks(ops, conflicts, t, &name, fk, conflict) {
+                    continue;
+                }
+                names.cycle_fk(&t.name, name, fk, ops);
+            }
+        }
+    }
+}
+
+/// The foreign key `name` of `t` is still there after the plan: not dropped, or added back.
+fn stays(names: Names<'_>, ops: &Ops, t: &QualifiedName, name: &Ident, fk: &ForeignKey) -> bool {
+    let old_t = names.old_table(t);
+    let dropped = has(
+        ops,
+        |op| matches!(op, Op::DropForeignKey { table, name: n } if *table == old_t && n == name),
+    );
+    let added = has(ops, |op| {
+        matches!(op, Op::AddForeignKey { table, key } if table == t
+            && key.columns == fk.columns && key.ref_table == fk.ref_table && key.ref_columns == fk.ref_columns)
+    });
+    !dropped || added
+}
+
+/// `table` has a primary key or a UNIQUE on exactly `columns` once the plan ran.
+fn key_after(
+    model: &SchemaModel,
+    names: Names<'_>,
+    ops: &Ops,
+    table: &QualifiedName,
+    columns: &[Ident],
+) -> bool {
+    let on = |key: &[Ident]| same_columns(key, columns);
+    let t = model.table(table);
+    let pk_now = (t.and_then(|t| t.primary_key.as_ref())).is_some_and(|pk| on(&pk.columns))
+        && !has(
+            ops,
+            |op| matches!(op, Op::DropPrimaryKey { table: x, .. } if x == table),
+        );
+    let unique_now = t.is_some_and(|t| {
+        (t.unique_keys.iter())
+            .any(|u| on(&u.columns) && !drops_unique(ops, table, &unique_name(names, table, u)))
+    });
+    let added = has(ops, |op| match op {
+        Op::AddPrimaryKey { table: x, key } => x == table && on(&key.columns),
+        Op::AddUnique { table: x, key } => x == table && on(&key.columns),
+        _ => false,
+    });
+    pk_now || unique_now || added
+}
+
+/// The new UNIQUE names (`taken`: phase of the op, schema, name, table) the database has
+/// already. Fine only when the name is a key of the model that the ops before the new
+/// one free (dropped, or renamed away); anything else is `UniqueNameTaken`.
+fn names_taken(
+    actual: &SchemaModel,
+    ops: &Ops,
+    taken: Vec<(u8, Option<Ident>, Ident, QualifiedName)>,
+) -> Vec<Conflict> {
+    let has_name = |m: &SchemaModel, schema: &Option<Ident>, name: &Ident| {
+        (m.tables.values())
+            .filter(|t| t.name.schema == *schema)
+            .any(|t| {
+                let pk = (t.primary_key.as_ref())
+                    .is_some_and(|pk| pk.name.clone().unwrap_or_else(|| pk_name(&t.name)) == *name);
+                let fk = (t.foreign_keys.iter()).any(|fk| {
+                    fk.name
+                        .clone()
+                        .unwrap_or_else(|| fk_name(&t.name, &fk.columns))
+                        == *name
+                });
+                let unique = (t.unique_keys.iter()).any(|u| {
+                    u.name
+                        .clone()
+                        .unwrap_or_else(|| crate::dialect::uq_name(&t.name, &u.columns))
+                        == *name
+                });
+                pk || fk || unique
+            })
+    };
+    let mut sorted: Vec<&Op> = ops.iter().map(|(op, _)| op).collect();
+    sorted.sort_by(|a, b| order(a).cmp(&order(b)));
+    taken
+        .into_iter()
+        .filter(|(at, schema, name, _)| {
+            if !has_name(actual, schema, name) {
+                return true;
+            }
+            let before: Vec<Op> = (sorted.iter())
+                .filter(|op| phase(op) < *at)
+                .map(|op| (*op).clone())
+                .collect();
+            let freed = apply_in_memory(actual, &before).is_ok_and(|m| !has_name(&m, schema, name));
+            !freed
+        })
+        .map(|(_, _, name, table)| Conflict::UniqueNameTaken { table, name })
+        .collect()
 }
 
 /// A key's name in the database now. `after_renames` keeps the real names.
@@ -614,10 +926,72 @@ fn fk_ident(names: Names<'_>, t: &QualifiedName, fk: &ForeignKey) -> Ident {
         .unwrap_or_else(|| fk_name(&names.old_table(t), &fk.columns))
 }
 
+/// Step 4: a foreign key the plan drops and adds back (a cycle: what it uses changes)
+/// has to come back as it was. Canyon doesn't write its options, can't touch a table it
+/// may not alter, and can't change the columns of a table without an entity to follow a
+/// type change of what they point at. Any of those stops the plan before it runs: on
+/// MySQL a failed add would leave the key dropped.
+fn not_restorable(k: Keys<'_>, ops: &Ops) -> Vec<Conflict> {
+    let mut found = Vec::new();
+    for (op, _) in ops {
+        let Op::AddForeignKey { table, key } = op else {
+            continue;
+        };
+        let conflict = |reason| Conflict::ForeignKeyNotRestorable {
+            table: table.clone(),
+            name: (key.name.clone()).unwrap_or_else(|| fk_name(table, &key.columns)),
+            reason,
+        };
+        let managed = k.managed.contains(table);
+        // Without the right to alter the table nothing else about the key matters
+        if key.extra.no_alter {
+            found.push(conflict(NotRestorable::NoAlter));
+        } else if let Some(options) = &key.extra.options {
+            found.push(conflict(NotRestorable::Options {
+                options: options.clone(),
+                managed,
+            }));
+        }
+        if managed {
+            continue;
+        }
+        let Some(t) = k.model.table(table) else {
+            continue;
+        };
+        for (column, target_column) in key.columns.iter().zip(&key.ref_columns) {
+            let new_type = ops.iter().find_map(|(op, _)| match op {
+                Op::AlterColumnType {
+                    table: x,
+                    column: c,
+                } if *x == key.ref_table && c.name == *target_column => Some(&c.ty),
+                _ => None,
+            });
+            let own = t.column(column.as_str()).map(|c| &c.ty);
+            if let (Some(new_type), Some(own)) = (new_type, own)
+                && new_type != own
+            {
+                found.push(conflict(NotRestorable::TypeChange {
+                    column: column.clone(),
+                    target: key.ref_table.clone(),
+                    target_column: target_column.clone(),
+                }));
+            }
+        }
+    }
+    found
+}
+
 /// Step 3: ops the dialect can only do by rebuilding (SQL Server identity) become one
 /// `RebuildTable` per table, from the table as it is after phase 8. Every FK on it or
-/// pointing at it is dropped before and added back after.
-fn substitute_rebuilds<D: DdlDialect>(names: Names<'_>, ops: &mut Ops) -> Result<(), String> {
+/// pointing at it is dropped before and added back after. The rebuild brings back the
+/// primary key and the UNIQUE constraints only: a key pointing at columns the catalog
+/// shows no key on (a unique index) can't be added back, and goes to `lost`.
+fn substitute_rebuilds<D: DdlDialect>(
+    k: Keys<'_>,
+    ops: &mut Ops,
+    lost: &mut Vec<Conflict>,
+) -> Result<(), String> {
+    let names = k.names;
     let (removed, kept): (Ops, Ops) = ops.drain(..).partition(|(op, _)| D::needs_rebuild(op));
     *ops = kept;
     let mut tables: Vec<QualifiedName> = removed
@@ -637,6 +1011,12 @@ fn substitute_rebuilds<D: DdlDialect>(names: Names<'_>, ops: &mut Ops) -> Result
     let early: Vec<Op> = early.into_iter().cloned().collect();
     // From the database as it is: `after_renames` would apply the renames twice
     let state = apply_in_memory(names.actual, &early)?;
+    // The database's keys under the names after the renames, before any key changes
+    let renamed: Vec<Op> = (early.iter())
+        .filter(|op| phase(op) <= 2)
+        .cloned()
+        .collect();
+    let renamed = apply_in_memory(names.actual, &renamed)?;
     // The first table that can't be rebuilt; the others still are, for the conflicts
     let mut failed = None;
     for name in tables {
@@ -644,6 +1024,30 @@ fn substitute_rebuilds<D: DdlDialect>(names: Names<'_>, ops: &mut Ops) -> Result
             failed.get_or_insert_with(|| format!("table `{name}` is gone before its rebuild"));
             continue;
         };
+        // A key pointing at columns the catalog shows no key on uses a unique index
+        let keyed = |t: Option<&TableDef>, columns: &[Ident]| {
+            t.is_some_and(|t| {
+                (t.primary_key.as_ref()).is_some_and(|pk| same_columns(&pk.columns, columns))
+                    || (t.unique_keys.iter()).any(|u| same_columns(&u.columns, columns))
+            })
+        };
+        // Every key still there after the plan, the ones cycled before this one too
+        let pointing = (k.model.tables.values())
+            .flat_map(|t| t.foreign_keys.iter().map(move |fk| (&t.name, fk)))
+            .filter(|(t, fk)| {
+                fk.ref_table == name
+                    && stays(names, ops, t, &fk_ident(names, t, fk), fk)
+                    && !keyed(Some(&from), &fk.ref_columns)
+                    && !keyed(renamed.table(&name), &fk.ref_columns)
+            });
+        let found: Vec<Conflict> = pointing
+            .map(|(t, fk)| Conflict::RebuildLosesKey {
+                table: name.clone(),
+                columns: fk.ref_columns.clone(),
+                referenced_by: t.clone(),
+            })
+            .collect();
+        push_new(lost, found);
         for t in state.tables.values() {
             for fk in &t.foreign_keys {
                 if fk.ref_table == name || t.name == name {
@@ -787,6 +1191,7 @@ mod tests {
     use crate::planning::diff::{KeyValue, diff};
     use crate::planning::rename::{Previous, Renames};
     use crate::planning::test_support::{id, introspected, q};
+    use crate::planning::{ModelIssue, NotRestorable};
     use canyon_core::query::querybuilder::syntax::dialect::{MsSql, MySql, PgDialect};
     use canyon_core::types::SqlType::{self, *};
 
@@ -893,6 +1298,884 @@ mod tests {
             .collect()
     }
 
+    // --- UNIQUE constraints ---
+
+    fn details(unique: bool) -> TableDef {
+        let b = TableDef::builder("Details", "details")
+            .column("id", Int, false)
+            .primary_key(None)
+            .column("code", BigInt, false);
+        if unique { b.unique() } else { b }.build().unwrap()
+    }
+    fn entries() -> TableDef {
+        TableDef::builder("Entry", "entries")
+            .column("id", Int, false)
+            .primary_key(None)
+            .column("details_code", BigInt, true)
+            .foreign_key("details", "code")
+            .build()
+            .unwrap()
+    }
+    fn hand_unique(mut t: TableDef, name: &str, cols: &[&str]) -> TableDef {
+        t.unique_keys.push(UniqueKey {
+            name: Some(Ident::from_catalog(name)),
+            columns: cols.iter().map(|c| id(c)).collect(),
+        });
+        t
+    }
+
+    #[test]
+    fn unique_ops_run_with_the_primary_keys() {
+        let t = q("t");
+        let drop = Op::DropUnique {
+            table: t.clone(),
+            name: id("t_c_ukey"),
+        };
+        let add = Op::AddUnique {
+            table: t,
+            key: UniqueKey {
+                name: None,
+                columns: vec![id("c")],
+            },
+        };
+        assert_eq!((phase(&drop), phase(&add)), (6, 8));
+    }
+
+    #[test]
+    fn a_dropped_unique_takes_the_foreign_keys_to_it_along() {
+        // Another UNIQUE on `code` stays: the key goes back on it
+        let have = models(vec![
+            hand_unique(introspected(details(true)), "details_code_hand", &["code"]),
+            introspected(entries()),
+        ]);
+        let want = models(vec![details(false), entries()]);
+        for plan in [ok::<PgDialect>(&want, &have), ok::<MsSql>(&want, &have)] {
+            assert_eq!(
+                lines(&plan),
+                [
+                    "1 drop foreign key entries_details_code_fkey of entries",
+                    "6 drop unique constraint details_code_ukey of details",
+                    "11 add foreign key entries (details_code) to details",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_unique_a_foreign_key_still_needs_is_a_conflict() {
+        // `entries` has no entity: its key stays, and nothing else holds `code` unique
+        let have = models(vec![introspected(details(true)), introspected(entries())]);
+        let want = models(vec![details(false)]);
+        let err = run::<PgDialect>(
+            &want,
+            &have,
+            &PrecheckResults::default(),
+            &Decisions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            [Conflict::UniqueReferenced {
+                table: q("details"),
+                columns: vec![id("code")],
+                referenced_by: q("entries"),
+            }]
+        );
+    }
+
+    #[test]
+    fn mysql_also_drops_the_foreign_keys_on_the_unique_columns() {
+        // MySQL may use the unique index as the foreign key's own index (error 1553)
+        let child = |unique: bool| {
+            let b = TableDef::builder("C", "c")
+                .column("id", Int, false)
+                .primary_key(None)
+                .column("p", Int, false);
+            let b = if unique { b.unique() } else { b };
+            b.foreign_key("details", "id").build().unwrap()
+        };
+        let have = models(vec![
+            introspected(details(false)),
+            introspected(child(true)),
+        ]);
+        let want = models(vec![details(false), child(false)]);
+        assert_eq!(
+            lines(&ok::<MySql>(&want, &have)),
+            [
+                "1 drop foreign key c_p_fkey of c",
+                "6 drop unique constraint c_p_ukey of c",
+                "11 add foreign key c (p) to details",
+            ]
+        );
+        assert_eq!(
+            lines(&ok::<PgDialect>(&want, &have)),
+            ["6 drop unique constraint c_p_ukey of c"]
+        );
+    }
+
+    #[test]
+    fn sql_server_drops_and_adds_back_a_unique_around_a_column_change() {
+        // A type change on Canyon's unique, NOT NULL on a hand-made one
+        let t = |code: SqlType, nick_null: bool| {
+            let t = TableDef::builder("T", "t")
+                .column("id", Int, false)
+                .primary_key(None)
+                .column("code", code, false)
+                .unique()
+                .column("nick", Text { max_len: Some(50) }, nick_null)
+                .build()
+                .unwrap();
+            hand_unique(t, "UQ__t__1A2B3C4D", &["nick"])
+        };
+        let have = models(vec![introspected(t(Int, true))]);
+        let mut want = t(BigInt, false);
+        want.unique_keys.pop();
+        let want = models(vec![want]);
+        let plan = ok::<MsSql>(&want, &have);
+        let mut found = lines(&plan);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "6 drop unique constraint UQ__t__1A2B3C4D of t",
+                "6 drop unique constraint t_code_ukey of t",
+                "7 change type of t.code to bigint",
+                "7 make t.nick NOT NULL",
+                "8 add unique constraint to t (code)",
+                "8 add unique constraint to t (nick)",
+            ]
+        );
+        // Added back under the names they had
+        let names: Vec<_> = (plan.ops.iter())
+            .filter_map(|p| match &p.op {
+                Op::AddUnique { key, .. } => key.name.as_ref().map(ToString::to_string),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names.len(), 2);
+        assert!(
+            names.contains(&"t_code_ukey".to_owned())
+                && names.contains(&"UQ__t__1A2B3C4D".to_owned())
+        );
+        // PostgreSQL and MySQL keep the unique through both
+        for plan in [ok::<PgDialect>(&want, &have), ok::<MySql>(&want, &have)] {
+            assert_eq!(
+                lines(&plan),
+                [
+                    "7 change type of t.code to bigint",
+                    "7 make t.nick NOT NULL"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn rows_sharing_a_value_block_a_new_unique() {
+        let want = models(vec![details(true)]);
+        let have = models(vec![introspected(details(false))]);
+        let dup = Precheck::UniqueDuplicates {
+            table: q("details"),
+            columns: vec![id("code")],
+        };
+        let err = run::<PgDialect>(&want, &have, &results(&[(dup, 1)]), &Decisions::default())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            [Conflict::DuplicateUniqueValues {
+                table: q("details"),
+                columns: vec![id("code")],
+            }]
+        );
+        assert!(ok::<PgDialect>(&want, &have).ops.len() == 1);
+    }
+
+    #[test]
+    fn a_fill_value_repeats_in_a_new_unique_column() {
+        let mut want = details(false);
+        want.columns.push(
+            plain("x", &[("slug", Text { max_len: Some(20) }, false)])
+                .columns
+                .remove(0),
+        );
+        want.unique_keys.push(UniqueKey {
+            name: None,
+            columns: vec![id("slug")],
+        });
+        let want = models(vec![want]);
+        let have = models(vec![introspected(details(false))]);
+        let decisions = with_fill("details", "slug", Param::Text("x".into()));
+        let found = |rows: u64| {
+            results(&[
+                (Precheck::TableHasRows(q("details")), 1),
+                (Precheck::RowCount(q("details")), rows),
+            ])
+        };
+        let err = run::<PgDialect>(&want, &have, &found(2), &decisions).unwrap_err();
+        assert_eq!(
+            err,
+            [Conflict::DuplicateUniqueValues {
+                table: q("details"),
+                columns: vec![id("slug")],
+            }]
+        );
+        assert!(run::<PgDialect>(&want, &have, &found(1), &decisions).is_ok());
+    }
+
+    #[test]
+    fn a_fill_into_a_column_with_a_unique_is_a_conflict() {
+        // The UPDATE runs while the UNIQUE is there: every NULL row gets one value
+        let t = |nullable: bool| {
+            let t = plain("t", &[("id", Int, false), ("code", Int, nullable)]);
+            hand_unique(t, "t_code_hand", &["code"])
+        };
+        let have = models(vec![introspected(t(true))]);
+        let mut want = t(false);
+        want.unique_keys.clear();
+        let want = models(vec![want]);
+        let nulls = results(&[(
+            Precheck::HasNulls {
+                table: q("t"),
+                column: id("code"),
+            },
+            1,
+        )]);
+        let decisions = with_fill("t", "code", Param::Int(0));
+        for err in [
+            run::<PgDialect>(&want, &have, &nulls, &decisions).unwrap_err(),
+            run::<MsSql>(&want, &have, &nulls, &decisions).unwrap_err(),
+        ] {
+            assert_eq!(
+                err,
+                [Conflict::FillBreaksUnique {
+                    table: q("t"),
+                    column: id("code"),
+                }]
+            );
+        }
+        // No NULLs, no fill
+        assert!(run::<PgDialect>(&want, &have, &PrecheckResults::default(), &decisions).is_ok());
+    }
+
+    #[test]
+    fn sql_server_takes_one_null_in_a_new_unique_column() {
+        let mut want = details(false);
+        want.columns.push(
+            plain("x", &[("slug", Text { max_len: Some(20) }, true)])
+                .columns
+                .remove(0),
+        );
+        want.unique_keys.push(UniqueKey {
+            name: None,
+            columns: vec![id("slug")],
+        });
+        let want = models(vec![want]);
+        let have = models(vec![introspected(details(false))]);
+        let found = |rows: u64| results(&[(Precheck::RowCount(q("details")), rows)]);
+        let d = Decisions::default();
+        assert!(matches!(
+            &run::<MsSql>(&want, &have, &found(2), &d).unwrap_err()[..],
+            [Conflict::DuplicateUniqueValues { .. }]
+        ));
+        assert!(run::<MsSql>(&want, &have, &found(1), &d).is_ok());
+        assert!(run::<PgDialect>(&want, &have, &found(2), &d).is_ok());
+        assert!(run::<MySql>(&want, &have, &found(2), &d).is_ok());
+    }
+
+    #[test]
+    fn a_sql_server_rebuild_keeps_the_uniques() {
+        let keyed = |generated| {
+            let t = TableDef::builder("Details", "details")
+                .column("id", Int, false)
+                .primary_key(generated)
+                .column("code", BigInt, false)
+                .build()
+                .unwrap();
+            hand_unique(t, "UQ__details__9F8E7D6C", &["code"])
+        };
+        let have = models(vec![introspected(keyed(None)), introspected(entries())]);
+        let want = models(vec![keyed(Some(Generated::Identity)), entries()]);
+        let plan = ok::<MsSql>(&want, &have);
+        let rebuilt = rebuilds(&plan);
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].1.unique_keys, keyed(None).unique_keys);
+        assert!(
+            lines(&plan)
+                .contains(&"11 add foreign key entries (details_code) to details".to_owned())
+        );
+    }
+
+    /// `t0`'s key moves from `id_old` to `id`; `s1.t1` (no entity) points at `id_old`.
+    fn moved_key(keep_old_column: bool, hand_on_old: bool) -> (SchemaModel, SchemaModel) {
+        let t0 = |pk: &str, with_old: bool| {
+            let mut b = TableDef::builder("E0", "t0");
+            if with_old {
+                b = b.column("id_old", Int, false);
+                if pk == "id_old" {
+                    b = b.primary_key(None);
+                }
+            }
+            b = b.column("id", Int, false);
+            if pk == "id" {
+                b = b.primary_key(None);
+            }
+            b.build().unwrap()
+        };
+        let mut have_t0 = introspected(t0("id_old", true));
+        if hand_on_old {
+            have_t0 = hand_unique(have_t0, "t0_id_old_hand", &["id_old"]);
+        }
+        let mut t1 = plain("t1", &[("id", Int, true)]);
+        t1.name = q("s1.t1");
+        t1.foreign_keys.push(ForeignKey {
+            name: None,
+            columns: vec![id("id")],
+            ref_table: q("t0"),
+            ref_columns: vec![id("id_old")],
+            extra: ForeignKeyExtra::default(),
+        });
+        let have = models(vec![have_t0, introspected(t1)]);
+        let want = models(vec![t0("id", keep_old_column)]);
+        (want, have)
+    }
+
+    #[test]
+    fn a_primary_key_a_foreign_key_still_needs_is_a_conflict() {
+        let (want, have) = moved_key(false, false);
+        let allow = Decisions::from_config(true, u64::MAX);
+        let expected = [Conflict::KeyReferenced {
+            table: q("t0"),
+            columns: vec![id("id_old")],
+            referenced_by: q("s1.t1"),
+        }];
+        let found = PrecheckResults::default();
+        assert_eq!(
+            run::<PgDialect>(&want, &have, &found, &allow).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            run::<MsSql>(&want, &have, &found, &allow).unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            run::<MySql>(&want, &have, &found, &allow).unwrap_err(),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_moved_primary_key_cycles_the_foreign_key_onto_a_unique_left_behind() {
+        let (want, have) = moved_key(true, true);
+        for plan in [ok::<PgDialect>(&want, &have), ok::<MySql>(&want, &have)] {
+            assert_eq!(
+                lines(&plan),
+                [
+                    "1 drop foreign key t1_id_fkey of s1.t1",
+                    "6 drop primary key of t0",
+                    "8 add primary key to t0 (id)",
+                    "11 add foreign key s1.t1 (id) to t0",
+                ]
+            );
+        }
+    }
+
+    fn with_extra(mut have: SchemaModel, options: Option<&str>, no_alter: bool) -> SchemaModel {
+        let fk = &mut have.tables.get_mut(&q("s1.t1")).unwrap().foreign_keys[0];
+        fk.extra = ForeignKeyExtra {
+            options: options.map(str::to_owned),
+            no_alter,
+        };
+        have
+    }
+
+    fn not_restorable(reason: NotRestorable) -> Vec<Conflict> {
+        vec![Conflict::ForeignKeyNotRestorable {
+            table: q("s1.t1"),
+            name: id("t1_id_fkey"),
+            reason,
+        }]
+    }
+
+    fn on_every_backend(want: &SchemaModel, have: &SchemaModel, expected: &[Conflict]) {
+        let found = PrecheckResults::default();
+        let d = Decisions::from_config(true, u64::MAX);
+        assert_eq!(
+            run::<PgDialect>(want, have, &found, &d).unwrap_err(),
+            expected
+        );
+        assert_eq!(run::<MsSql>(want, have, &found, &d).unwrap_err(), expected);
+        assert_eq!(run::<MySql>(want, have, &found, &d).unwrap_err(), expected);
+    }
+
+    #[test]
+    fn a_foreign_key_with_options_canyon_doesnt_write_is_not_cycled() {
+        let (want, have) = moved_key(true, true);
+        let have = with_extra(have, Some("ON DELETE CASCADE"), false);
+        on_every_backend(
+            &want,
+            &have,
+            &not_restorable(NotRestorable::Options {
+                options: "ON DELETE CASCADE".into(),
+                managed: false,
+            }),
+        );
+    }
+
+    #[test]
+    fn a_foreign_key_on_a_table_canyon_cant_alter_is_not_cycled() {
+        let (want, have) = moved_key(true, true);
+        let have = with_extra(have, None, true);
+        on_every_backend(&want, &have, &not_restorable(NotRestorable::NoAlter));
+    }
+
+    #[test]
+    fn a_foreign_key_left_with_the_old_type_is_not_cycled() {
+        // `t0.id_old` (the key `s1.t1.id` points at) becomes bigint; `s1.t1` has no entity
+        let (_, have) = moved_key(true, false);
+        let want = models(vec![
+            TableDef::builder("E0", "t0")
+                .column("id_old", BigInt, false)
+                .primary_key(None)
+                .column("id", Int, false)
+                .build()
+                .unwrap(),
+        ]);
+        let found = PrecheckResults::default();
+        let d = Decisions::from_config(true, u64::MAX);
+        let expected = not_restorable(NotRestorable::TypeChange {
+            column: id("id"),
+            target: q("t0"),
+            target_column: id("id_old"),
+        });
+        for conflicts in [
+            run::<PgDialect>(&want, &have, &found, &d).unwrap_err(),
+            run::<MsSql>(&want, &have, &found, &d).unwrap_err(),
+            run::<MySql>(&want, &have, &found, &d).unwrap_err(),
+        ] {
+            assert!(
+                expected.iter().all(|c| conflicts.contains(c)),
+                "{conflicts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_managed_foreign_key_with_options_is_not_cycled() {
+        // Both sides become bigint: the key between them has to go and come back, and
+        // Canyon would add it back without ON DELETE CASCADE
+        let mut have_player = introspected(player());
+        have_player.foreign_keys[0].extra.options = Some("ON DELETE CASCADE".into());
+        let have = models(vec![introspected(league()), have_player]);
+        let want = models(vec![
+            league_with(BigInt, Some(Generated::Identity)),
+            player_with("player", BigInt),
+        ]);
+        let expected = Conflict::ForeignKeyNotRestorable {
+            table: q("player"),
+            name: id("player_league_fkey"),
+            reason: NotRestorable::Options {
+                options: "ON DELETE CASCADE".into(),
+                managed: true,
+            },
+        };
+        let found = PrecheckResults::default();
+        let d = Decisions::from_config(true, u64::MAX);
+        for conflicts in [
+            run::<PgDialect>(&want, &have, &found, &d).unwrap_err(),
+            run::<MsSql>(&want, &have, &found, &d).unwrap_err(),
+            run::<MySql>(&want, &have, &found, &d).unwrap_err(),
+        ] {
+            assert!(conflicts.contains(&expected), "{conflicts:?}");
+        }
+    }
+
+    #[test]
+    fn no_right_to_alter_is_the_only_reason_given() {
+        let (want, have) = moved_key(true, true);
+        let have = with_extra(have, Some("ON DELETE CASCADE"), true);
+        on_every_backend(&want, &have, &not_restorable(NotRestorable::NoAlter));
+    }
+
+    #[test]
+    fn a_foreign_key_dropped_for_good_needs_nothing_restored() {
+        // A managed key the model no longer has: dropped, never added back
+        let mut have_player = introspected(player());
+        have_player.foreign_keys[0].extra.options = Some("ON DELETE CASCADE".into());
+        let have = models(vec![introspected(league()), have_player]);
+        let mut bare = player();
+        bare.foreign_keys.clear();
+        let want = models(vec![league(), bare]);
+        assert_eq!(
+            lines(&ok::<PgDialect>(&want, &have)),
+            ["1 drop foreign key player_league_fkey of player"]
+        );
+    }
+
+    #[test]
+    fn a_managed_foreign_key_to_a_dropped_unique_is_left_to_validation() {
+        // `entries` has an entity: validation says what to do, the planner adds nothing
+        let have = models(vec![introspected(details(true)), introspected(entries())]);
+        let want = models(vec![details(false), entries()]);
+        let conflicts = crate::planning::validate::<PgDialect>(&want, &have);
+        let out = diff_of(&want, &have, &Renames::default());
+        let err = finalize::<PgDialect>(
+            out,
+            &PrecheckResults::default(),
+            &Decisions::default(),
+            conflicts,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &err[..],
+                [Conflict::InvalidModel(ModelIssue::ForeignKeyNotKey { .. })]
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_column_rename_renames_canyon_uniques_so_the_name_is_free_again() {
+        // `slug` becomes `handle` (unique kept); a new `slug` gets its own unique
+        let t = |cols: &[&str]| {
+            let mut b = TableDef::builder("T", "t")
+                .column("id", Int, false)
+                .primary_key(None);
+            for c in cols {
+                b = b.column(c, Text { max_len: Some(50) }, false).unique();
+            }
+            b.build().unwrap()
+        };
+        let have = models(vec![introspected(t(&["slug"]))]);
+        let want = models(vec![t(&["handle", "slug"])]);
+        let renames = Renames {
+            columns: vec![(q("t"), id("slug"), id("handle"))],
+            ..Renames::default()
+        };
+        let plan = finalize::<PgDialect>(
+            diff_of(&want, &have, &renames),
+            &PrecheckResults::default(),
+            &Decisions::default(),
+            Vec::new(),
+        )
+        .unwrap_or_else(|c| panic!("{c:?}"));
+        let ops: Vec<Op> = plan.ops.iter().map(|p| p.op.clone()).collect();
+        let result = apply_in_memory(&have, &ops).unwrap();
+        let mut names: Vec<String> = (result.table(&q("t")).unwrap().unique_keys.iter())
+            .map(|u| {
+                crate::dialect::uq_name(&q("t"), &u.columns).to_string()
+                    + "="
+                    + u.name.as_ref().map_or("", |n| n.as_str())
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["t_handle_ukey=t_handle_ukey", "t_slug_ukey="]);
+    }
+
+    #[test]
+    fn a_freed_name_stays_free_when_the_plan_also_cycles_a_key() {
+        // `t.slug` → `handle` frees `t_slug_ukey` for a new `slug`; elsewhere an undeclared
+        // `_ukey` goes and `entries`' key is cycled onto the hand-made unique left
+        let t = |cols: &[&str]| {
+            let mut b = TableDef::builder("T", "t")
+                .column("id", Int, false)
+                .primary_key(None);
+            for c in cols {
+                b = b.column(c, Text { max_len: Some(50) }, false).unique();
+            }
+            b.build().unwrap()
+        };
+        let have = models(vec![
+            introspected(t(&["slug"])),
+            hand_unique(introspected(details(true)), "details_code_hand", &["code"]),
+            introspected(entries()),
+        ]);
+        let want = models(vec![t(&["handle", "slug"]), details(false), entries()]);
+        let renames = Renames {
+            columns: vec![(q("t"), id("slug"), id("handle"))],
+            ..Renames::default()
+        };
+        let taken = Precheck::NameTaken {
+            schema: None,
+            table: q("t"),
+            name: id("t_slug_ukey"),
+        };
+        let plan = finalize::<PgDialect>(
+            diff_of(&want, &have, &renames),
+            &results(&[(taken, 1)]),
+            &Decisions::default(),
+            Vec::new(),
+        )
+        .unwrap_or_else(|c| panic!("{c:?}"));
+        assert!(
+            lines(&plan)
+                .contains(&"11 add foreign key entries (details_code) to details".to_owned())
+        );
+    }
+
+    #[test]
+    fn mysql_foreign_keys_on_a_left_prefix_of_a_changing_primary_key() {
+        // `x.da` points at `t(a)`, the left part of the key `(a, b)` that becomes `(a, c)`
+        let t = |second: &str| {
+            let mut b = TableDef::builder("T", "t");
+            for c in ["a", "b", "c"] {
+                b = b.column(c, Int, false);
+                if c == "a" || c == second {
+                    b = b.primary_key(None);
+                }
+            }
+            b.build().unwrap()
+        };
+        let mut x = plain("x", &[("id", Int, false), ("da", Int, true)]);
+        x.foreign_keys.push(ForeignKey {
+            name: None,
+            columns: vec![id("da")],
+            ref_table: q("t"),
+            ref_columns: vec![id("a")],
+            extra: ForeignKeyExtra::default(),
+        });
+        let have = models(vec![introspected(t("b")), introspected(x)]);
+        let want = models(vec![t("c")]);
+        // MySQL 8.4+ refuses to add it back on the left part of `(a, c)` (6125, and the
+        // drop before it can't be rolled back): a conflict, on every version
+        let allow = Decisions::from_config(true, u64::MAX);
+        assert_eq!(
+            run::<MySql>(&want, &have, &PrecheckResults::default(), &allow).unwrap_err(),
+            [Conflict::KeyReferenced {
+                table: q("t"),
+                columns: vec![id("a")],
+                referenced_by: q("x"),
+            }]
+        );
+    }
+
+    #[test]
+    fn mysql_foreign_keys_on_a_left_prefix_come_back_only_on_a_whole_key() {
+        // `x.da` points at `details(a)` through `(a, b)`; `(a, b)` goes and `(a, c)` is
+        // left: MySQL 8.4+ won't add the key back on the left part of `(a, c)`
+        let details = |b: bool| {
+            let mut t = plain(
+                "details",
+                &[("id", Int, false), ("a", Int, false), ("c", Int, false)],
+            );
+            if b {
+                t.columns
+                    .push(plain("x", &[("b", Int, false)]).columns.remove(0));
+                t = hand_unique(t, "d_ab_hand", &["a", "b"]);
+            }
+            hand_unique(t, "d_ac_hand", &["a", "c"])
+        };
+        let mut x = plain("x", &[("id", Int, false), ("da", Int, true)]);
+        x.foreign_keys.push(ForeignKey {
+            name: None,
+            columns: vec![id("da")],
+            ref_table: q("details"),
+            ref_columns: vec![id("a")],
+            extra: ForeignKeyExtra::default(),
+        });
+        let allow = Decisions::from_config(true, u64::MAX);
+        let have = models(vec![introspected(details(true)), introspected(x)]);
+        let want = models(vec![details(false)]);
+        assert_eq!(
+            run::<MySql>(&want, &have, &PrecheckResults::default(), &allow).unwrap_err(),
+            [Conflict::UniqueReferenced {
+                table: q("details"),
+                columns: vec![id("a"), id("b")],
+                referenced_by: q("x"),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_rebuild_sees_the_foreign_keys_cycled_before_it() {
+        // `e2` (no entity) points at `code` through a unique index; `code` changes type
+        // (the key is cycled for it) and the table is rebuilt
+        let keyed = |generated, code: SqlType| {
+            TableDef::builder("Details", "details")
+                .column("id", Int, false)
+                .primary_key(generated)
+                .column("code", code, false)
+                .build()
+                .unwrap()
+        };
+        let have = models(vec![
+            introspected(keyed(None, Int)),
+            introspected(entries_to(Int)),
+        ]);
+        let want = models(vec![keyed(Some(Generated::Identity), BigInt)]);
+        let err = run::<MsSql>(
+            &want,
+            &have,
+            &PrecheckResults::default(),
+            &Decisions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(&Conflict::RebuildLosesKey {
+                table: q("details"),
+                columns: vec![id("code")],
+                referenced_by: q("entries"),
+            }),
+            "{err:?}"
+        );
+    }
+
+    fn entries_to(ty: SqlType) -> TableDef {
+        TableDef::builder("Entry", "entries")
+            .column("id", Int, false)
+            .primary_key(None)
+            .column("details_code", ty, true)
+            .foreign_key("details", "code")
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn mysql_foreign_keys_on_a_left_prefix_of_a_dropped_unique() {
+        // InnoDB lets `x.da` reference `details(a)` through the index `(a, b)`
+        let details = |b: bool, hand_a: bool| {
+            let mut t = plain("details", &[("id", Int, false), ("a", Int, false)]);
+            if b {
+                t.columns
+                    .push(plain("x", &[("b", Int, false)]).columns.remove(0));
+                t = hand_unique(t, "d_ab_hand", &["a", "b"]);
+            }
+            if hand_a {
+                t = hand_unique(t, "d_a_hand", &["a"]);
+            }
+            t
+        };
+        let mut x = plain("x", &[("id", Int, false), ("da", Int, true)]);
+        x.foreign_keys.push(ForeignKey {
+            name: None,
+            columns: vec![id("da")],
+            ref_table: q("details"),
+            ref_columns: vec![id("a")],
+            extra: ForeignKeyExtra::default(),
+        });
+        let allow = Decisions::from_config(true, u64::MAX);
+        let found = PrecheckResults::default();
+        let have = models(vec![
+            introspected(details(true, false)),
+            introspected(x.clone()),
+        ]);
+        let want = models(vec![details(false, false)]);
+        assert_eq!(
+            run::<MySql>(&want, &have, &found, &allow).unwrap_err(),
+            [Conflict::UniqueReferenced {
+                table: q("details"),
+                columns: vec![id("a"), id("b")],
+                referenced_by: q("x"),
+            }]
+        );
+        // Another unique keeps `a` covered: the key goes round the drop
+        let have = models(vec![introspected(details(true, true)), introspected(x)]);
+        let want = models(vec![details(false, true)]);
+        let plan = run::<MySql>(&want, &have, &found, &allow).unwrap_or_else(|c| panic!("{c:?}"));
+        assert_eq!(
+            lines(&plan),
+            [
+                "1 drop foreign key x_da_fkey of x",
+                "6 drop unique constraint d_ab_hand of details",
+                "10 drop column details.b",
+                "11 add foreign key x (da) to details",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_unique_name_taken_by_an_object_canyon_cannot_see_is_a_conflict() {
+        let want = models(vec![details(true)]);
+        let have = models(vec![introspected(details(false))]);
+        let taken = Precheck::NameTaken {
+            schema: None,
+            table: q("details"),
+            name: id("details_code_ukey"),
+        };
+        let err = run::<PgDialect>(&want, &have, &results(&[(taken, 1)]), &Decisions::default())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            [Conflict::UniqueNameTaken {
+                table: q("details"),
+                name: id("details_code_ukey"),
+            }]
+        );
+        // A new table's inline UNIQUE is checked too
+        let fresh = models(vec![details(true)]);
+        let found = results(&[(
+            Precheck::NameTaken {
+                schema: None,
+                table: q("details"),
+                name: id("details_code_ukey"),
+            },
+            1,
+        )]);
+        assert!(matches!(
+            &run::<MsSql>(
+                &fresh,
+                &SchemaModel::default(),
+                &found,
+                &Decisions::default()
+            )
+            .unwrap_err()[..],
+            [Conflict::UniqueNameTaken { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_unique_name_the_plan_frees_first_is_not_taken() {
+        // `old` goes to `details2`, its unique with it; a new `old` wants the old name
+        let mut old = details(true);
+        old.name = q("old");
+        let have = models(vec![introspected(old.clone())]);
+        let mut moved = details(true);
+        moved.name = q("details2");
+        let want = models(vec![moved, old]);
+        let renames = Renames {
+            tables: vec![(q("old"), q("details2"))],
+            ..Renames::default()
+        };
+        let out = diff_of(&want, &have, &renames);
+        let asked: Vec<Precheck> = (out.changes.iter())
+            .flat_map(|c| c.prechecks.clone())
+            .filter(|p| matches!(p, Precheck::NameTaken { .. }))
+            .collect();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        // The database has `old_code_ukey` now: the rename frees it
+        let found = PrecheckResults(asked.into_iter().map(|p| (p, 1)).collect());
+        assert!(finalize::<PgDialect>(out, &found, &Decisions::default(), Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn a_sql_server_rebuild_would_lose_a_unique_index_a_foreign_key_uses() {
+        // `entries` points at `code`, unique through an index introspection can't see
+        let keyed = |generated| {
+            TableDef::builder("Details", "details")
+                .column("id", Int, false)
+                .primary_key(generated)
+                .column("code", BigInt, false)
+                .build()
+                .unwrap()
+        };
+        let have = models(vec![introspected(keyed(None)), introspected(entries())]);
+        let want = models(vec![keyed(Some(Generated::Identity))]);
+        let err = run::<MsSql>(
+            &want,
+            &have,
+            &PrecheckResults::default(),
+            &Decisions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            [Conflict::RebuildLosesKey {
+                table: q("details"),
+                columns: vec![id("code")],
+                referenced_by: q("entries"),
+            }]
+        );
+    }
+
     // --- phases and order ---
 
     #[test]
@@ -911,6 +2194,7 @@ mod tests {
             columns: vec![c.clone()],
             ref_table: t.clone(),
             ref_columns: vec![c.clone()],
+            extra: ForeignKeyExtra::default(),
         };
         let cases = [
             (Op::CreateSchema { schema: id("s") }, 0),
@@ -1442,6 +2726,7 @@ mod tests {
             columns: vec![id("team")],
             ref_table: q("team"),
             ref_columns: vec![id("id")],
+            extra: ForeignKeyExtra::default(),
         }];
         let desired = models(vec![want, team()]);
         let out = diff_of(&desired, &have, &Renames::default());
@@ -1474,6 +2759,7 @@ mod tests {
             columns: vec![id("team")],
             ref_table: q("team"),
             ref_columns: vec![id("id")],
+            extra: ForeignKeyExtra::default(),
         }];
         let desired = models(vec![want, team()]);
         let actual = models(vec![introspected(league()), introspected(team())]);
@@ -1559,6 +2845,7 @@ mod tests {
             columns: vec![id("team")],
             ref_table: q("team"),
             ref_columns: vec![id("id")],
+            extra: ForeignKeyExtra::default(),
         }];
         let desired = models(vec![want, team()]);
         let actual = models(vec![have, introspected(team())]);
@@ -1638,6 +2925,7 @@ mod tests {
                 columns: vec![id("team")],
                 ref_table: q("team"),
                 ref_columns: vec![id("id")],
+                extra: ForeignKeyExtra::default(),
             }],
             ..want
         };
@@ -2219,6 +3507,7 @@ mod tests {
             columns: vec![id("la"), id("lb")],
             ref_table: q("league"),
             ref_columns: vec![id("a"), id("b")],
+            extra: ForeignKeyExtra::default(),
         });
         let desired = models(vec![want_l, p.clone()]);
         let actual = models(vec![introspected(have_l), introspected(p)]);

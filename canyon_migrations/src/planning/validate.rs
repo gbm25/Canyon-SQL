@@ -1,15 +1,15 @@
 //! Checks on the desired model before anything is compared.
 
 use super::conflict::{Conflict, Limit, ModelIssue};
-use crate::dialect::{DdlDialect, fk_name};
-use crate::model::{Ident, Logical, QualifiedName, SchemaModel, TableDef};
+use crate::dialect::{DdlDialect, fk_name, is_canyon_unique, uq_name};
+use crate::model::{Ident, Logical, QualifiedName, SchemaModel, TableDef, UniqueKey, same_columns};
 use canyon_core::types::SqlType;
 use std::collections::{BTreeMap, btree_map::Entry};
 
 /// Checks on the desired model before anything is compared, with `D`'s limits: table
 /// names that differ only in case, nullable key columns, lengths and precisions,
-/// foreign keys (target, types, the target's primary key, unique names) and the row
-/// size.
+/// foreign keys (target, types, a key as the target, unique names), UNIQUE names and
+/// the row size.
 pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> Vec<Conflict> {
     let mut out = Vec::new();
     let mut push = |issue| out.push(Conflict::InvalidModel(issue));
@@ -33,6 +33,7 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
             .iter()
             .flat_map(|pk| pk.columns.iter())
             .chain(table.foreign_keys.iter().flat_map(|fk| fk.columns.iter()))
+            .chain(table.unique_keys.iter().flat_map(|u| u.columns.iter()))
             .collect();
         // PostgreSQL and MySQL make a key column NOT NULL on their own, SQL Server refuses
         for c in &table.columns {
@@ -101,26 +102,54 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
                     _ => {}
                 }
             }
-            // Canyon has no unique constraints: the primary key is the only key a foreign
-            // key can point at. Same columns in any order (the pairs fix the mapping);
-            // a missing column is reported above already.
+            // A foreign key points at the primary key, a declared UNIQUE, or a UNIQUE
+            // the database has and keeps: Canyon drops its own once no longer declared,
+            // on a table it manages (decided here, before the diff). Same columns in
+            // any order (the pairs fix the mapping); a missing column is reported above.
             if let Some(t) = target
                 && fk
                     .ref_columns
                     .iter()
                     .all(|r| t.columns.iter().any(|c| &c.name == r))
             {
-                let is_key = t.primary_key.as_ref().is_some_and(|pk| {
-                    pk.columns.len() == fk.ref_columns.len()
-                        && fk.ref_columns.iter().all(|r| pk.columns.contains(r))
-                });
-                if !is_key {
+                let on_ref = |columns: &[Ident]| same_columns(columns, &fk.ref_columns);
+                let is_key = (t.primary_key.as_ref()).is_some_and(|pk| on_ref(&pk.columns));
+                let declared = (desired.table(&fk.ref_table))
+                    .is_some_and(|d| d.unique_keys.iter().any(|u| on_ref(&u.columns)));
+                let managed = desired.table(&fk.ref_table).is_some();
+                let kept = |u: &UniqueKey| {
+                    !managed || (u.name.as_ref()).is_some_and(|n| !is_canyon_unique(n, &u.columns))
+                };
+                let db_unique = actual
+                    .table(&fk.ref_table)
+                    .is_some_and(|a| (a.unique_keys.iter()).any(|u| on_ref(&u.columns) && kept(u)));
+                if !is_key && !declared && !db_unique {
                     push(ModelIssue::ForeignKeyNotKey {
                         table: table.name.clone(),
                         columns: fk.columns.clone(),
                         target: fk.ref_table.clone(),
                     });
                 }
+            }
+        }
+        // A one-column key is held to the `length` limit above
+        let keys = (table.primary_key.iter())
+            .map(|pk| (&pk.columns, D::MAX_PRIMARY_KEY_BYTES))
+            .chain((table.unique_keys.iter()).map(|u| (&u.columns, D::MAX_UNIQUE_KEY_BYTES)))
+            .chain((table.foreign_keys.iter()).map(|fk| (&fk.columns, D::MAX_FOREIGN_KEY_BYTES)));
+        for (columns, max) in keys {
+            let Some(max) = max.filter(|_| columns.len() > 1) else {
+                continue;
+            };
+            let bytes = key_bytes::<D>(table, columns);
+            if bytes > max {
+                push(ModelIssue::KeyTooLong {
+                    table: table.name.clone(),
+                    columns: columns.clone(),
+                    bytes,
+                    max,
+                    database: D::NAME,
+                });
             }
         }
         if let Some(max) = D::MAX_ROW_BYTES {
@@ -156,7 +185,39 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
             }
         }
     }
+    // UNIQUE names are index names on PostgreSQL and object names on SQL Server: one
+    // per schema
+    let mut uq_names: BTreeMap<(Option<Ident>, Ident), QualifiedName> = BTreeMap::new();
+    for table in &tables {
+        for u in &table.unique_keys {
+            let name = u
+                .name
+                .clone()
+                .unwrap_or_else(|| uq_name(&table.name, &u.columns));
+            match uq_names.entry((table.name.schema.clone(), name.clone())) {
+                Entry::Vacant(slot) => {
+                    slot.insert(table.name.clone());
+                }
+                Entry::Occupied(slot) => push(ModelIssue::DuplicateUniqueName {
+                    name,
+                    first: slot.get().clone(),
+                    second: table.name.clone(),
+                }),
+            }
+        }
+    }
     out
+}
+
+/// The longest index entry of a key on `columns` of `table`, as `D` counts it.
+fn key_bytes<D: DdlDialect>(table: &TableDef, columns: &[Ident]) -> u64 {
+    (columns.iter())
+        .filter_map(|name| table.columns.iter().find(|c| &c.name == name))
+        .map(|c| match c.ty {
+            Logical::Known(ty) => D::key_bytes(ty),
+            Logical::Other(_) => 0,
+        })
+        .sum()
 }
 
 /// Worst-case row size MySQL checks at CREATE (utf8mb4: 4 bytes per character).
@@ -443,6 +504,142 @@ mod tests {
         assert!(validate::<PgDialect>(&m, &model(vec![keyed])).is_empty());
     }
 
+    #[cfg(feature = "postgres")]
+    fn details(unique: Option<(&str, &[&str])>) -> TableDef {
+        let mut t = TableDef::builder("Details", "details")
+            .column("id", SqlType::Int, false)
+            .primary_key(None)
+            .column("code", SqlType::BigInt, false)
+            .column("season", SqlType::BigInt, false)
+            .build()
+            .unwrap();
+        if let Some((name, columns)) = unique {
+            t.unique_keys.push(UniqueKey {
+                name: Some(Ident::from_catalog(name)),
+                columns: columns.iter().map(|c| Ident::new(c).unwrap()).collect(),
+            });
+        }
+        t
+    }
+
+    #[cfg(feature = "postgres")]
+    fn entry(target_column: &str) -> TableDef {
+        TableDef::builder("Entry", "entry")
+            .column("id", SqlType::Int, false)
+            .primary_key(None)
+            .column("details_code", SqlType::BigInt, false)
+            .foreign_key("details", target_column)
+            .build()
+            .unwrap()
+    }
+
+    #[cfg(feature = "postgres")]
+    fn not_key(found: &[Conflict]) -> bool {
+        matches!(
+            found,
+            [Conflict::InvalidModel(ModelIssue::ForeignKeyNotKey { .. })]
+        )
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn fk_may_reference_a_unique_constraint_in_the_database() {
+        // The target only in the database, with a UNIQUE on `code`
+        let desired = model(vec![entry("code")]);
+        let with_unique = model(vec![details(Some(("details_code_key", &["code"])))]);
+        assert!(validate::<PgDialect>(&desired, &with_unique).is_empty());
+        let without = model(vec![details(None)]);
+        assert!(not_key(&validate::<PgDialect>(&desired, &without)));
+        // The target managed too: the database's UNIQUE still counts
+        let desired = model(vec![details(None), entry("code")]);
+        assert!(validate::<PgDialect>(&desired, &with_unique).is_empty());
+        assert!(not_key(&validate::<PgDialect>(&desired, &without)));
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn a_target_created_in_this_run_has_no_unique_from_the_database() {
+        let desired = model(vec![details(None), entry("code")]);
+        assert!(not_key(&issues::<PgDialect>(&desired)));
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn a_unique_on_more_columns_is_not_the_foreign_key_target() {
+        let desired = model(vec![entry("code")]);
+        let actual = model(vec![details(Some(("details_hand", &["code", "season"])))]);
+        assert!(not_key(&validate::<PgDialect>(&desired, &actual)));
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn fk_may_reference_a_declared_unique() {
+        // The target is created in this run, with the unique declared
+        let mut declared = details(None);
+        declared.unique_keys.push(UniqueKey {
+            name: None,
+            columns: vec![Ident::new("code").unwrap()],
+        });
+        assert!(issues::<PgDialect>(&model(vec![declared.clone(), entry("code")])).is_empty());
+        // Declared, and the database has it under another name: adopted
+        let actual = model(vec![details(Some(("details_code_key", &["code"])))]);
+        assert!(validate::<PgDialect>(&model(vec![declared, entry("code")]), &actual).is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn a_canyon_unique_this_plan_drops_is_no_target() {
+        // Canyon's own, no longer declared: the plan drops it
+        let desired = model(vec![details(None), entry("code")]);
+        let canyon = model(vec![details(Some(("details_code_ukey", &["code"])))]);
+        assert!(not_key(&validate::<PgDialect>(&desired, &canyon)));
+        // A table no entity has keeps all its uniques
+        assert!(validate::<PgDialect>(&model(vec![entry("code")]), &canyon).is_empty());
+    }
+
+    #[test]
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
+    fn unique_text_columns_have_the_key_limits() {
+        let slug = |len| {
+            model(vec![
+                TableDef::builder("T", "t")
+                    .column("slug", SqlType::Text { max_len: len }, false)
+                    .unique()
+                    .build()
+                    .unwrap(),
+            ])
+        };
+        assert!(issues::<PgDialect>(&slug(None)).is_empty());
+        assert!(is_limit(&issues::<MsSql>(&slug(None))));
+        assert!(is_limit(&issues::<MySql>(&slug(None))));
+        assert!(is_limit(&issues::<MsSql>(&slug(Some(451)))));
+        assert!(issues::<MsSql>(&slug(Some(450))).is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn duplicate_unique_name_in_one_schema() {
+        // `a_b`.`c` and `a`.`b_c` both give `a_b_c_ukey`
+        let t = |table: &str, column: &str, schema: Option<&str>| {
+            let mut b = TableDef::builder("E", table);
+            if let Some(s) = schema {
+                b = b.schema(s);
+            }
+            b.column(column, SqlType::Int, false)
+                .unique()
+                .build()
+                .unwrap()
+        };
+        assert!(matches!(
+            issues::<PgDialect>(&model(vec![t("a_b", "c", None), t("a", "b_c", None)]))[..],
+            [Conflict::InvalidModel(
+                ModelIssue::DuplicateUniqueName { .. }
+            )]
+        ));
+        let apart = model(vec![t("a_b", "c", Some("one")), t("a", "b_c", Some("two"))]);
+        assert!(issues::<PgDialect>(&apart).is_empty());
+    }
+
     #[test]
     #[cfg(feature = "postgres")]
     fn fk_type_mismatch() {
@@ -458,6 +655,119 @@ mod tests {
             issues::<PgDialect>(&m)[..],
             [Conflict::InvalidModel(ModelIssue::ForeignKeyType { .. })]
         ));
+    }
+
+    /// `t` with a primary key on `a` and `b`, texts of those lengths.
+    #[cfg(any(feature = "mssql", feature = "mysql"))]
+    fn wide_key(a: u32, b: SqlType) -> SchemaModel {
+        model(vec![
+            TableDef::builder("T", "t")
+                .column("a", SqlType::Text { max_len: Some(a) }, false)
+                .primary_key(None)
+                .column("b", b, false)
+                .primary_key(None)
+                .build()
+                .unwrap(),
+        ])
+    }
+
+    #[cfg(any(feature = "mssql", feature = "mysql"))]
+    fn key_too_long(bytes: u64, max: u64, database: &'static str) -> Vec<Conflict> {
+        vec![Conflict::InvalidModel(ModelIssue::KeyTooLong {
+            table: QualifiedName::new(None, "t").unwrap(),
+            columns: vec![Ident::new("a").unwrap(), Ident::new("b").unwrap()],
+            bytes,
+            max,
+            database,
+        })]
+    }
+
+    /// The limits the servers gave (latest and oldest supported): 3072 bytes on MySQL,
+    /// 4 per character; 900 on SQL Server for the (clustered) primary key, 2 per character.
+    #[test]
+    #[cfg(feature = "mysql")]
+    fn mysql_key_bytes() {
+        let text = |n| SqlType::Text { max_len: Some(n) };
+        assert!(issues::<MySql>(&wide_key(500, text(268))).is_empty());
+        assert_eq!(
+            issues::<MySql>(&wide_key(500, text(269))),
+            key_too_long(3076, 3072, "MySQL")
+        );
+        assert!(issues::<MySql>(&wide_key(767, SqlType::Int)).is_empty());
+        assert!(issues::<MySql>(&wide_key(766, SqlType::BigInt)).is_empty());
+        assert_eq!(
+            issues::<MySql>(&wide_key(767, SqlType::BigInt)),
+            key_too_long(3076, 3072, "MySQL")
+        );
+        assert!(issues::<MySql>(&wide_key(766, SqlType::Timestamp { precision: 0 })).is_empty());
+        assert_eq!(
+            issues::<MySql>(&wide_key(767, SqlType::Timestamp { precision: 0 })),
+            key_too_long(3073, 3072, "MySQL")
+        );
+        assert!(issues::<MySql>(&wide_key(765, SqlType::Timestamp { precision: 6 })).is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "mssql")]
+    fn mssql_key_bytes() {
+        let text = |n| SqlType::Text { max_len: Some(n) };
+        assert!(issues::<MsSql>(&wide_key(448, SqlType::Int)).is_empty());
+        assert_eq!(
+            issues::<MsSql>(&wide_key(449, SqlType::Int)),
+            key_too_long(902, 900, "SQL Server")
+        );
+        assert_eq!(
+            issues::<MsSql>(&wide_key(250, text(250))),
+            key_too_long(1000, 900, "SQL Server")
+        );
+        assert!(issues::<MsSql>(&wide_key(441, SqlType::Timestamp { precision: 7 })).is_empty());
+        // a composite UNIQUE is a nonclustered index: 1700 bytes
+        let unique = |b: u32| {
+            let mut t = TableDef::builder("T", "t")
+                .column("id", SqlType::Int, false)
+                .primary_key(None)
+                .column("a", text(450), false)
+                .column("b", text(b), false)
+                .build()
+                .unwrap();
+            t.unique_keys.push(UniqueKey {
+                name: None,
+                columns: vec![Ident::new("a").unwrap(), Ident::new("b").unwrap()],
+            });
+            model(vec![t])
+        };
+        assert!(issues::<MsSql>(&unique(400)).is_empty());
+        assert_eq!(
+            issues::<MsSql>(&unique(401)),
+            key_too_long(1702, 1700, "SQL Server")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn postgres_has_no_key_budget() {
+        let m = model(vec![
+            TableDef::builder("T", "t")
+                .column(
+                    "a",
+                    SqlType::Text {
+                        max_len: Some(5000),
+                    },
+                    false,
+                )
+                .primary_key(None)
+                .column(
+                    "b",
+                    SqlType::Text {
+                        max_len: Some(5000),
+                    },
+                    false,
+                )
+                .primary_key(None)
+                .build()
+                .unwrap(),
+        ]);
+        assert!(issues::<PgDialect>(&m).is_empty());
     }
 
     #[test]

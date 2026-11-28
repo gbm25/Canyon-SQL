@@ -11,29 +11,27 @@ description.workspace = true
 
 [dependencies]
 canyon_core = { workspace = true }
-canyon_crud = { workspace = true }
-canyon_entities = { workspace = true }
 
 tokio-postgres = { workspace = true, optional = true }
 tiberius = { workspace = true, optional = true }
 mysql_async = { workspace = true, optional = true }
 mysql_common = { workspace = true, optional = true }
 
-regex = { workspace = true }
-partialdebug = { workspace = true }
-walkdir = { workspace = true }
 serde = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
+inventory = { workspace = true }
 
 [dev-dependencies]
+# the drift test of the entity macro's limits stays when the normal dependency goes
+canyon_entities = { workspace = true }
 insta = "1"
 proptest = "1"
 
 [features]
-postgres = ["tokio-postgres", "canyon_core/postgres", "canyon_crud/postgres"]
-mssql = ["tiberius", "canyon_core/mssql", "canyon_crud/mssql"]
-mysql = ["mysql_async", "mysql_common", "canyon_core/mysql", "canyon_crud/mysql"]
+postgres = ["tokio-postgres", "canyon_core/postgres"]
+mssql = ["tiberius", "canyon_core/mssql"]
+mysql = ["mysql_async", "mysql_common", "canyon_core/mysql"]
 

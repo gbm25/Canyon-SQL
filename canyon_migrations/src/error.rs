@@ -3,6 +3,7 @@
 use crate::dialect::LowerError;
 use crate::introspect::IntrospectError;
 use crate::memory::SnapshotError;
+use crate::model::ModelError;
 use crate::planning::{Conflict, ConflictReport};
 use crate::report::DatasourceReport;
 use canyon_core::error::CanyonError;
@@ -53,6 +54,15 @@ pub enum MigrationError {
     /// A datasource `canyon.toml` sets up in a way the run can't use: no name, a name the
     /// history can't store, no connection, or the same database as another datasource.
     Config { datasource: String, detail: String },
+    /// A datasource would migrate, but the entity set is empty. Nothing was read.
+    NoEntities { datasource: String },
+    /// The entities can't make a model (two on one table, a bad table). Nothing was read.
+    InvalidEntities(Vec<ModelError>),
+    /// Something failed before any datasource was involved (reading the configuration).
+    Setup {
+        stage: &'static str,
+        source: Box<CanyonError>,
+    },
     /// `migrate` was stopped before anything ran.
     Aborted,
     /// A datasource failed after others were applied: those stay applied, there is no
@@ -158,6 +168,27 @@ impl fmt::Display for MigrationError {
                 "Migrations for datasource `{datasource}` can't start: {}. Check the datasource in `canyon.toml`.",
                 trim_stop(detail)
             ),
+            Self::NoEntities { datasource } => write!(
+                f,
+                "Migrations for datasource `{datasource}` stopped: no entities to migrate. Add `#[canyon_entity]` structs to the crate with `#[canyon_sql::main]`, or set `at_startup = false` and call `run_with(&[..])` with the entity lists. Nothing was read or written."
+            ),
+            Self::InvalidEntities(errors) => {
+                write!(
+                    f,
+                    "The entities have {} problem{}, nothing was applied:",
+                    errors.len(),
+                    if errors.len() == 1 { "" } else { "s" }
+                )?;
+                for (i, error) in errors.iter().enumerate() {
+                    write!(f, "\n  {}. {error}", i + 1)?;
+                }
+                Ok(())
+            }
+            Self::Setup { stage, source } => write!(
+                f,
+                "Migrations couldn't start while {stage}: {}.",
+                chain(&**source)
+            ),
             Self::Aborted => write!(
                 f,
                 "Migrations stopped before anything ran: nothing was applied. Run `migrate` again to answer the questions."
@@ -208,14 +239,18 @@ impl std::error::Error for MigrationError {
         match self {
             Self::Database { source, .. }
             | Self::Apply { source, .. }
-            | Self::Commit { source, .. } => Some(&**source),
+            | Self::Commit { source, .. }
+            | Self::Setup { source, .. } => Some(&**source),
             Self::Introspection { source, .. } => Some(&**source),
             Self::Snapshot { source, .. } => Some(source),
             Self::Lower { source, .. } => Some(source),
             Self::PartlyApplied { error, .. } => Some(&**error),
-            Self::Conflicts(_) | Self::LockTimeout { .. } | Self::Config { .. } | Self::Aborted => {
-                None
-            }
+            Self::Conflicts(_)
+            | Self::LockTimeout { .. }
+            | Self::Config { .. }
+            | Self::NoEntities { .. }
+            | Self::InvalidEntities(_)
+            | Self::Aborted => None,
         }
     }
 }
@@ -238,21 +273,7 @@ fn trim_stop(text: &str) -> &str {
     text.strip_suffix('.').unwrap_or(text)
 }
 
-/// The error and every `source()` below it, joined with ": ". Canyon's own errors only say
-/// "SQL Server query failed"; the driver's reason is further down the chain.
-pub(crate) fn chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut next = error.source();
-    while let Some(e) = next {
-        let part = e.to_string();
-        if !text.ends_with(&part) {
-            text.push_str(": ");
-            text.push_str(&part);
-        }
-        next = e.source();
-    }
-    trim_stop(&text).to_string()
-}
+pub(crate) use canyon_core::error::error_chain as chain;
 
 /// What the history table keeps of a failed statement: Canyon's own message and the
 /// database's error code, never the server's text (it can quote row values). Only
@@ -412,6 +433,21 @@ mod tests {
                     rolled_back: false,
                 }),
             },
+            MigrationError::NoEntities { datasource: ds() },
+            MigrationError::InvalidEntities(vec![
+                ModelError::DuplicateEntityTable {
+                    table: "player".into(),
+                    entities: vec!["app::Player".into(), "app::models::Player".into()],
+                },
+                ModelError::KeyWithoutColumn {
+                    table: "league".into(),
+                },
+            ]),
+            MigrationError::InvalidEntities(vec![ModelError::DuplicateTable("player".into())]),
+            MigrationError::Setup {
+                stage: "reading the configuration",
+                source: Box::new(driver_error()),
+            },
         ]
     }
 
@@ -433,6 +469,7 @@ mod tests {
                     | MigrationError::Commit { .. }
                     | MigrationError::Lower { .. }
                     | MigrationError::PartlyApplied { .. }
+                    | MigrationError::Setup { .. }
             );
             assert_eq!(error.source().is_some(), has_source, "{error:?}");
         }

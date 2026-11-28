@@ -1654,3 +1654,60 @@ pub(crate) async fn schema_never_dropped(datasource: &str) -> CanyonResult<()> {
     .await
 }
 per_backend!(schema_never_dropped, super::schema_never_dropped);
+
+// ---- a key of two text columns longer than the database's index entry
+
+fn wide_key() -> TableDef {
+    table(
+        "Code",
+        "code",
+        vec![col("a", text(400)).pk(), col("b", text(369)).pk()],
+    )
+}
+
+/// MySQL refuses the `CREATE` (1071), SQL Server makes the table and then refuses every
+/// row that doesn't fit (1946): on both a conflict stops it before anything runs.
+/// PostgreSQL takes the key.
+pub(crate) async fn composite_key_too_long(datasource: &str) -> CanyonResult<()> {
+    use canyon_migrations::planning::ModelIssue;
+    TestDb::with(datasource, "key_too_long", async |db| {
+        let settings = settings(5);
+        let desired = [wide_key()];
+        let (outcome, _) = planned(db, &settings, &desired, None).await?;
+        let limits = match db.db_type() {
+            #[cfg(feature = "mssql")]
+            DatabaseType::SqlServer => Some((1538, 900, "SQL Server")),
+            #[cfg(feature = "mysql")]
+            DatabaseType::MySQL => Some((3076, 3072, "MySQL")),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        };
+        let Some((bytes, max, database)) = limits else {
+            assert_eq!(outcome, Ok(vec!["create table code".to_owned()]));
+            run(db, &settings, &desired, None).await?;
+            let (again, _) = planned(db, &settings, &desired, None).await?;
+            assert_eq!(again, Ok(Vec::new()));
+            return Ok(());
+        };
+        assert_eq!(outcome, Err(vec!["InvalidModel".to_owned()]));
+        let err = run(db, &settings, &desired, None)
+            .await
+            .expect_err("a key too long");
+        let MigrationError::Conflicts(found) = &err else {
+            panic!("not a conflicts error: {err}");
+        };
+        let want = Conflict::InvalidModel(ModelIssue::KeyTooLong {
+            table: q("code"),
+            columns: vec![id("a"), id("b")],
+            bytes,
+            max,
+            database,
+        });
+        assert_eq!(found[0].1, [want]);
+        let catalog = read(db, &[]).await;
+        assert!(catalog.model.tables.is_empty(), "{:?}", catalog.model);
+        Ok(())
+    })
+    .await
+}
+per_backend!(composite_key_too_long, super::composite_key_too_long);

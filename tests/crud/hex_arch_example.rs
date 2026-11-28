@@ -148,7 +148,7 @@ fn test_hex_arch_delete_entity_ops() {
 #[canyon_entity]
 pub struct LeagueHex {
     // The core model of the 'LeagueHex' domain
-    #[primary_key]
+    #[canyon_column(primary_key)]
     pub id: i32,
     pub ext_id: i64,
     pub slug: String,

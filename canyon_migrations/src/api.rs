@@ -23,10 +23,13 @@ use crate::interactive::{Flow, apply_answer, questions, still_open};
 use crate::memory::{DATASOURCE_MAX_LEN, Declined, new_run_id};
 use crate::model::TableDef;
 use crate::planning::Conflict;
+use crate::registry::{Entities, resolve};
 use crate::runner::{Staged, prepare_one};
 use canyon_core::canyon::Canyon;
 use canyon_core::connection::datasources::DatasourceConfig;
 use canyon_core::connection::db_connector::DatabaseConnector;
+use canyon_core::error::CanyonError;
+use std::sync::OnceLock;
 
 /// Runs `$body` with `$D` set to the dialect of the backend `$db`.
 macro_rules! with_dialect {
@@ -59,6 +62,198 @@ pub const MAX_ROUNDS: usize = 5;
 /// Answers to one question that can't be used before `interactive_models` stops.
 #[doc(hidden)]
 pub const MAX_TRIES: usize = 5;
+
+/// The crate with `#[canyon_sql::main]`, stored by [`__startup`]: whose entities
+/// [`plan`], [`run`] and [`interactive`] migrate.
+static OWN_CRATE: OnceLock<&'static str> = OnceLock::new();
+
+/// What the migrations would do on every datasource with migrations enabled, for the
+/// entities of the crate with `#[canyon_sql::main]`. Writes nothing.
+///
+/// # Errors
+/// [`MigrationError::NoEntities`] without `#[canyon_sql::main]` (use [`plan_with`]), and
+/// as [`plan_models`].
+#[doc(hidden)]
+pub async fn plan() -> Result<PlanReport, MigrationError> {
+    plan_set(OWN_CRATE.get().copied(), &[]).await
+}
+
+/// Applies the migrations on every datasource with migrations enabled, for the entities
+/// of the crate with `#[canyon_sql::main]`.
+///
+/// # Errors
+/// [`MigrationError::NoEntities`] without `#[canyon_sql::main]` (use [`run_with`]), and
+/// as [`run_models`].
+#[doc(hidden)]
+pub async fn run() -> Result<Report, MigrationError> {
+    run_set(OWN_CRATE.get().copied(), &[]).await
+}
+
+/// [`run`], asking on the terminal about the conflicts ([`interactive_models`]).
+///
+/// # Errors
+/// As [`run`] and [`interactive_models`].
+#[doc(hidden)]
+pub async fn interactive() -> Result<Report, MigrationError> {
+    interactive_set(OWN_CRATE.get().copied(), &[]).await
+}
+
+/// [`plan`] for exactly the entities in `lists`.
+///
+/// # Errors
+/// As [`plan`].
+#[doc(hidden)]
+pub async fn plan_with(lists: &[Entities]) -> Result<PlanReport, MigrationError> {
+    plan_set(None, lists).await
+}
+
+/// [`run`] for exactly the entities in `lists`: for a program without
+/// `#[canyon_sql::main]`, or with `at_startup = false`.
+///
+/// # Errors
+/// As [`run`].
+#[doc(hidden)]
+pub async fn run_with(lists: &[Entities]) -> Result<Report, MigrationError> {
+    run_set(None, lists).await
+}
+
+/// [`interactive`] for exactly the entities in `lists`.
+///
+/// # Errors
+/// As [`interactive`].
+#[doc(hidden)]
+pub async fn interactive_with(lists: &[Entities]) -> Result<Report, MigrationError> {
+    interactive_set(None, lists).await
+}
+
+/// Called by `#[canyon_sql::main]` before the body: stores `own_crate` for [`run`] & co.,
+/// then migrates the datasources with `at_startup` to the entities of `own_crate`. Only
+/// the first call stores its crate.
+///
+/// A datasource with migrations enabled but `at_startup = false` can still stop it:
+/// every enabled datasource is checked ([`configured_targets`]).
+///
+/// # Errors
+/// As [`run`].
+#[doc(hidden)]
+pub async fn __startup(own_crate: &'static str) -> Result<(), MigrationError> {
+    let own_crate = *OWN_CRATE.get_or_init(|| own_crate);
+    let Some((targets, desired)) = entry(Some(own_crate), &[], true).await? else {
+        return Ok(());
+    };
+    let report = run_unlocked_first(&targets, &desired).await?;
+    tracing::info!(%report, "migrations at startup");
+    Ok(())
+}
+
+/// [`run_models`], with a plan made without the lock first: when every datasource is up
+/// to date, nothing is locked or written, so instances that start at once don't queue on
+/// the lock. Otherwise the lock is taken and the plan made again, as in [`run_models`].
+async fn run_unlocked_first(
+    targets: &[Target<'_>],
+    desired: &[TableDef],
+) -> Result<Report, MigrationError> {
+    let decisions: Vec<Decisions> = (targets.iter())
+        .map(|t| config_decisions(&t.settings))
+        .collect();
+    let staged = stage_all(targets, desired, &decisions, false).await?;
+    if staged.iter().all(Staged::is_up_to_date) {
+        // Writes nothing: each one only reports and gives its session back
+        return apply_all(staged, &ApplyOptions::default()).await;
+    }
+    release_all(staged).await;
+    run_models(targets, desired).await
+}
+
+async fn plan_set(
+    own_crate: Option<&str>,
+    lists: &[Entities],
+) -> Result<PlanReport, MigrationError> {
+    match entry(own_crate, lists, false).await? {
+        Some((targets, desired)) => plan_models(&targets, &desired).await,
+        None => Ok(PlanReport {
+            datasources: Vec::new(),
+        }),
+    }
+}
+
+async fn run_set(own_crate: Option<&str>, lists: &[Entities]) -> Result<Report, MigrationError> {
+    match entry(own_crate, lists, false).await? {
+        Some((targets, desired)) => run_models(&targets, &desired).await,
+        None => Ok(Report {
+            datasources: Vec::new(),
+        }),
+    }
+}
+
+async fn interactive_set(
+    own_crate: Option<&str>,
+    lists: &[Entities],
+) -> Result<Report, MigrationError> {
+    match entry(own_crate, lists, false).await? {
+        Some((targets, desired)) => {
+            interactive_models(&targets, &desired, Box::new(StdinPrompt)).await
+        }
+        None => Ok(Report {
+            datasources: Vec::new(),
+        }),
+    }
+}
+
+/// What every entry point does before a migration session starts: the configuration,
+/// the datasources (only the `at_startup` ones for `startup`) and the entity set. `None`
+/// when no datasource migrates.
+///
+/// [`MigrationError::NoEntities`] and [`MigrationError::InvalidEntities`] come before any
+/// session, lock or catalog read; `Canyon::init` may have opened the pools by then.
+async fn entry(
+    own_crate: Option<&str>,
+    lists: &[Entities],
+    startup: bool,
+) -> Result<Option<(Vec<Target<'static>>, Vec<TableDef>)>, MigrationError> {
+    let canyon = Canyon::init().await.map_err(init_failed)?;
+    let mut targets = configured_targets(canyon)?;
+    if startup {
+        targets.retain(|t| t.settings.at_startup);
+    }
+    let Some(first) = targets.first() else {
+        return Ok(None);
+    };
+    let resolved = resolve(own_crate, lists).map_err(MigrationError::InvalidEntities)?;
+    for path in &resolved.unlisted {
+        warn(&format!(
+            "`{path}` has `#[canyon_entity]` but isn't migrated: list it in `run_with`"
+        ));
+    }
+    if resolved.tables.is_empty() {
+        return Err(MigrationError::NoEntities {
+            datasource: first.datasource.to_owned(),
+        });
+    }
+    Ok(Some((targets, resolved.tables)))
+}
+
+fn init_failed(source: CanyonError) -> MigrationError {
+    let stage = match source {
+        CanyonError::Configuration(_) => "reading the configuration",
+        CanyonError::Connection(_) => "connecting to the databases",
+        _ => "starting Canyon",
+    };
+    MigrationError::Setup {
+        stage,
+        source: Box::new(source),
+    }
+}
+
+/// A warning the user must see: through `tracing` when a subscriber is set, else on
+/// stderr (startup runs before `main`'s body could set one).
+fn warn(text: &str) {
+    if tracing::dispatcher::has_been_set() {
+        tracing::warn!("{text}");
+    } else {
+        eprintln!("warning: {text}");
+    }
+}
 
 /// Which database a datasource points at: backend, host (lowercase), effective port and
 /// name. Its order is the order in which the locks are taken. The default value (unknown,
@@ -380,7 +575,9 @@ async fn release_all(staged: Vec<Staged>) {
     for s in staged {
         let datasource = s.datasource().to_owned();
         if let Err(error) = s.release().await {
-            tracing::warn!(datasource, %error, "releasing the migration session failed");
+            warn(&format!(
+                "releasing the migration session of `{datasource}` failed: {error}"
+            ));
         }
     }
 }

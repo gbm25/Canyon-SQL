@@ -3,7 +3,7 @@ use canyon_sql::macros::{canyon_entity, CanyonMapper, Crud, Fields};
 #[derive(Debug, Fields, Crud, CanyonMapper)]
 #[canyon_entity(table_name = "teams")]
 struct Team {
-    #[primary_key]
+    #[canyon_column(primary_key)]
     id: i64,
     name: String,
 }
@@ -11,9 +11,9 @@ struct Team {
 #[derive(Debug, Fields, Crud, CanyonMapper)]
 #[canyon_entity(table_name = "players")]
 struct Player {
-    #[primary_key]
+    #[canyon_column(primary_key)]
     id: i64,
-    #[foreign_key(references = Team::id)]
+    #[canyon_column(foreign_key(references = Team::id))]
     team_id: i64,
 }
 

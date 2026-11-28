@@ -1,5 +1,5 @@
 use crate::utils::macro_tokens::MacroTokens;
-use canyon_entities::field_annotation::EntityFieldAnnotation;
+use canyon_entities::column_options::ForeignKeyOption;
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
 use std::collections::HashSet;
@@ -71,40 +71,38 @@ mod __operations {
     /// A parent lookup follows the foreign-key reference from the current row to the row it points
     /// to. In relational terms, this is the many-to-one side of the relationship.
     fn generate_parent_lookup_tokens(
-        foreign_keys: &[(&Ident, EntityFieldAnnotation)],
+        foreign_keys: &[(&Ident, ForeignKeyOption)],
     ) -> Vec<FkOperationTokens> {
         let mut operations = Vec::new();
 
-        for (field_ident, annotation) in foreign_keys {
-            if let EntityFieldAnnotation::ForeignKey { entity, field } = annotation {
-                let relation_name = relation_name(field_ident);
-                let method_name = format_ident!("find_{}", relation_name);
-                let method_name_with = format_ident!("find_{}_with", relation_name);
-                let query_source = __detail::LookupQuerySource::Parent {
-                    entity,
-                    predicate_field: field,
-                };
+        for (field_ident, ForeignKeyOption { entity, field }) in foreign_keys {
+            let relation_name = relation_name(field_ident);
+            let method_name = format_ident!("find_{}", relation_name);
+            let method_name_with = format_ident!("find_{}_with", relation_name);
+            let query_source = __detail::LookupQuerySource::Parent {
+                entity,
+                predicate_field: field,
+            };
 
-                let fk_operation = __impl::generate_fk_operations_tokens(
-                    query_source,
-                    field_ident,
-                    &method_name,
-                    entity,
-                    ReturnTypeTokens::Option,
-                    CanyonMethodKind::Default,
-                );
+            let fk_operation = __impl::generate_fk_operations_tokens(
+                query_source,
+                field_ident,
+                &method_name,
+                entity,
+                ReturnTypeTokens::Option,
+                CanyonMethodKind::Default,
+            );
 
-                let fk_operation_with = __impl::generate_fk_operations_tokens(
-                    query_source,
-                    field_ident,
-                    &method_name_with,
-                    entity,
-                    ReturnTypeTokens::Option,
-                    CanyonMethodKind::WithInput,
-                );
+            let fk_operation_with = __impl::generate_fk_operations_tokens(
+                query_source,
+                field_ident,
+                &method_name_with,
+                entity,
+                ReturnTypeTokens::Option,
+                CanyonMethodKind::WithInput,
+            );
 
-                operations.extend([fk_operation, fk_operation_with]);
-            }
+            operations.extend([fk_operation, fk_operation_with]);
         }
 
         operations
@@ -119,7 +117,7 @@ mod __operations {
     fn generate_child_lookup_tokens(
         macro_data: &MacroTokens<'_>,
         table_schema_data: &str,
-        foreign_keys: &[(&Ident, EntityFieldAnnotation)],
+        foreign_keys: &[(&Ident, ForeignKeyOption)],
     ) -> Vec<FkOperationTokens> {
         let ty = macro_data.ty;
         let mapper_ty = macro_data
@@ -129,37 +127,35 @@ mod __operations {
         let mapper_ty = Path::from(mapper_ty.clone());
         let mut operations = Vec::new();
 
-        for (field_ident, annotation) in foreign_keys {
-            if let EntityFieldAnnotation::ForeignKey { entity, field } = annotation {
-                let relation_name = relation_name(field_ident);
-                let method_name = format_ident!("find_all_by_{}", relation_name);
-                let method_name_with = format_ident!("find_all_by_{}_with", relation_name);
-                let field_name = database_field_name(field_ident);
-                let query_source = __detail::LookupQuerySource::Child {
-                    table: table_schema_data,
-                    predicate_column: &field_name,
-                };
+        for (field_ident, ForeignKeyOption { entity, field }) in foreign_keys {
+            let relation_name = relation_name(field_ident);
+            let method_name = format_ident!("find_all_by_{}", relation_name);
+            let method_name_with = format_ident!("find_all_by_{}_with", relation_name);
+            let field_name = database_field_name(field_ident);
+            let query_source = __detail::LookupQuerySource::Child {
+                table: table_schema_data,
+                predicate_column: &field_name,
+            };
 
-                let child_operation = __impl::generate_child_fk_operations_tokens(
-                    query_source,
-                    field,
-                    &method_name,
-                    &mapper_ty,
-                    entity,
-                    CanyonMethodKind::Default,
-                );
+            let child_operation = __impl::generate_child_fk_operations_tokens(
+                query_source,
+                field,
+                &method_name,
+                &mapper_ty,
+                entity,
+                CanyonMethodKind::Default,
+            );
 
-                let child_operation_with = __impl::generate_child_fk_operations_tokens(
-                    query_source,
-                    field,
-                    &method_name_with,
-                    &mapper_ty,
-                    entity,
-                    CanyonMethodKind::WithInput,
-                );
+            let child_operation_with = __impl::generate_child_fk_operations_tokens(
+                query_source,
+                field,
+                &method_name_with,
+                &mapper_ty,
+                entity,
+                CanyonMethodKind::WithInput,
+            );
 
-                operations.extend([child_operation, child_operation_with]);
-            }
+            operations.extend([child_operation, child_operation_with]);
         }
 
         operations
@@ -174,7 +170,7 @@ mod __operations {
     }
 
     fn validate_unique_relation_names(
-        foreign_keys: &[(&Ident, EntityFieldAnnotation)],
+        foreign_keys: &[(&Ident, ForeignKeyOption)],
     ) -> syn::Result<()> {
         let mut relation_names = HashSet::new();
 

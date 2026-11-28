@@ -5,10 +5,27 @@ use std::fmt;
 #[non_exhaustive]
 pub enum ModelError {
     InvalidIdent(String),
-    DuplicateColumn { table: String, column: String },
+    DuplicateColumn {
+        table: String,
+        column: String,
+    },
     DuplicateTable(String),
-    KeyWithoutColumn { table: String },
-    IdentityOnCompositeKey { table: String },
+    /// Several entities map to one table (their `PATH`s, sorted).
+    DuplicateEntityTable {
+        table: String,
+        entities: Vec<String>,
+    },
+    /// Two entities with one `EntitySchema::PATH` and different tables.
+    DuplicateEntityPath {
+        path: String,
+        tables: Vec<String>,
+    },
+    KeyWithoutColumn {
+        table: String,
+    },
+    IdentityOnCompositeKey {
+        table: String,
+    },
 }
 
 impl fmt::Display for ModelError {
@@ -22,6 +39,16 @@ impl fmt::Display for ModelError {
                 write!(f, "{table}: column `{column}` is declared twice")
             }
             Self::DuplicateTable(table) => write!(f, "table `{table}` is declared by two entities"),
+            Self::DuplicateEntityTable { table, entities } => write!(
+                f,
+                "table `{table}` is declared by more than one entity: {}. Give each its own `table_name`.",
+                entities.join(", ")
+            ),
+            Self::DuplicateEntityPath { path, tables } => write!(
+                f,
+                "two entities share the path `{path}` (declared inside functions?): move them to modules. Tables: {}",
+                tables.join(", ")
+            ),
             Self::KeyWithoutColumn { table } => {
                 write!(f, "{table}: a key was declared before any column")
             }

@@ -49,3 +49,14 @@ Migrations for datasource `mysql_docker` failed at "add column player.age": fail
   Already applied and kept (each database commits on its own): `postgres_docker` (2 statements).
   `sqlserver_docker` was not attempted.
   The next run continues with the rest.
+---
+Migrations for datasource `postgres_docker` stopped: no entities to migrate. Add `#[canyon_entity]` structs to the crate with `#[canyon_sql::main]`, or set `at_startup = false` and call `run_with(&[..])` with the entity lists. Nothing was read or written.
+---
+The entities have 2 problems, nothing was applied:
+  1. table `player` is declared by more than one entity: app::Player, app::models::Player. Give each its own `table_name`.
+  2. league: a key was declared before any column
+---
+The entities have 1 problem, nothing was applied:
+  1. table `player` is declared by two entities
+---
+Migrations couldn't start while reading the configuration: failed to read Canyon configuration at "canyon.toml": permission denied.

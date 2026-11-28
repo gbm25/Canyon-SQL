@@ -1,7 +1,7 @@
 //! SQL Server catalog: `sys.tables` / `sys.columns` / key and foreign key views.
 
 use super::{IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
-use super::{schema_filter, version};
+use super::{bind_list, schema_filter, version};
 use crate::dialect::DdlWriter;
 use crate::model::{CatalogSql, ColumnDefault, ColumnExtra, Ident, Length, NativeType};
 use canyon_core::query::querybuilder::syntax::dialect::MsSql;
@@ -29,19 +29,37 @@ const COLUMNS: &str = "SELECT SCHEMA_NAME(t.schema_id) AS schema_name, t.name AS
 const OWN_TABLES: &str = " AND t.is_ms_shipped = 0 AND t.temporal_type <> 1";
 const COLUMNS_ORDER: &str = " ORDER BY 1, 2, c.column_id";
 
-const PRIMARY_KEYS: &str = "SELECT SCHEMA_NAME(t.schema_id) AS schema_name, t.name AS table_name, \
-    kc.name AS name, 'p' AS kind, col.name AS column_name, CAST(ic.key_ordinal AS int) AS ord, \
+const KEY_CONSTRAINTS: &str = "SELECT SCHEMA_NAME(t.schema_id) AS schema_name, t.name AS table_name, \
+    kc.name AS name, CASE kc.type WHEN 'PK' THEN 'p' ELSE 'u' END AS kind, col.name AS column_name, CAST(ic.key_ordinal AS int) AS ord, \
     CAST(NULL AS nvarchar(128)) AS ref_schema, CAST(NULL AS nvarchar(128)) AS ref_table, \
-    CAST(NULL AS nvarchar(128)) AS ref_column \
+    CAST(NULL AS nvarchar(128)) AS ref_column, CAST(NULL AS nvarchar(400)) AS fk_options, \
+    1 AS alterable \
     FROM sys.key_constraints kc \
     JOIN sys.tables t ON t.object_id = kc.parent_object_id \
     JOIN sys.index_columns ic ON ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id \
     JOIN sys.columns col ON col.object_id = ic.object_id AND col.column_id = ic.column_id";
-const PRIMARY_KEYS_TAIL: &str = " AND kc.type = 'PK'";
-const FOREIGN_KEYS: &str = " UNION ALL \
-    SELECT SCHEMA_NAME(t.schema_id), t.name, fk.name, 'f', pc.name, \
-    CAST(fkc.constraint_column_id AS int), SCHEMA_NAME(rt.schema_id), rt.name, rc.name \
-    FROM sys.foreign_keys fk \
+// A unique index that isn't a constraint isn't in `sys.key_constraints`. A disabled
+// UNIQUE is left out: it enforces nothing and no foreign key can use it
+const KEY_CONSTRAINTS_TAIL: &str = " AND kc.type IN ('PK', 'UQ') \
+    AND (kc.type = 'PK' OR EXISTS (SELECT 1 FROM sys.indexes i \
+    WHERE i.object_id = kc.parent_object_id AND i.index_id = kc.unique_index_id \
+    AND i.is_disabled = 0))";
+// NOT FOR REPLICATION and WITH NOCHECK also read as not trusted
+const FOREIGN_KEYS: &str = "SELECT SCHEMA_NAME(t.schema_id) AS schema_name, t.name AS table_name, \
+    fk.name AS name, 'f' AS kind, pc.name AS column_name, \
+    CAST(fkc.constraint_column_id AS int) AS ord, SCHEMA_NAME(rt.schema_id) AS ref_schema, \
+    rt.name AS ref_table, rc.name AS ref_column, \
+    CAST(NULLIF(CONCAT_WS(' ', \
+      CASE fk.update_referential_action WHEN 1 THEN 'ON UPDATE CASCADE' \
+        WHEN 2 THEN 'ON UPDATE SET NULL' WHEN 3 THEN 'ON UPDATE SET DEFAULT' END, \
+      CASE fk.delete_referential_action WHEN 1 THEN 'ON DELETE CASCADE' \
+        WHEN 2 THEN 'ON DELETE SET NULL' WHEN 3 THEN 'ON DELETE SET DEFAULT' END, \
+      CASE WHEN fk.is_disabled = 1 THEN 'NOCHECK (disabled)' \
+        WHEN fk.is_not_for_replication = 1 THEN 'NOT FOR REPLICATION' \
+        WHEN fk.is_not_trusted = 1 THEN 'WITH NOCHECK' END), '') AS nvarchar(400)) AS fk_options";
+const ALTERABLE: &str = ", HAS_PERMS_BY_NAME(QUOTENAME(SCHEMA_NAME(t.schema_id)) + N'.' + QUOTENAME(t.name), \
+    N'OBJECT', N'ALTER') AS alterable";
+const FOREIGN_KEYS_FROM: &str = " FROM sys.foreign_keys fk \
     JOIN sys.tables t ON t.object_id = fk.parent_object_id \
     JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
     JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
@@ -50,6 +68,12 @@ const FOREIGN_KEYS: &str = " UNION ALL \
 const KEYS_ORDER: &str = " ORDER BY 1, 2, 3, 6";
 
 const SCHEMA_COLUMN: &str = "SCHEMA_NAME(t.schema_id)";
+
+/// ` WHERE <schema> NOT IN (…)`: the tables outside the wanted schemas.
+fn outside(w: &mut DdlWriter<MsSql>, schemas: &[String]) {
+    w.raw(" WHERE ").raw(SCHEMA_COLUMN).raw(" NOT IN ");
+    bind_list(w, schemas);
+}
 
 fn rows<'a>(rows: &'a CanyonRows, stage: &'static str) -> Result<&'a [Row], IntrospectError> {
     rows.get_tiberius_rows()
@@ -164,10 +188,36 @@ impl Reader for MssqlReader {
     }
 
     fn keys_query(w: &mut DdlWriter<MsSql>, schemas: &[String]) {
-        w.raw(PRIMARY_KEYS);
+        w.raw(KEY_CONSTRAINTS);
         schema_filter(w, SCHEMA_COLUMN, schemas);
-        w.raw(PRIMARY_KEYS_TAIL).raw(OWN_TABLES).raw(FOREIGN_KEYS);
+        w.raw(KEY_CONSTRAINTS_TAIL)
+            .raw(OWN_TABLES)
+            .raw(" UNION ALL ")
+            .raw(FOREIGN_KEYS)
+            .raw(ALTERABLE)
+            .raw(FOREIGN_KEYS_FROM);
         schema_filter(w, SCHEMA_COLUMN, schemas);
+        w.raw(OWN_TABLES).raw(KEYS_ORDER);
+    }
+
+    fn incoming_columns_query(w: &mut DdlWriter<MsSql>, schemas: &[String], _: &[RawKey]) {
+        w.raw(COLUMNS);
+        outside(w, schemas);
+        w.raw(
+            " AND t.object_id IN (SELECT fk.parent_object_id FROM sys.foreign_keys fk \
+            JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id \
+            WHERE SCHEMA_NAME(rt.schema_id) IN ",
+        );
+        bind_list(w, schemas);
+        w.raw(")").raw(OWN_TABLES).raw(COLUMNS_ORDER);
+    }
+
+    // One database's catalog, already filtered by schema: no need to name the tables
+    fn incoming_keys_query(w: &mut DdlWriter<MsSql>, schemas: &[String], _: &[(&str, &str)]) {
+        w.raw(FOREIGN_KEYS).raw(ALTERABLE).raw(FOREIGN_KEYS_FROM);
+        outside(w, schemas);
+        w.raw(" AND SCHEMA_NAME(rt.schema_id) IN ");
+        bind_list(w, schemas);
         w.raw(OWN_TABLES).raw(KEYS_ORDER);
     }
 
@@ -182,6 +232,7 @@ impl Reader for MssqlReader {
                     name: required(row, K, "name")?,
                     kind: match required(row, K, "kind")?.as_str() {
                         "p" => KeyKind::Primary,
+                        "u" => KeyKind::Unique,
                         _ => KeyKind::Foreign,
                     },
                     column: required(row, K, "column_name")?,
@@ -189,6 +240,8 @@ impl Reader for MssqlReader {
                     ref_schema: text(row, K, "ref_schema")?,
                     ref_table: text(row, K, "ref_table")?,
                     ref_column: text(row, K, "ref_column")?,
+                    fk_options: text(row, K, "fk_options")?,
+                    alterable: int(row, K, "alterable")? == 1,
                 })
             })
             .collect()
@@ -232,6 +285,27 @@ mod tests {
     }
 
     #[test]
+    fn keys_include_unique_constraints() {
+        let mut w = DdlWriter::<MsSql>::new();
+        MssqlReader::keys_query(&mut w, &["dbo".into()]);
+        let sql = w.finish().sql;
+        assert!(sql.contains("kc.type IN ('PK', 'UQ')"), "{sql}");
+        // A disabled UNIQUE enforces nothing, and no foreign key can use it (1776)
+        assert!(
+            sql.contains(
+                "AND (kc.type = 'PK' OR EXISTS (SELECT 1 FROM sys.indexes i \
+                WHERE i.object_id = kc.parent_object_id AND i.index_id = kc.unique_index_id \
+                AND i.is_disabled = 0))"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("CASE kc.type WHEN 'PK' THEN 'p' ELSE 'u' END AS kind"),
+            "{sql}"
+        );
+    }
+
+    #[test]
     fn both_key_halves_are_filtered() {
         let mut w = DdlWriter::<MsSql>::new();
         MssqlReader::keys_query(&mut w, &["dbo".into(), "s1".into()]);
@@ -239,7 +313,44 @@ mod tests {
         assert_eq!(st.sql.matches("SCHEMA_NAME(t.schema_id) IN (@P").count(), 2);
         assert!(st.sql.contains("IN (@P1, @P2)") && st.sql.contains("IN (@P3, @P4)"));
         assert_eq!(st.sql.matches(OWN_TABLES).count(), 2);
+        // A table without an entity may be one Canyon's login can't alter
+        assert!(st.sql.contains(ALTERABLE));
         assert!(st.sql.ends_with(KEYS_ORDER));
+        assert_eq!(st.params.len(), 4);
+    }
+
+    #[test]
+    fn incoming_keys_and_their_columns() {
+        let schemas = ["dbo".to_owned(), "s1".to_owned()];
+        let mut w = DdlWriter::<MsSql>::new();
+        MssqlReader::incoming_keys_query(&mut w, &schemas, &[]);
+        let st = w.finish();
+        assert!(st.sql.starts_with(FOREIGN_KEYS), "{}", st.sql);
+        assert!(
+            st.sql.contains(
+                " WHERE SCHEMA_NAME(t.schema_id) NOT IN (@P1, @P2) \
+                 AND SCHEMA_NAME(rt.schema_id) IN (@P3, @P4)"
+            ),
+            "{}",
+            st.sql
+        );
+        assert!(st.sql.contains("N'OBJECT', N'ALTER') AS alterable"));
+        assert!(st.sql.ends_with(KEYS_ORDER));
+        assert_eq!(st.params.len(), 4);
+
+        let mut w = DdlWriter::<MsSql>::new();
+        MssqlReader::incoming_columns_query(&mut w, &schemas, &[]);
+        let st = w.finish();
+        assert!(
+            st.sql
+                .contains(" WHERE SCHEMA_NAME(t.schema_id) NOT IN (@P1, @P2) AND t.object_id IN")
+        );
+        assert!(
+            st.sql
+                .contains("WHERE SCHEMA_NAME(rt.schema_id) IN (@P3, @P4))"),
+            "{}",
+            st.sql
+        );
         assert_eq!(st.params.len(), 4);
     }
 }

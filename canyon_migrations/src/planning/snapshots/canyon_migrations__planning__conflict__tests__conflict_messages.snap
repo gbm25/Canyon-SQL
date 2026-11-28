@@ -2,7 +2,7 @@
 source: canyon_migrations/src/planning/conflict.rs
 expression: "ConflictReport\n{ datasource: \"postgres_docker\", conflicts: &conflicts }.to_string()"
 ---
-Migrations for datasource `postgres_docker` stopped: 33 conflicts, nothing was applied.
+Migrations for datasource `postgres_docker` stopped: 45 conflicts, nothing was applied.
 
   1. tables `Player` and `player` only differ in case.
      SQL Server and MySQL on Windows/macOS treat them as one table. Rename one of them.
@@ -13,87 +13,123 @@ Migrations for datasource `postgres_docker` stopped: 33 conflicts, nothing was a
   3. player: `league` and the column it references, `league.id`, have different types.
      Use the same type (and `length`) on both fields.
 
-  4. player: the foreign key (`league`, `season`) must reference the primary key of `league`.
-     Point it at the key column(s) of that table.
+  4. player: the foreign key (`league`, `season`) must reference the primary key of `league`, a column marked `#[canyon_column(unique)]`, or columns with a UNIQUE constraint in the database.
+     Point it at the key column(s), or mark the target field `#[canyon_column(unique)]`.
 
-  5. foreign keys on `a_b` and `a.b_c` both get the name `a_b_c_fkey`.
+  5. foreign keys on `a_b` and `a` both get the name `a_b_c_fkey`.
      SQL Server and MySQL need it unique in the schema. Rename one of the tables or columns.
 
-  6. player.slug: a text key needs `length` on SQL Server.
+  6. UNIQUE constraints on `a_b` and `a` both get the name `a_b_c_ukey`.
+     Canyon keeps these names unique in the schema, as PostgreSQL and SQL Server need. Rename one of the tables or columns.
 
-  7. player.slug: text keys are limited to 768 characters on MySQL.
+  7. player.slug: a text key needs `length` on SQL Server.
 
-  8. player.bio: `length` is limited to 4000 on SQL Server; use `String` without `length`.
+  8. player.slug: text keys are limited to 768 characters on MySQL.
 
-  9. player.bio: `length` must be at least 1.
+  9. player.bio: `length` is limited to 4000 on SQL Server; use `String` without `length`.
 
-  10. player.seen: `precision` is limited to 6 on PostgreSQL.
+  10. player.bio: `length` must be at least 1.
 
-  11. player: a row can take 80008 bytes, MySQL's limit is 65535.
+  11. player.seen: `precision` is limited to 6 on PostgreSQL.
+
+  12. player: a row can take 80008 bytes, MySQL's limit is 65535.
      Lower some `length` values, or use `String` without `length` for long text.
 
-  12. player: `id` is in the primary key, so it can't be nullable.
+  13. player: the key on (`slug`, `season`) can take 3076 bytes, MySQL's limit for it is 3072.
+     Lower the `length` of its text columns.
+
+  14. player: `id` is in the primary key, so it can't be nullable.
      Use a type that isn't an `Option` for that field.
 
-  13. schema `DBO` only differs in case from the default schema `dbo`.
+  15. schema `DBO` only differs in case from the default schema `dbo`.
      Write it as `dbo`, or leave `schema` out.
 
-  14. table `player` is gone and `gamer` or `athlete` could be its new name.
+  16. table `player` is gone and `gamer` or `athlete` could be its new name.
      Run `migrate` to choose.
 
-  15. player: column `age` (integer) was removed and `birth_date` (date) was added.
+  17. player: column `age` (integer) was removed and `birth_date` (date) was added.
      Is it a rename? Run `migrate` to choose, or do it in two steps.
 
-  16. tables `gamer`, `player` swap names. Canyon can't do that in one run.
+  18. tables `gamer`, `player` swap names. Canyon can't do that in one run.
      Rename one of them to a temporary name first.
 
-  17. tables `a`, `b`, `c` take each other's names. Canyon can't do that in one run.
+  19. tables `a`, `b`, `c` take each other's names. Canyon can't do that in one run.
      Rename one of them to a temporary name first.
 
-  18. table `player` should be renamed to `gamer`, but `gamer` already exists in the database.
+  20. table `player` should be renamed to `gamer`, but `gamer` already exists in the database.
      Drop or rename `gamer` by hand first, or run `migrate` to choose.
 
-  19. player: column `nick` should be renamed to `name`, but `name` already exists in the database.
+  21. player: column `nick` should be renamed to `name`, but `name` already exists in the database.
      Drop or rename `name` by hand first, or run `migrate` to choose.
 
-  20. Drop column player.nick would lose data.
+  22. Drop column player.nick would lose data.
      Run `migrate` to confirm it, or set `allow_destructive = true` for this datasource.
 
-  21. league: new column `region` is NOT NULL and the table has rows.
+  23. league: new column `region` is NOT NULL and the table has rows.
      Make the field an `Option`, or add the column as nullable, fill the rows by hand, then make it NOT NULL.
 
-  22. league: `region` can't become NOT NULL, some rows have no value.
+  24. league: `region` can't become NOT NULL, some rows have no value.
      Fill those rows by hand first, or keep the field an `Option`.
 
-  23. league: some values of `points` don't fit in smallint.
+  25. league: some values of `points` don't fit in smallint.
      Keep the wider type, or fix those rows first.
 
-  24. league: some values of `slug` are longer than 50 characters.
+  26. league: some values of `slug` are longer than 50 characters.
      Raise `length`, or shorten those rows first.
 
-  25. league: the new primary key (`slug`) has repeated values.
+  27. league: the new primary key (`slug`) has repeated values.
      Fix those rows first.
 
-  26. player: some rows of `league` point to rows that don't exist in `league`.
-     Fix or delete those rows first.
+  28. league: can't add UNIQUE (`slug`): some rows share a value.
+     Fix those rows first.
 
-  27. league: SQL Server has to rebuild the table (about 2500000 rows) to change its identity column.
-     Run `migrate` to confirm it, or raise `rebuild_confirm_rows`.
-
-  28. league: `total` is computed from other columns, and "rebuild table league" would rewrite it.
-     Canyon doesn't change generated columns: change it by hand, or make the field match the database.
-
-  29. league: `points` changes type, and the table has generated columns (`total`, `double`) that may use it.
-     The database refuses that change: drop or change those columns by hand first.
-
-  30. league: `points` would be dropped, and the table has generated columns (`total`) that may use it.
-     Drop or change those columns by hand first.
-
-  31. league: the value set for the existing rows of `points` in the code doesn't fit its type, smallint.
-     Set a smallint value.
-
-  32. league: `founded` can't become NOT NULL, some rows have no value, and Canyon can't write a value of its type, datetime.
+  29. league: `code` has a UNIQUE constraint, so the value set for its empty rows would repeat.
      Fill those rows by hand first.
 
-  33. Canyon couldn't plan this change, this is a bug: no such table `league`.
+  30. league: the primary key on (`id`) would be dropped or moved, but a foreign key of `player` references it.
+     Drop that foreign key by hand first, or keep a key on those columns.
+
+  31. league: the new UNIQUE constraint's name `league_slug_ukey` is taken in the database by an object Canyon doesn't see (an index, a table or another constraint).
+     Rename or drop that object by hand first, or rename the table or column the name comes from.
+
+  32. league: the UNIQUE constraint on (`slug`) would be dropped, but a foreign key of `player` references it.
+     Drop that foreign key by hand first, or keep the UNIQUE.
+
+  33. league: SQL Server has to rebuild the table, and a foreign key of `player` references (`code`), which is neither its primary key nor a UNIQUE constraint (a unique index?). The rebuild would lose it.
+     Make it a UNIQUE constraint, or drop that foreign key by hand first.
+
+  34. player: some rows of `league` point to rows that don't exist in `league`.
+     Fix or delete those rows first.
+
+  35. league: SQL Server has to rebuild the table (about 2500000 rows) to change its identity column.
+     Run `migrate` to confirm it, or raise `rebuild_confirm_rows`.
+
+  36. league: `total` is computed from other columns, and "rebuild table league" would rewrite it.
+     Canyon doesn't change generated columns: change it by hand, or make the field match the database.
+
+  37. league: `points` changes type, and the table has generated columns (`total`, `double`) that may use it.
+     The database refuses that change: drop or change those columns by hand first.
+
+  38. league: `points` would be dropped, and the table has generated columns (`total`) that may use it.
+     Drop or change those columns by hand first.
+
+  39. league: the value set for the existing rows of `points` in the code doesn't fit its type, smallint.
+     Set a smallint value.
+
+  40. league: `founded` can't become NOT NULL, some rows have no value, and Canyon can't write a value of its type, datetime.
+     Fill those rows by hand first.
+
+  41. s1.player: the plan has to drop the foreign key `player_league_fkey` and add it back, but it has options Canyon doesn't write back (ON DELETE CASCADE).
+     Drop that foreign key by hand before the run and add it back after, or keep what it uses as it is.
+
+  42. player: the plan has to drop the foreign key `player_league_fkey` and add it back, but it has ON DELETE CASCADE, which Canyon doesn't model: it would add the key back without it.
+     Remove ON DELETE CASCADE from that key by hand first, or leave out the change that needs it dropped.
+
+  43. s1.player: the plan has to drop the foreign key `player_league_fkey` and add it back, but Canyon has no right to alter `s1.player`.
+     Drop that foreign key by hand before the run and add it back after, or keep what it uses as it is.
+
+  44. s1.player: the plan has to drop the foreign key `player_league_fkey` and add it back, but `league.id` changes type and `s1.player.league`, on a table Canyon doesn't manage, keeps its own, so the database wouldn't take the key back.
+     Drop that foreign key by hand before the run and add it back after, or keep what it uses as it is.
+
+  45. Canyon couldn't plan this change, this is a bug: no such table `league`.
      Please report it with this message.

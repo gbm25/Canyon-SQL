@@ -4,13 +4,47 @@ version.workspace = true
 edition.workspace = true
 publish = false
 
-[dev-dependencies]
-canyon_sql = { path = ".." }
-
-# The new migrations engine, not in the facade yet. Optional, so only `migrations` builds
-# it, with the backend features `canyon_sql` turns on (a dev-dependency can't be optional)
+# A normal dependency, so the fixture binaries link it too
 [dependencies]
+canyon_sql = { path = ".." }
+# The migrations engine's internals, not in the facade. Optional, so only `migrations`
+# builds it, with the backend features `canyon_sql` turns on
 canyon_migrations = { workspace = true, optional = true }
+# Connection settings, for the tests that connect as another login
+canyon_core = { workspace = true }
+# The fixtures print Canyon's warnings
+tracing = { workspace = true }
+# Entities from another crate, for `migrator_app` and the registry tests
+entity_lib = { path = "fixtures/entity_lib", optional = true }
+
+# Apps with `#[canyon_sql::main]`, run by the `migrations::startup` tests
+[[bin]]
+name = "startup_app"
+path = "fixtures/startup_app.rs"
+required-features = ["migrations"]
+
+[[bin]]
+name = "startup_empty"
+path = "fixtures/startup_empty.rs"
+required-features = ["migrations"]
+
+[[bin]]
+name = "startup_duplicate"
+path = "fixtures/startup_duplicate.rs"
+required-features = ["migrations"]
+
+# A standalone migrator (no `#[canyon_sql::main]`) for `entity_lib`'s entities, run by
+# the `migrations::entity_set` tests
+[[bin]]
+name = "migrator_app"
+path = "fixtures/migrator_app.rs"
+required-features = ["migrations"]
+
+# Names only `entity_lib::PARTIAL`: which of the lib's entities does the linker keep?
+[[bin]]
+name = "migrator_partial"
+path = "fixtures/migrator_partial.rs"
+required-features = ["migrations"]
 
 [[test]]
 name = "canyon_integration_tests"
@@ -21,7 +55,12 @@ name = "compile_tests"
 path = "compile_tests.rs"
 
 [features]
-postgres = ["canyon_sql/postgres"]
-mssql = ["canyon_sql/mssql"]
-mysql = ["canyon_sql/mysql"]
-migrations = ["canyon_sql/migrations", "dep:canyon_migrations"]
+postgres = ["canyon_sql/postgres", "entity_lib?/postgres"]
+mssql = ["canyon_sql/mssql", "entity_lib?/mssql"]
+mysql = ["canyon_sql/mysql", "entity_lib?/mysql"]
+migrations = [
+    "canyon_sql/migrations",
+    "dep:canyon_migrations",
+    # no `entity_lib/migrations`: a library with entities needs no feature for them
+    "dep:entity_lib",
+]

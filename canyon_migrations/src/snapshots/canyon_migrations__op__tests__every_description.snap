@@ -19,6 +19,9 @@ drop_identity: stop generating player.id
 add_foreign_key: add foreign key player (league) to league
 drop_foreign_key: drop foreign key player_league_fkey of player
 fill_column: fill empty values of player.age
+create_table_with_unique: create table player
+add_unique: add unique constraint to player (name)
+drop_unique: drop unique constraint player_name_ukey of player
 create_schema: create schema s
 move_table: move table player to schema s
 move_table_to_default: move table s.player to the default schema

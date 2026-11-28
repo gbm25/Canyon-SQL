@@ -15,7 +15,7 @@ mod proptests;
 #[cfg(test)]
 pub(crate) mod test_support {
     pub(crate) use crate::dialect::fixtures::{id, q};
-    use crate::dialect::{fk_name, pk_name};
+    use crate::dialect::{fk_name, pk_name, uq_name};
     use crate::model::TableDef;
 
     /// The table as introspection returns it: no entity, every constraint named.
@@ -27,12 +27,15 @@ pub(crate) mod test_support {
         for fk in &mut t.foreign_keys {
             fk.name.get_or_insert_with(|| fk_name(&t.name, &fk.columns));
         }
+        for u in &mut t.unique_keys {
+            u.name.get_or_insert_with(|| uq_name(&t.name, &u.columns));
+        }
         t
     }
 }
 
 pub use crate::model::{sql_type_words, type_words};
-pub use conflict::{Conflict, ConflictReport, Info, Limit, ModelIssue, Warning};
+pub use conflict::{Conflict, ConflictReport, Info, Limit, ModelIssue, NotRestorable, Warning};
 pub use decisions::Decisions;
 pub use diff::{Change, DiffOutput, KeyValue, Precheck, Risk, diff};
 pub use plan::{Plan, PlannedOp, PrecheckResults, finalize, phase};
@@ -106,10 +109,12 @@ pub fn prepare<D: DdlDialect>(
             return stop(vec![Conflict::Internal(detail)], decisions);
         }
     };
-    let mut conflicts = validate::<D>(&desired, actual);
     let (renames, from_renames) = resolve(previous.model(), &desired, &decisions);
-    conflicts.extend(from_renames);
     let mut diff = diff(&desired, actual, &previous, &renames, &decisions);
+    // Against the tables as this run's moves and renames leave them: a renamed target
+    // keeps its UNIQUEs
+    let mut conflicts = validate::<D>(&desired, &diff.after_renames);
+    conflicts.extend(from_renames);
     let mut missing: Vec<&Ident> = (desired.tables.keys())
         .filter_map(|n| n.schema.as_ref())
         .filter(|s| !existing_schemas.contains(s))
@@ -221,7 +226,7 @@ fn normalise_decisions(decisions: &Decisions, default_schema: &str) -> Decisions
 mod tests {
     use super::test_support::q;
     use super::*;
-    use crate::model::{Generated, TableDef};
+    use crate::model::{Generated, TableDef, UniqueKey};
     use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
     use canyon_core::types::SqlType::*;
 
@@ -438,6 +443,72 @@ mod tests {
                 default: "public".into(),
             })]
         );
+    }
+
+    /// `details` (`code` with a UNIQUE made by hand) as the database has it, and the
+    /// entities: `Details` on `table` with `column`, and `Entry` with a foreign key to it.
+    fn fk_to_a_renamed_target(table: &str, column: &str) -> (SchemaModel, SchemaModel, Previous) {
+        let details = |entity: Option<&str>, table: &str, column: &str| {
+            let mut t = TableDef::builder(entity.unwrap_or(""), table)
+                .column("id", Int, false)
+                .primary_key(Some(Generated::Identity))
+                .column(column, BigInt, false)
+                .build()
+                .unwrap();
+            t.entity = entity.map(Into::into);
+            t
+        };
+        let mut have = details(None, "details", "code");
+        have.primary_key.as_mut().unwrap().name = Some(crate::dialect::pk_name(&have.name));
+        have.unique_keys.push(UniqueKey {
+            name: Some(Ident::new("details_code_hand").unwrap()),
+            columns: vec![Ident::new("code").unwrap()],
+        });
+        let actual = SchemaModel::from_tables(vec![have]).unwrap();
+        let previous = Previous::Snapshot(
+            SchemaModel::from_tables(vec![details(Some("Details"), "details", "code")]).unwrap(),
+        );
+        let entry = TableDef::builder("Entry", "entry")
+            .column("id", Int, false)
+            .primary_key(Some(Generated::Identity))
+            .column("details_code", BigInt, false)
+            .foreign_key(table, column)
+            .build()
+            .unwrap();
+        let desired =
+            SchemaModel::from_tables(vec![details(Some("Details"), table, column), entry]).unwrap();
+        (desired, actual, previous)
+    }
+
+    #[test]
+    fn a_foreign_key_to_a_renamed_table_keeps_its_hand_made_unique() {
+        let (desired, actual, previous) = fk_to_a_renamed_target("details_v2", "code");
+        let mut decisions = Decisions::from_config(true, Decisions::DEFAULT_REBUILD_CONFIRM_ROWS);
+        (decisions.table_renames).insert(q("public.details"), Some(q("public.details_v2")));
+        let prepared =
+            prepare::<PgDialect>(&desired, &actual, &previous, &decisions, "public", &[]);
+        assert!(prepared.conflicts.is_empty(), "{:?}", prepared.conflicts);
+        let ops: Vec<String> = (prepared.diff.changes.iter())
+            .map(|c| c.op.describe())
+            .collect();
+        assert_eq!(ops[0], "rename table details to details_v2", "{ops:?}");
+    }
+
+    #[test]
+    fn a_foreign_key_to_a_renamed_column_keeps_its_hand_made_unique() {
+        let (desired, actual, previous) = fk_to_a_renamed_target("details", "ext_code");
+        let mut decisions = Decisions::from_config(true, Decisions::DEFAULT_REBUILD_CONFIRM_ROWS);
+        decisions.column_renames.insert(
+            (q("public.details"), Ident::new("code").unwrap()),
+            Some(Ident::new("ext_code").unwrap()),
+        );
+        let prepared =
+            prepare::<PgDialect>(&desired, &actual, &previous, &decisions, "public", &[]);
+        assert!(prepared.conflicts.is_empty(), "{:?}", prepared.conflicts);
+        let ops: Vec<String> = (prepared.diff.changes.iter())
+            .map(|c| c.op.describe())
+            .collect();
+        assert_eq!(ops[0], "rename column details.code to ext_code", "{ops:?}");
     }
 
     #[test]

@@ -69,6 +69,12 @@ pub enum ModelIssue {
         first: QualifiedName,
         second: QualifiedName,
     },
+    /// Two UNIQUE constraints Canyon names get the same name in one schema.
+    DuplicateUniqueName {
+        name: Ident,
+        first: QualifiedName,
+        second: QualifiedName,
+    },
     /// A column over a limit of `database`.
     Limit {
         table: QualifiedName,
@@ -78,6 +84,14 @@ pub enum ModelIssue {
     },
     RowTooLarge {
         table: QualifiedName,
+        bytes: u64,
+        max: u64,
+        database: &'static str,
+    },
+    /// A key of more than one column whose index entry can be longer than `database` takes.
+    KeyTooLong {
+        table: QualifiedName,
+        columns: Vec<Ident>,
         bytes: u64,
         max: u64,
         database: &'static str,
@@ -126,7 +140,7 @@ impl fmt::Display for ModelIssue {
                 target,
             } => write!(
                 f,
-                "{table}: the foreign key ({}) must reference the primary key of `{target}`.\n     Point it at the key column(s) of that table.",
+                "{table}: the foreign key ({}) must reference the primary key of `{target}`, a column marked `#[canyon_column(unique)]`, or columns with a UNIQUE constraint in the database.\n     Point it at the key column(s), or mark the target field `#[canyon_column(unique)]`.",
                 names(columns)
             ),
             Self::DuplicateForeignKeyName {
@@ -136,6 +150,14 @@ impl fmt::Display for ModelIssue {
             } => write!(
                 f,
                 "foreign keys on `{first}` and `{second}` both get the name `{name}`.\n     SQL Server and MySQL need it unique in the schema. Rename one of the tables or columns."
+            ),
+            Self::DuplicateUniqueName {
+                name,
+                first,
+                second,
+            } => write!(
+                f,
+                "UNIQUE constraints on `{first}` and `{second}` both get the name `{name}`.\n     Canyon keeps these names unique in the schema, as PostgreSQL and SQL Server need. Rename one of the tables or columns."
             ),
             Self::Limit {
                 table,
@@ -170,6 +192,17 @@ impl fmt::Display for ModelIssue {
                 f,
                 "{table}: a row can take {bytes} bytes, {database}'s limit is {max}.\n     Lower some `length` values, or use `String` without `length` for long text."
             ),
+            Self::KeyTooLong {
+                table,
+                columns,
+                bytes,
+                max,
+                database,
+            } => write!(
+                f,
+                "{table}: the key on ({}) can take {bytes} bytes, {database}'s limit for it is {max}.\n     Lower the `length` of its text columns.",
+                names(columns)
+            ),
             Self::NullableKey { table, column } => write!(
                 f,
                 "{table}: `{column}` is in the primary key, so it can't be nullable.\n     Use a type that isn't an `Option` for that field."
@@ -180,6 +213,26 @@ impl fmt::Display for ModelIssue {
             ),
         }
     }
+}
+
+/// Why Canyon can't drop a foreign key and add it back as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotRestorable {
+    /// It has options Canyon doesn't write (`ON DELETE CASCADE`, `DEFERRABLE`, …).
+    /// `managed`: its table has an entity, so Canyon would add it back without them.
+    Options { options: String, managed: bool },
+    /// The connection has no right to alter its table.
+    NoAlter,
+    /// `target.target_column` changes type, and the key's `column`, on a table Canyon
+    /// doesn't manage, keeps the old one: the database won't take it back. Compared as
+    /// types, so PostgreSQL's `int` key to a `bigint` is refused too, though it would
+    /// take it.
+    TypeChange {
+        column: Ident,
+        target: QualifiedName,
+        target_column: Ident,
+    },
 }
 
 /// Something that stops a plan until the user decides or fixes it.
@@ -237,6 +290,52 @@ pub enum Conflict {
     DuplicateKeyValues {
         table: QualifiedName,
         columns: Vec<Ident>,
+    },
+    /// Rows that share a value block a new UNIQUE constraint.
+    DuplicateUniqueValues {
+        table: QualifiedName,
+        columns: Vec<Ident>,
+    },
+    /// A fill would write one value into the empty rows of a column a UNIQUE uses.
+    FillBreaksUnique {
+        table: QualifiedName,
+        column: Ident,
+    },
+    /// A primary key the plan drops or moves is the target of a foreign key the plan
+    /// keeps (one Canyon doesn't manage): adding the key back would fail.
+    KeyReferenced {
+        table: QualifiedName,
+        columns: Vec<Ident>,
+        referenced_by: QualifiedName,
+    },
+    /// The name Canyon gives a new UNIQUE is taken in the database by an object the
+    /// model can't see (PostgreSQL: any relation of the schema; SQL Server: any object
+    /// of the schema; any backend: an index of the table).
+    UniqueNameTaken {
+        table: QualifiedName,
+        name: Ident,
+    },
+    /// A UNIQUE constraint the plan drops is the target of a foreign key the plan keeps
+    /// (one Canyon doesn't manage): the database refuses the drop.
+    UniqueReferenced {
+        table: QualifiedName,
+        columns: Vec<Ident>,
+        referenced_by: QualifiedName,
+    },
+    /// The plan has to drop the foreign key `name` of `table` (to change what it uses)
+    /// and Canyon can't do it safely: see [`NotRestorable`].
+    ForeignKeyNotRestorable {
+        table: QualifiedName,
+        name: Ident,
+        reason: NotRestorable,
+    },
+    /// SQL Server rebuilds `table`, and a foreign key of `referenced_by` points at
+    /// columns that are neither its primary key nor one of its UNIQUE constraints (a
+    /// unique index): the rebuild loses the index and the key can't be added back.
+    RebuildLosesKey {
+        table: QualifiedName,
+        columns: Vec<Ident>,
+        referenced_by: QualifiedName,
     },
     OrphanRows {
         table: QualifiedName,
@@ -359,6 +458,84 @@ impl fmt::Display for Conflict {
             Self::DuplicateKeyValues { table, columns } => write!(
                 f,
                 "{table}: the new primary key ({}) has repeated values.\n     Fix those rows first.",
+                names(columns)
+            ),
+            Self::DuplicateUniqueValues { table, columns } => write!(
+                f,
+                "{table}: can't add UNIQUE ({}): some rows share a value.\n     Fix those rows first.",
+                names(columns)
+            ),
+            Self::FillBreaksUnique { table, column } => write!(
+                f,
+                "{table}: `{column}` has a UNIQUE constraint, so the value set for its empty rows would repeat.\n     Fill those rows by hand first."
+            ),
+            Self::KeyReferenced {
+                table,
+                columns,
+                referenced_by,
+            } => write!(
+                f,
+                "{table}: the primary key on ({}) would be dropped or moved, but a foreign key of `{referenced_by}` references it.\n     Drop that foreign key by hand first, or keep a key on those columns.",
+                names(columns)
+            ),
+            Self::UniqueNameTaken { table, name } => write!(
+                f,
+                "{table}: the new UNIQUE constraint's name `{name}` is taken in the database by an object Canyon doesn't see (an index, a table or another constraint).\n     Rename or drop that object by hand first, or rename the table or column the name comes from."
+            ),
+            Self::UniqueReferenced {
+                table,
+                columns,
+                referenced_by,
+            } => write!(
+                f,
+                "{table}: the UNIQUE constraint on ({}) would be dropped, but a foreign key of `{referenced_by}` references it.\n     Drop that foreign key by hand first, or keep the UNIQUE.",
+                names(columns)
+            ),
+            Self::ForeignKeyNotRestorable {
+                table,
+                name,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "{table}: the plan has to drop the foreign key `{name}` and add it back, but "
+                )?;
+                const BY_HAND: &str = "\n     Drop that foreign key by hand before the run and add it back after, or keep what it uses as it is.";
+                match reason {
+                    NotRestorable::Options {
+                        options,
+                        managed: false,
+                    } => write!(
+                        f,
+                        "it has options Canyon doesn't write back ({options}).{BY_HAND}"
+                    ),
+                    NotRestorable::Options {
+                        options,
+                        managed: true,
+                    } => write!(
+                        f,
+                        "it has {options}, which Canyon doesn't model: it would add the key back without it.\n     Remove {options} from that key by hand first, or leave out the change that needs it dropped."
+                    ),
+                    NotRestorable::NoAlter => {
+                        write!(f, "Canyon has no right to alter `{table}`.{BY_HAND}")
+                    }
+                    NotRestorable::TypeChange {
+                        column,
+                        target,
+                        target_column,
+                    } => write!(
+                        f,
+                        "`{target}.{target_column}` changes type and `{table}.{column}`, on a table Canyon doesn't manage, keeps its own, so the database wouldn't take the key back.{BY_HAND}"
+                    ),
+                }
+            }
+            Self::RebuildLosesKey {
+                table,
+                columns,
+                referenced_by,
+            } => write!(
+                f,
+                "{table}: SQL Server has to rebuild the table, and a foreign key of `{referenced_by}` references ({}), which is neither its primary key nor a UNIQUE constraint (a unique index?). The rebuild would lose it.\n     Make it a UNIQUE constraint, or drop that foreign key by hand first.",
                 names(columns)
             ),
             Self::OrphanRows {
@@ -565,7 +742,12 @@ mod tests {
             Conflict::InvalidModel(ModelIssue::DuplicateForeignKeyName {
                 name: id("a_b_c_fkey"),
                 first: q("a_b"),
-                second: q("a.b_c"),
+                second: q("a"),
+            }),
+            Conflict::InvalidModel(ModelIssue::DuplicateUniqueName {
+                name: id("a_b_c_ukey"),
+                first: q("a_b"),
+                second: q("a"),
             }),
             Conflict::InvalidModel(ModelIssue::Limit {
                 table: q("player"),
@@ -601,6 +783,13 @@ mod tests {
                 table: q("player"),
                 bytes: 80_008,
                 max: 65_535,
+                database: "MySQL",
+            }),
+            Conflict::InvalidModel(ModelIssue::KeyTooLong {
+                table: q("player"),
+                columns: vec![id("slug"), id("season")],
+                bytes: 3076,
+                max: 3072,
                 database: "MySQL",
             }),
             Conflict::InvalidModel(ModelIssue::NullableKey {
@@ -663,6 +852,33 @@ mod tests {
                 table: q("league"),
                 columns: vec![id("slug")],
             },
+            Conflict::DuplicateUniqueValues {
+                table: q("league"),
+                columns: vec![id("slug")],
+            },
+            Conflict::FillBreaksUnique {
+                table: q("league"),
+                column: id("code"),
+            },
+            Conflict::KeyReferenced {
+                table: q("league"),
+                columns: vec![id("id")],
+                referenced_by: q("player"),
+            },
+            Conflict::UniqueNameTaken {
+                table: q("league"),
+                name: id("league_slug_ukey"),
+            },
+            Conflict::UniqueReferenced {
+                table: q("league"),
+                columns: vec![id("slug")],
+                referenced_by: q("player"),
+            },
+            Conflict::RebuildLosesKey {
+                table: q("league"),
+                columns: vec![id("code")],
+                referenced_by: q("player"),
+            },
             Conflict::OrphanRows {
                 table: q("player"),
                 columns: vec![id("league")],
@@ -696,6 +912,36 @@ mod tests {
                 table: q("league"),
                 column: id("founded"),
                 column_type: Logical::Other(NativeType::named("datetime", "datetime")),
+            },
+            Conflict::ForeignKeyNotRestorable {
+                table: q("s1.player"),
+                name: id("player_league_fkey"),
+                reason: NotRestorable::Options {
+                    options: "ON DELETE CASCADE".into(),
+                    managed: false,
+                },
+            },
+            Conflict::ForeignKeyNotRestorable {
+                table: q("player"),
+                name: id("player_league_fkey"),
+                reason: NotRestorable::Options {
+                    options: "ON DELETE CASCADE".into(),
+                    managed: true,
+                },
+            },
+            Conflict::ForeignKeyNotRestorable {
+                table: q("s1.player"),
+                name: id("player_league_fkey"),
+                reason: NotRestorable::NoAlter,
+            },
+            Conflict::ForeignKeyNotRestorable {
+                table: q("s1.player"),
+                name: id("player_league_fkey"),
+                reason: NotRestorable::TypeChange {
+                    column: id("league"),
+                    target: q("league"),
+                    target_column: id("id"),
+                },
             },
             Conflict::Internal("no such table `league`".into()),
         ]

@@ -118,6 +118,7 @@ impl<D: DdlDialect> DdlWriter<D> {
     }
 
     /// Just the text, for a quoted name passed as a parameter value.
+    #[cfg_attr(not(any(feature = "postgres", feature = "mssql")), allow(dead_code))]
     pub(crate) fn into_sql(self) -> String {
         self.sql
     }

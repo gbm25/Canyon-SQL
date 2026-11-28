@@ -1,0 +1,10 @@
+---
+source: canyon_migrations/src/dialect/mysql.rs
+expression: "render::<MySql>(&op, &actual, \"canyon\")"
+---
+ALTER TABLE `player` RENAME COLUMN `name` TO `nick`
+  params: []
+  transactional: false
+ALTER TABLE `player` RENAME INDEX `player_name_ukey` TO `player_nick_ukey`
+  params: []
+  transactional: false

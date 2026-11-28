@@ -81,7 +81,7 @@ impl EntityFieldAnnotation {
         for arg in &args {
             match arg_key(arg)?.as_str() {
                 "references" if reference.is_none() => {
-                    reference = Some(parse_foreign_key_reference(arg)?);
+                    reference = Some(parse_foreign_key_reference(&arg.value)?);
                 }
                 "references" => {
                     return Err(syn::Error::new_spanned(
@@ -150,17 +150,17 @@ fn parse_string_value(arg: &MetaNameValue) -> syn::Result<String> {
     }
 }
 
-fn parse_foreign_key_reference(arg: &MetaNameValue) -> syn::Result<(Path, Ident)> {
-    let Expr::Path(reference) = &arg.value else {
+pub(crate) fn parse_foreign_key_reference(value: &Expr) -> syn::Result<(Path, Ident)> {
+    let Expr::Path(reference) = value else {
         return Err(syn::Error::new_spanned(
-            &arg.value,
+            value,
             "Expected a typed foreign-key reference such as `Team::id`",
         ));
     };
 
     if reference.qself.is_some() {
         return Err(syn::Error::new_spanned(
-            &arg.value,
+            value,
             "Qualified self types are not supported in foreign-key references",
         ));
     }
@@ -172,7 +172,7 @@ fn parse_foreign_key_reference(arg: &MetaNameValue) -> syn::Result<(Path, Ident)
         .map(|pair| pair.into_value())
         .ok_or_else(|| {
             syn::Error::new_spanned(
-                &arg.value,
+                value,
                 "A foreign-key reference must contain an entity and a field",
             )
         })?;
@@ -183,7 +183,7 @@ fn parse_foreign_key_reference(arg: &MetaNameValue) -> syn::Result<(Path, Ident)
 
     if entity.segments.is_empty() || !matches!(field.arguments, PathArguments::None) {
         return Err(syn::Error::new_spanned(
-            &arg.value,
+            value,
             "A foreign-key reference must have the form `Entity::field`",
         ));
     }

@@ -7,7 +7,8 @@
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
 use super::{SNAPSHOT_TABLE, exists_body, length_param, restated, rewritable};
 use super::{actual_column, actual_type, add_foreign_key, add_primary_key, desired_type};
-use super::{drop_constraint, fk_name, known, one, pk_name, renamed_constraints};
+use super::{add_unique, drop_constraint, fk_name, inline_uniques, known, one, pk_name};
+use super::{renamed_column_uniques, renamed_constraints};
 use crate::model::{ColumnDef, ColumnDefault, Ident, Length, Logical, NativeType};
 use crate::model::{QualifiedName, TableDef};
 use crate::op::{Ctx, Op, Param, Statement};
@@ -26,12 +27,38 @@ impl DdlDialect for MsSql {
     const MAX_KEY_LENGTH: Option<u32> = Some(450);
     const MAX_LENGTH: u32 = 4000;
     const MAX_PRECISION: u8 = 7;
+    // Assumes a clustered key (900 bytes); a nonclustered PK takes 1700, so this can stop a key
+    // the server would take when a clustered index already exists.
+    const MAX_PRIMARY_KEY_BYTES: Option<u64> = Some(900);
+    const MAX_UNIQUE_KEY_BYTES: Option<u64> = Some(1700);
     const KEY_COLUMNS_BLOCK_TYPE_CHANGE: bool = true;
+    const UNIQUE_NULLS_DISTINCT: bool = false;
     const REWRITES_COLUMN: bool = true;
     const GENERATED_BLOCKS_BASE_TYPE_CHANGE: bool = true;
     // The value goes as nvarchar and the server converts it
     const TEXT_PARAM_TYPES: &'static [&'static str] =
         &["char", "varchar", "nchar", "text", "ntext"];
+
+    // nvarchar: 2 bytes per character
+    fn key_bytes(ty: SqlType) -> u64 {
+        // time and datetime2 take 3 to 5 bytes for the fraction, plus 3 for the date
+        let fraction = |p: u8| match p {
+            0..=2 => 3,
+            3..=4 => 4,
+            _ => 5,
+        };
+        match ty {
+            SqlType::Bool => 1,
+            SqlType::SmallInt => 2,
+            SqlType::Int => 4,
+            SqlType::BigInt => 8,
+            SqlType::Text { max_len } => 2 * u64::from(max_len.unwrap_or(0)),
+            SqlType::Date => 3,
+            SqlType::Time { precision } => fraction(precision),
+            SqlType::Timestamp { precision } => 3 + fraction(precision),
+            _ => 0,
+        }
+    }
 
     fn type_sql(ty: SqlType) -> Result<TypeSql, LowerError> {
         Ok(TypeSql::new(match ty {
@@ -74,7 +101,7 @@ impl DdlDialect for MsSql {
         format!("N'{}'", value.replace('\'', "''"))
     }
 
-    fn precheck(p: &Precheck, _default_schema: &str) -> Statement {
+    fn precheck(p: &Precheck, default_schema: &str) -> Statement {
         let mut w = W::new();
         match p {
             Precheck::RowEstimate(table) => {
@@ -85,6 +112,25 @@ impl DdlDialect for MsSql {
                     .raw("WHERE p.object_id = OBJECT_ID(")
                     .param(Param::Text(name.into_sql()))
                     .raw(") AND p.index_id IN (0, 1)");
+            }
+            // Constraint names are objects of the schema; index names are per table
+            Precheck::NameTaken {
+                schema,
+                table,
+                name,
+            } => {
+                let schema = schema.as_ref().map_or(default_schema, Ident::as_str);
+                let mut quoted = W::new();
+                quoted.qualified(table);
+                w.raw("SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.objects WHERE name = ")
+                    .param(Param::Text(name.to_string()))
+                    .raw(" AND schema_id = SCHEMA_ID(")
+                    .param(Param::Text(schema.to_owned()))
+                    .raw(")) OR EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(")
+                    .param(Param::Text(quoted.into_sql()))
+                    .raw(") AND name = ")
+                    .param(Param::Text(name.to_string()))
+                    .raw(") THEN 1 ELSE 0 END AS BIGINT)");
             }
             Precheck::RowCount(table) => {
                 w.raw("SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT TOP (2) 1 AS canyon_one FROM ")
@@ -152,12 +198,9 @@ impl DdlDialect for MsSql {
                     name: to.clone(),
                 };
                 let constraints = renamed_constraints(ctx.actual_table(from), from, &renamed);
-                let pairs = constraints.primary_key.into_iter().chain(
-                    constraints
-                        .foreign_keys
-                        .into_iter()
-                        .map(|(_, old, new)| (old, new)),
-                );
+                let pairs = (constraints.primary_key.into_iter())
+                    .chain((constraints.foreign_keys.into_iter()).map(|(_, old, new)| (old, new)))
+                    .chain(constraints.uniques);
                 for (old, new) in pairs {
                     let constraint = QualifiedName {
                         schema: from.schema.clone(),
@@ -182,11 +225,26 @@ impl DdlDialect for MsSql {
                 column_def(&mut w, column, false)?;
                 one(w)
             }
-            Op::RenameColumn { table, from, to } => Ok(vec![sp_rename(
-                object_name(table, Some(from)),
-                to.as_str(),
-                Some("COLUMN"),
-            )]),
+            Op::RenameColumn { table, from, to } => {
+                let mut out = vec![sp_rename(
+                    object_name(table, Some(from)),
+                    to.as_str(),
+                    Some("COLUMN"),
+                )];
+                // A UNIQUE Canyon named after the column follows it
+                for (old, new) in renamed_column_uniques(ctx.actual_table(table), table, from, to) {
+                    let constraint = QualifiedName {
+                        schema: table.schema.clone(),
+                        name: old,
+                    };
+                    out.push(sp_rename(
+                        object_name(&constraint, None),
+                        new.as_str(),
+                        Some("OBJECT"),
+                    ));
+                }
+                Ok(out)
+            }
             Op::FillColumn {
                 table,
                 column,
@@ -243,6 +301,8 @@ impl DdlDialect for MsSql {
                 to,
                 column_map,
             } => rebuild(from, to, column_map),
+            Op::AddUnique { table, key } => one(add_unique::<Self>(table, key)),
+            Op::DropUnique { table, name } => one(drop_constraint::<Self>(table, name)),
             // `needs_rebuild`: the planner sends a RebuildTable instead
             Op::AddIdentity { .. } | Op::DropIdentity { .. } => {
                 Err(LowerError::NotForThisDialect(op.kind()))
@@ -297,7 +357,9 @@ fn column_def(w: &mut W, column: &ColumnDef, identity: bool) -> Result<(), Lower
     Ok(())
 }
 
-fn create_table(table: &TableDef, name: &QualifiedName, with_pk: bool) -> Result<W, LowerError> {
+// A rebuild's copy goes `with_keys = false`: constraint names are per schema, and the old
+// table holds them until it is dropped
+fn create_table(table: &TableDef, name: &QualifiedName, with_keys: bool) -> Result<W, LowerError> {
     let mut w = W::new();
     w.raw("CREATE TABLE ").qualified(name).raw(" (");
     for (i, column) in table.columns.iter().enumerate() {
@@ -306,13 +368,16 @@ fn create_table(table: &TableDef, name: &QualifiedName, with_pk: bool) -> Result
         }
         column_def(&mut w, column, table.is_identity(&column.name))?;
     }
-    if let (true, Some(pk)) = (with_pk, &table.primary_key) {
+    if let (true, Some(pk)) = (with_keys, &table.primary_key) {
         let pk_ident = pk.name.clone().unwrap_or_else(|| pk_name(&table.name));
         w.raw(", CONSTRAINT ")
             .ident(&pk_ident)
             .raw(" PRIMARY KEY (")
             .idents(&pk.columns)
             .raw(")");
+    }
+    if with_keys {
+        inline_uniques(&mut w, table);
     }
     w.raw(")");
     Ok(w)
@@ -456,8 +521,13 @@ fn rebuild(
         to.name.name.as_str(),
         None,
     ));
+    // Keys back in the order foreign keys need them: the primary key, then the uniques
+    // (hand-made ones too, under their own names)
     if let Some(pk) = &to.primary_key {
         out.push(add_primary_key::<MsSql>(&to.name, pk).finish());
+    }
+    for key in &to.unique_keys {
+        out.push(add_unique::<MsSql>(&to.name, key).finish());
     }
     // The defaults went with the old table; their names are free again now
     for (old, new) in column_map {

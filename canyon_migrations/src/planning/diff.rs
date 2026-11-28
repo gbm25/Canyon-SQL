@@ -4,10 +4,10 @@ use super::conflict::{Conflict, Info, Warning};
 use super::decisions::Decisions;
 use super::plan::fits;
 use super::rename::{Previous, Renames};
-use crate::dialect::{fk_name, pk_name};
+use crate::dialect::{fk_name, is_canyon_unique, pk_name, uq_name};
 use crate::model::{
     ColumnDef, Compat, ForeignKey, Ident, Logical, PrimaryKey, QualifiedName, SchemaModel,
-    TableDef, compat,
+    TableDef, UniqueKey, compat, same_columns,
 };
 use crate::op::{Op, Param};
 use canyon_core::types::SqlType;
@@ -52,11 +52,26 @@ pub enum Precheck {
         table: QualifiedName,
         columns: Vec<Ident>,
     },
+    /// Rows that would break a new UNIQUE constraint. Like `Duplicates`, but rows with a
+    /// NULL in a column don't count where the database lets NULLs repeat
+    /// (`DdlDialect::UNIQUE_NULLS_DISTINCT`).
+    UniqueDuplicates {
+        table: QualifiedName,
+        columns: Vec<Ident>,
+    },
     Orphans {
         table: QualifiedName,
         columns: Vec<Ident>,
         target: QualifiedName,
         target_columns: Vec<Ident>,
+    },
+    /// Something the model can't see already has `name`, the name of a new UNIQUE of
+    /// `table` (the table as the database has it now; it may not exist yet) in `schema`
+    /// (where the table ends up, `None` = the default one).
+    NameTaken {
+        schema: Option<Ident>,
+        table: QualifiedName,
+        name: Ident,
     },
     /// Rows the new key would leave pointing nowhere once the plan fills some of its
     /// columns: rows of `table` with no row of `target` holding, in each target column,
@@ -134,6 +149,9 @@ pub struct DiffOutput {
     /// Renames the diff can't apply (`RenameCycle`, `RenameTargetTaken`,
     /// `ColumnRenameTargetTaken`). Like any conflict, they stop the plan.
     pub conflicts: Vec<Conflict>,
+    /// The desired tables: their foreign keys are validated against the model, so the
+    /// planner leaves their problems to validation.
+    pub managed: BTreeSet<QualifiedName>,
 }
 
 /// The changes that bring `actual` to `desired`, once the moves and renames are applied.
@@ -150,6 +168,7 @@ pub fn diff(
 ) -> DiffOutput {
     let mut out = DiffOutput {
         actual: actual.clone(),
+        managed: desired.tables.keys().cloned().collect(),
         ..DiffOutput::default()
     };
     let mut current = actual.clone();
@@ -198,7 +217,14 @@ pub fn diff(
             None => {
                 let mut create = wanted.clone();
                 create.foreign_keys.clear();
-                found.changes.push(Change::safe(Op::CreateTable(create)));
+                let prechecks = (wanted.unique_keys.iter())
+                    .map(|u| name_taken(&wanted.name, &wanted.name, u))
+                    .collect();
+                found.changes.push(Change {
+                    op: Op::CreateTable(create),
+                    risk: Risk::Safe,
+                    prechecks,
+                });
                 for fk in &wanted.foreign_keys {
                     found.changes.push(Change::safe(Op::AddForeignKey {
                         table: wanted.name.clone(),
@@ -258,7 +284,7 @@ pub(crate) fn retarget_references(
     }
 }
 
-/// Renames a column of `t`, in its columns and its own keys.
+/// Renames a column of `t`, in its columns and its own keys (names stay as they are).
 pub(crate) fn rename_column_in(t: &mut TableDef, old: &Ident, new: &Ident) {
     let keys = t
         .primary_key
@@ -268,8 +294,9 @@ pub(crate) fn rename_column_in(t: &mut TableDef, old: &Ident, new: &Ident) {
         .foreign_keys
         .iter_mut()
         .flat_map(|fk| fk.columns.iter_mut());
+    let uniques = t.unique_keys.iter_mut().flat_map(|u| u.columns.iter_mut());
     let columns = t.columns.iter_mut().map(|c| &mut c.name);
-    for name in columns.chain(keys).chain(fks) {
+    for name in columns.chain(keys).chain(fks).chain(uniques) {
         if name == old {
             *name = new.clone();
         }
@@ -314,6 +341,47 @@ pub(crate) fn rename_column_in_model(
     rename_column_in(t, old, new);
     retarget_column_references(model, table, old, new);
     true
+}
+
+/// The name `u`, a UNIQUE of `t` (`old_t` in the database now; its columns after the
+/// renames), has once the renames ran: the dialect renames a name Canyon gave with its
+/// table and with its columns.
+pub(crate) fn unique_name_after_renames(
+    actual: &SchemaModel,
+    old_t: &QualifiedName,
+    t: &QualifiedName,
+    u: &UniqueKey,
+) -> Ident {
+    let Some(name) = &u.name else {
+        return uq_name(t, &u.columns);
+    };
+    let before = (actual.table(old_t))
+        .and_then(|a| a.unique_keys.iter().find(|k| k.name.as_ref() == Some(name)));
+    let Some(k) = before else {
+        return name.clone();
+    };
+    // Phase 2 renames the table first (a Canyon name follows it), then the columns (a
+    // name that is Canyon's for the table then follows them)
+    let after_table = if *name == uq_name(old_t, &k.columns) {
+        uq_name(t, &k.columns)
+    } else {
+        name.clone()
+    };
+    if after_table == uq_name(t, &k.columns) {
+        uq_name(t, &u.columns)
+    } else {
+        after_table
+    }
+}
+
+/// Asks whether the name a new UNIQUE `u` of `t` (`old_t` in the database now) gets is
+/// taken by something the model can't see.
+fn name_taken(t: &QualifiedName, old_t: &QualifiedName, u: &UniqueKey) -> Precheck {
+    Precheck::NameTaken {
+        schema: t.schema.clone(),
+        table: old_t.clone(),
+        name: u.name.clone().unwrap_or_else(|| uq_name(t, &u.columns)),
+    }
 }
 
 /// `t`'s name in the database before the plan: `old_names` maps the moved and renamed
@@ -477,6 +545,7 @@ impl Ctx<'_> {
             out,
         );
         self.foreign_keys(wanted, have, out);
+        self.unique_keys(wanted, have, out);
     }
 
     fn primary_key(
@@ -540,34 +609,47 @@ impl Ctx<'_> {
         // Identity travels only in AddIdentity / DropIdentity, never in the key
         let mut key = wp.clone();
         key.generated = None;
-        // New key columns hold one value (NULL or the fill value) on every row, so the
-        // existing ones decide whether there are duplicates
-        let (old_t, columns) = self.existing_part(t, &wp.columns);
-        // A column that is new or nullable now may get a fill value: the same one on
-        // every row, so only a table with one row at most keeps the key unique
-        let have = self.actual.table(&old_t);
-        let may_fill = wp.columns.iter().any(|c| {
-            let old_c = self.old_column(t, c);
-            have.and_then(|h| h.columns.iter().find(|col| col.name == old_c))
-                .is_none_or(|col| col.nullable)
-        });
-        let mut prechecks = Vec::new();
-        if !columns.is_empty() {
-            prechecks.push(Precheck::Duplicates {
-                table: old_t.clone(),
-                columns,
-            });
-        }
-        if may_fill {
-            prechecks.push(Precheck::RowCount(old_t));
-        }
         Change::checked(
             Op::AddPrimaryKey {
                 table: t.clone(),
                 key,
             },
-            prechecks,
+            self.key_prechecks(t, &wp.columns, false),
         )
+    }
+
+    /// What a new key (`unique`: a UNIQUE constraint) needs to know about the rows.
+    fn key_prechecks(&self, t: &QualifiedName, columns: &[Ident], unique: bool) -> Vec<Precheck> {
+        // New key columns hold one value (NULL or the fill value) on every row, so the
+        // existing ones decide whether there are duplicates
+        let (old_t, existing) = self.existing_part(t, columns);
+        // A column that is new or nullable now may get a fill value: the same one on
+        // every row, so only a table with one row at most keeps the key unique
+        let have = self.actual.table(&old_t);
+        let may_fill = columns.iter().any(|c| {
+            let old_c = self.old_column(t, c);
+            have.and_then(|h| h.columns.iter().find(|col| col.name == old_c))
+                .is_none_or(|col| col.nullable)
+        });
+        let mut prechecks = Vec::new();
+        if !existing.is_empty() {
+            let table = old_t.clone();
+            prechecks.push(if unique {
+                Precheck::UniqueDuplicates {
+                    table,
+                    columns: existing,
+                }
+            } else {
+                Precheck::Duplicates {
+                    table,
+                    columns: existing,
+                }
+            });
+        }
+        if may_fill {
+            prechecks.push(Precheck::RowCount(old_t));
+        }
+        prechecks
     }
 
     /// The old names of the columns the database already has.
@@ -644,6 +726,46 @@ impl Ctx<'_> {
 }
 
 impl Ctx<'_> {
+    /// Compared by columns, never by name. A declared UNIQUE the table has under any
+    /// name is kept as it is; Canyon drops only its own (`is_canyon_unique`) once no
+    /// longer declared, and leaves the others alone. Any UNIQUE on a column that goes
+    /// is dropped first: SQL Server refuses the column drop otherwise.
+    fn unique_keys(&self, wanted: &TableDef, have: &TableDef, out: &mut Found) {
+        let t = &wanted.name;
+        let goes = |c: &Ident| {
+            wanted.columns.iter().all(|w| w.name != *c)
+                && !(self.kept_columns).contains(&(t.clone(), c.clone()))
+        };
+        let mut kept: Vec<&UniqueKey> = Vec::new();
+        for h in &have.unique_keys {
+            let declared =
+                (wanted.unique_keys.iter()).any(|w| same_columns(&w.columns, &h.columns));
+            let canyon = (h.name.as_ref()).is_none_or(|n| is_canyon_unique(n, &h.columns));
+            if h.columns.iter().any(goes) || (canyon && !declared) {
+                out.changes.push(Change::safe(Op::DropUnique {
+                    table: t.clone(),
+                    name: unique_name_after_renames(self.actual, &self.old_table(t), t, h),
+                }));
+            } else {
+                kept.push(h);
+            }
+        }
+        for w in &wanted.unique_keys {
+            if kept.iter().any(|h| same_columns(&h.columns, &w.columns)) {
+                continue;
+            }
+            let mut prechecks = self.key_prechecks(t, &w.columns, true);
+            prechecks.push(name_taken(t, &self.old_table(t), w));
+            out.changes.push(Change::checked(
+                Op::AddUnique {
+                    table: t.clone(),
+                    key: w.clone(),
+                },
+                prechecks,
+            ));
+        }
+    }
+
     /// What finds rows the new key would leave pointing nowhere. A precheck can only
     /// ask about tables and columns the database has now.
     fn orphan_prechecks(&self, wanted: &TableDef, fk: &ForeignKey) -> Vec<Precheck> {
@@ -1215,6 +1337,291 @@ mod tests {
             .column("b", Int, false)
             .build()
             .unwrap()
+    }
+
+    // --- UNIQUE constraints ---
+
+    fn slugged(unique: bool) -> TableDef {
+        let b = TableDef::builder("T", "t")
+            .column("id", Int, false)
+            .primary_key(None)
+            .column("slug", text(Some(50)), false);
+        let b = if unique { b.unique() } else { b };
+        b.column("code", Int, true).build().unwrap()
+    }
+    fn with_unique(mut t: TableDef, name: &str, cols: &[&str]) -> TableDef {
+        t.unique_keys.push(UniqueKey {
+            name: Some(Ident::from_catalog(name)),
+            columns: cols.iter().map(|c| id(c)).collect(),
+        });
+        t
+    }
+    fn uq(cols: &[&str]) -> UniqueKey {
+        UniqueKey {
+            name: None,
+            columns: cols.iter().map(|c| id(c)).collect(),
+        }
+    }
+    fn name_taken(name: &str) -> Precheck {
+        Precheck::NameTaken {
+            schema: None,
+            table: q("t"),
+            name: Ident::from_catalog(name),
+        }
+    }
+    fn drop_unique(table: &str, name: &str) -> Change {
+        change(
+            Op::DropUnique {
+                table: q(table),
+                name: Ident::from_catalog(name),
+            },
+            Risk::Safe,
+            vec![],
+        )
+    }
+
+    #[test]
+    fn a_declared_unique_missing_in_the_database_is_added_and_checked() {
+        let out = run(&model(slugged(true)), &model(introspected(slugged(false))));
+        assert_eq!(
+            out.changes,
+            [change(
+                Op::AddUnique {
+                    table: q("t"),
+                    key: uq(&["slug"])
+                },
+                Risk::Checked,
+                vec![
+                    Precheck::UniqueDuplicates {
+                        table: q("t"),
+                        columns: vec![id("slug")]
+                    },
+                    name_taken("t_slug_ukey")
+                ]
+            )]
+        );
+    }
+
+    #[test]
+    fn a_unique_on_a_new_or_nullable_column_counts_the_rows_too() {
+        // A fill gives every row the same value: the planner needs to know how many
+        let desired = TableDef::builder("T", "t")
+            .column("id", Int, false)
+            .primary_key(None)
+            .column("slug", text(Some(50)), false)
+            .column("code", Int, true)
+            .unique()
+            .column("nick", text(Some(20)), false)
+            .unique()
+            .build()
+            .unwrap();
+        let out = run(
+            &model(desired.clone()),
+            &model(introspected(slugged(false))),
+        );
+        assert_eq!(
+            out.changes,
+            [
+                change(
+                    Op::AddColumn {
+                        table: q("t"),
+                        column: desired.columns[3].clone()
+                    },
+                    Risk::Checked,
+                    vec![Precheck::TableHasRows(q("t"))]
+                ),
+                change(
+                    Op::AddUnique {
+                        table: q("t"),
+                        key: uq(&["code"])
+                    },
+                    Risk::Checked,
+                    vec![
+                        Precheck::UniqueDuplicates {
+                            table: q("t"),
+                            columns: vec![id("code")]
+                        },
+                        Precheck::RowCount(q("t")),
+                        name_taken("t_code_ukey")
+                    ]
+                ),
+                change(
+                    Op::AddUnique {
+                        table: q("t"),
+                        key: uq(&["nick"])
+                    },
+                    Risk::Checked,
+                    vec![Precheck::RowCount(q("t")), name_taken("t_nick_ukey")]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_declared_unique_present_under_any_name_is_adopted() {
+        for name in ["t_slug_key", "t_slug_ukey", "slug", "UQ__t__3BD01989"] {
+            let actual = model(with_unique(introspected(slugged(false)), name, &["slug"]));
+            let out = run(&model(slugged(true)), &actual);
+            assert!(out.changes.is_empty(), "{name}: {:?}", ops(&out));
+        }
+    }
+
+    #[test]
+    fn only_canyon_uniques_no_longer_declared_are_dropped() {
+        let out = run(&model(slugged(false)), &model(introspected(slugged(true))));
+        assert_eq!(out.changes, [drop_unique("t", "t_slug_ukey")]);
+        // Hand-made ones stay, whatever their columns
+        let mut hand = introspected(slugged(false));
+        hand = with_unique(hand, "t_slug_key", &["slug"]);
+        hand = with_unique(hand, "code", &["code"]);
+        hand = with_unique(hand, "t_slug_code_hand", &["slug", "code"]);
+        let out = run(&model(slugged(false)), &model(hand));
+        assert!(out.changes.is_empty(), "{:?}", ops(&out));
+    }
+
+    #[test]
+    fn uniques_on_a_dropped_column_go_first_whoever_made_them() {
+        // SQL Server refuses to drop a column a UNIQUE uses
+        let actual = with_unique(
+            introspected(slugged(true)),
+            "t_slug_code_hand",
+            &["slug", "code"],
+        );
+        let desired = TableDef::builder("T", "t")
+            .column("id", Int, false)
+            .primary_key(None)
+            .column("code", Int, true)
+            .build()
+            .unwrap();
+        let out = run(&model(desired), &model(actual));
+        let mut found = ops(&out);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "drop column t.slug",
+                "drop unique constraint t_slug_code_hand of t",
+                "drop unique constraint t_slug_ukey of t",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dropped_unique_gets_the_name_it_has_after_the_table_rename() {
+        // `old_slug_ukey` is renamed with its table; another name stays as it is
+        let mut old = with_unique(slugged(true), "custom_ukey", &["code"]);
+        old.name = q("old");
+        let actual = model(introspected(old));
+        let renames = Renames {
+            tables: vec![(q("old"), q("t"))],
+            ..Renames::default()
+        };
+        let out = renamed(&model(slugged(false)), &actual, &renames);
+        assert_eq!(
+            ops(&out),
+            [
+                "rename table old to t",
+                "drop unique constraint t_slug_ukey of t",
+                "drop unique constraint custom_ukey of t",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_renamed_column_keeps_its_unique() {
+        let actual = model(introspected(slugged(true)));
+        let desired = TableDef::builder("T", "t")
+            .column("id", Int, false)
+            .primary_key(None)
+            .column("handle", text(Some(50)), false)
+            .unique()
+            .column("code", Int, true)
+            .build()
+            .unwrap();
+        let renames = Renames {
+            columns: vec![(q("t"), id("slug"), id("handle"))],
+            ..Renames::default()
+        };
+        let out = renamed(&model(desired), &actual, &renames);
+        assert_eq!(ops(&out), ["rename column t.slug to handle"]);
+    }
+
+    #[test]
+    fn a_unique_named_like_its_only_column_is_hand_made() {
+        // MySQL names an unnamed UNIQUE after its column, here one ending in `_ukey`
+        let mut have = introspected(slugged(false));
+        have.columns
+            .push(table(&[("order_ukey", Int, true)]).columns.remove(0));
+        have = with_unique(have, "order_ukey", &["order_ukey"]);
+        let mut want = slugged(false);
+        want.columns
+            .push(table(&[("order_ukey", Int, true)]).columns.remove(0));
+        let out = run(&model(want), &model(have));
+        assert!(out.changes.is_empty(), "{:?}", ops(&out));
+    }
+
+    #[test]
+    fn unique_names_follow_the_table_then_the_columns() {
+        // Named for the new table with the old column: the column rename renames it
+        let mut old = with_unique(
+            table(&[("id", Int, false), ("c_old", Int, false)]),
+            "t_c_old_ukey",
+            &["c_old"],
+        );
+        old.name = q("t_old");
+        let actual = model(introspected(old));
+        let renames = Renames {
+            tables: vec![(q("t_old"), q("t"))],
+            columns: vec![(q("t"), id("c_old"), id("c"))],
+            ..Renames::default()
+        };
+        let out = renamed(
+            &model(table(&[("id", Int, false), ("c", Int, false)])),
+            &actual,
+            &renames,
+        );
+        assert!(
+            ops(&out).contains(&"drop unique constraint t_c_ukey of t".to_owned()),
+            "{:?}",
+            ops(&out)
+        );
+    }
+
+    #[test]
+    fn a_canyon_unique_dropped_after_its_column_was_renamed_goes_by_the_new_name() {
+        let actual = model(introspected(slugged(true)));
+        let desired = TableDef::builder("T", "t")
+            .column("id", Int, false)
+            .primary_key(None)
+            .column("handle", text(Some(50)), false)
+            .column("code", Int, true)
+            .build()
+            .unwrap();
+        let renames = Renames {
+            columns: vec![(q("t"), id("slug"), id("handle"))],
+            ..Renames::default()
+        };
+        let out = renamed(&model(desired), &actual, &renames);
+        assert_eq!(
+            ops(&out),
+            [
+                "rename column t.slug to handle",
+                "drop unique constraint t_handle_ukey of t"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_table_creates_its_uniques_inline() {
+        let out = run(&model(slugged(true)), &SchemaModel::default());
+        assert_eq!(
+            out.changes,
+            [change(
+                Op::CreateTable(slugged(true)),
+                Risk::Safe,
+                vec![name_taken("t_slug_ukey")]
+            )]
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Reads the database's real schema into the model: tables, columns, defaults, primary
-//! and foreign keys, plus the server version. Read-only.
+//! and foreign keys, UNIQUE constraints, plus the server version. Read-only.
 
 #[cfg(feature = "mssql")]
 mod mssql;
@@ -11,8 +11,8 @@ pub(crate) mod version;
 
 use crate::dialect::{DdlDialect, DdlWriter};
 use crate::model::{
-    ColumnDef, ColumnDefault, ColumnExtra, ForeignKey, Generated, Ident, Logical, NativeType,
-    PrimaryKey, QualifiedName, SchemaModel, TableDef,
+    ColumnDef, ColumnDefault, ColumnExtra, ForeignKey, ForeignKeyExtra, Generated, Ident, Logical,
+    NativeType, PrimaryKey, QualifiedName, SchemaModel, TableDef, UniqueKey,
 };
 use crate::op::{Param, ServerVersion, Statement};
 use canyon_core::connection::contracts::DbConnection;
@@ -45,6 +45,7 @@ pub(crate) struct RawColumn {
 pub(crate) enum KeyKind {
     Primary,
     Foreign,
+    Unique,
 }
 
 /// One row per key column. `ordinal` starts at 1.
@@ -59,6 +60,10 @@ pub(crate) struct RawKey {
     pub ref_schema: Option<String>,
     pub ref_table: Option<String>,
     pub ref_column: Option<String>,
+    /// A foreign key's options Canyon doesn't write (see [`ForeignKeyExtra`]).
+    pub fk_options: Option<String>,
+    /// The connection may alter the key's table.
+    pub alterable: bool,
 }
 
 /// What the database has.
@@ -75,6 +80,8 @@ pub struct Catalog {
     /// Which of Canyon's own tables exist in the default schema, sorted. They are not in
     /// `model`.
     pub canyon_tables: Vec<String>,
+    /// The tables of the asked schemas, plus the tables of any other schema with a
+    /// foreign key into them: those come with that key and its columns only.
     pub model: SchemaModel,
 }
 
@@ -173,6 +180,19 @@ pub(crate) trait Reader {
     /// The keys query, filtered like the columns one.
     fn keys_query(w: &mut DdlWriter<Self::Dialect>, schemas: &[String]);
     fn keys(rows: &CanyonRows) -> Result<Vec<RawKey>, IntrospectError>;
+    /// The foreign keys of the tables outside `schemas` that point at a table in them,
+    /// rows like the keys query's. `tables`: (schema, table) of each table read in them.
+    fn incoming_keys_query(
+        w: &mut DdlWriter<Self::Dialect>,
+        schemas: &[String],
+        tables: &[(&str, &str)],
+    );
+    /// The columns query for the tables of `keys` (what the query above found).
+    fn incoming_columns_query(
+        w: &mut DdlWriter<Self::Dialect>,
+        schemas: &[String],
+        keys: &[RawKey],
+    );
     fn schema_names(rows: &CanyonRows) -> Result<Vec<String>, IntrospectError>;
 }
 
@@ -196,11 +216,32 @@ async fn read<R: Reader>(
         R::columns_query(&mut w, &wanted);
         R::columns(&run(conn, &w.finish(), "columns").await?)?
     };
-    let keys = {
+    let mut keys = {
         let mut w = DdlWriter::<R::Dialect>::new();
         R::keys_query(&mut w, &wanted);
         R::keys(&run(conn, &w.finish(), "keys").await?)?
     };
+    // Foreign keys from any other schema into the wanted ones: a plan that drops what
+    // they reference has to see them. Their tables come with those keys' columns only
+    let mut tables: Vec<(&str, &str)> = (columns.iter())
+        .map(|c| (c.schema.as_str(), c.table.as_str()))
+        .collect();
+    tables.dedup();
+    let incoming = if tables.is_empty() {
+        Vec::new()
+    } else {
+        let mut w = DdlWriter::<R::Dialect>::new();
+        R::incoming_keys_query(&mut w, &wanted, &tables);
+        R::keys(&run(conn, &w.finish(), "foreign keys into the model").await?)?
+    };
+    let mut columns = columns;
+    if !incoming.is_empty() {
+        let mut w = DdlWriter::<R::Dialect>::new();
+        R::incoming_columns_query(&mut w, &wanted, &incoming);
+        let theirs = R::columns(&run(conn, &w.finish(), "columns of those keys").await?)?;
+        columns.extend(key_columns_only(theirs, &incoming));
+        keys.extend(incoming);
+    }
     let existing_schemas = if schemas.is_empty() {
         Vec::new()
     } else {
@@ -235,6 +276,17 @@ async fn read<R: Reader>(
     })
 }
 
+/// The columns of `theirs` that a key of `keys` uses: a table outside the model comes
+/// with what its foreign keys need, nothing Canyon could diff.
+fn key_columns_only(theirs: Vec<RawColumn>, keys: &[RawKey]) -> Vec<RawColumn> {
+    (theirs.into_iter())
+        .filter(|c| {
+            (keys.iter())
+                .any(|k| k.schema == c.schema && k.table == c.table && k.column == c.column)
+        })
+        .collect()
+}
+
 /// Runs one catalog query with its bound parameters.
 async fn run(
     conn: &impl DbConnection,
@@ -254,6 +306,23 @@ pub(crate) fn bind_list<D: DdlDialect>(w: &mut DdlWriter<D>, names: &[String]) {
             w.raw(", ");
         }
         w.param(Param::Text(name.clone()));
+    }
+    w.raw(")");
+}
+
+/// `((<a1>, <b1>), (<a2>, <b2>), …)` with the values bound: for a row-value `IN`.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+pub(crate) fn bind_rows<D: DdlDialect, const N: usize>(w: &mut DdlWriter<D>, rows: &[[&str; N]]) {
+    w.raw("(");
+    for (i, row) in rows.iter().enumerate() {
+        w.raw(if i > 0 { ", (" } else { "(" });
+        for (j, value) in row.iter().enumerate() {
+            if j > 0 {
+                w.raw(", ");
+            }
+            w.param(Param::Text((*value).to_owned()));
+        }
+        w.raw(")");
     }
     w.raw(")");
 }
@@ -302,6 +371,7 @@ pub(crate) fn build_model(
             columns: Vec::new(),
             primary_key: None,
             foreign_keys: Vec::new(),
+            unique_keys: Vec::new(),
         });
         table.columns.push(ColumnDef {
             name: column,
@@ -353,10 +423,21 @@ pub(crate) fn build_model(
                             columns: vec![column],
                             ref_table: qualify(default_schema, ref_schema, ref_table),
                             ref_columns: vec![ref_column],
+                            extra: ForeignKeyExtra {
+                                options: key.fk_options.clone(),
+                                no_alter: !key.alterable,
+                            },
                         });
                     }
                 }
             }
+            KeyKind::Unique => match table.unique_keys.iter_mut().find(|u| u.name == name) {
+                Some(unique) => unique.columns.push(column),
+                None => table.unique_keys.push(UniqueKey {
+                    name,
+                    columns: vec![column],
+                }),
+            },
         }
     }
 
@@ -409,6 +490,8 @@ mod tests {
             ref_schema: refs.map(|r| r.0.into()),
             ref_table: refs.map(|r| r.1.into()),
             ref_column: refs.map(|r| r.2.into()),
+            fk_options: None,
+            alterable: true,
         }
     }
 
@@ -595,6 +678,49 @@ mod tests {
     }
 
     #[test]
+    fn unique_keys_are_grouped_by_name_in_key_order() {
+        let id = Ident::from_catalog;
+        let m = build_model(
+            P,
+            vec![
+                col(P, "t", "id", false, false),
+                col(P, "t", "a", false, false),
+                col(P, "t", "b", false, false),
+            ],
+            vec![
+                key((P, "t"), "t_pkey", KeyKind::Primary, "id", 1, None),
+                key((P, "t"), "t_ab_hand", KeyKind::Unique, "a", 2, None),
+                key((P, "t"), "t_ab_hand", KeyKind::Unique, "b", 1, None),
+                key((P, "t"), "t_a_ukey", KeyKind::Unique, "a", 1, None),
+                // A table Canyon keeps for itself stays out, uniques included
+                key(
+                    (P, "canyon_migration_history"),
+                    "h_ukey",
+                    KeyKind::Unique,
+                    "id",
+                    1,
+                    None,
+                ),
+            ],
+            logical,
+        )
+        .unwrap();
+        let t = table(&m, "t");
+        let uniques: Vec<(Option<Ident>, Vec<Ident>)> = (t.unique_keys.iter())
+            .map(|u| (u.name.clone(), u.columns.clone()))
+            .collect();
+        assert_eq!(
+            uniques,
+            [
+                (Some(id("t_a_ukey")), vec![id("a")]),
+                (Some(id("t_ab_hand")), vec![id("b"), id("a")]),
+            ]
+        );
+        assert_eq!(t.primary_key.as_ref().unwrap().columns, [id("id")]);
+        assert!(t.foreign_keys.is_empty());
+    }
+
+    #[test]
     fn a_foreign_key_without_its_reference_is_an_error() {
         let mut broken = key((P, "t"), "t_x_fkey", KeyKind::Foreign, "x", 1, None);
         broken.ref_table = Some("u".into());
@@ -608,5 +734,53 @@ mod tests {
             result,
             Err(IntrospectError::Decode { stage: "keys", .. })
         ));
+    }
+
+    /// A table outside the model with a foreign key into it: only that key's columns,
+    /// its options and the right to alter it come along.
+    #[test]
+    fn a_foreign_key_from_another_schema_brings_its_columns_only() {
+        let id = Ident::from_catalog;
+        let mut fk = key(
+            ("s2", "audit"),
+            "audit_l_fkey",
+            KeyKind::Foreign,
+            "l",
+            1,
+            Some((P, "league", "id")),
+        );
+        fk.fk_options = Some("ON DELETE CASCADE".into());
+        fk.alterable = false;
+        let theirs = vec![
+            col("s2", "audit", "id", false, true),
+            col("s2", "audit", "l", true, false),
+            col("s2", "audit", "note", true, false),
+        ];
+        let mut columns = vec![col(P, "league", "id", false, true)];
+        columns.extend(key_columns_only(theirs, std::slice::from_ref(&fk)));
+        let league_pk = key(
+            (P, "league"),
+            "league_pkey",
+            KeyKind::Primary,
+            "id",
+            1,
+            None,
+        );
+        let m = build_model(P, columns, vec![league_pk, fk], logical).unwrap();
+        let audit = table(&m, "s2.audit");
+        assert_eq!(audit.entity, None);
+        let names: Vec<_> = audit.columns.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(names, [id("l")]);
+        assert!(audit.primary_key.is_none() && audit.unique_keys.is_empty());
+        let fk = &audit.foreign_keys[0];
+        assert_eq!(fk.ref_table.to_string(), "league");
+        assert_eq!(
+            fk.extra,
+            ForeignKeyExtra {
+                options: Some("ON DELETE CASCADE".into()),
+                no_alter: true,
+            }
+        );
+        assert!(table(&m, "league").foreign_keys.is_empty());
     }
 }

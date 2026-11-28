@@ -2,7 +2,8 @@
 //! in random ways, and the plan has to bring it back.
 
 use super::*;
-use crate::dialect::DdlDialect;
+use crate::dialect::{DdlDialect, is_canyon_unique};
+use crate::model::same_columns;
 use crate::model::*;
 use canyon_core::types::SqlType;
 use proptest::prelude::*;
@@ -23,7 +24,10 @@ fn sql_type() -> impl Strategy<Value = SqlType> {
 
 prop_compose! {
     fn table_def(index: usize)(
-        cols in prop::collection::vec((sql_type(), any::<bool>()), 1..5),
+        cols in prop::collection::vec(
+            (sql_type(), any::<bool>(), prop::bool::weighted(0.25)),
+            1..5,
+        ),
         with_pk in any::<bool>(),
         identity in any::<bool>(),
         in_s1 in any::<bool>(),
@@ -37,8 +41,12 @@ prop_compose! {
         if with_pk {
             b = b.primary_key(identity.then_some(Generated::Identity));
         }
-        for (i, (ty, nullable)) in cols.into_iter().enumerate() {
+        for (i, (ty, nullable, unique)) in cols.into_iter().enumerate() {
             b = b.column(&format!("c{i}"), ty, nullable);
+            // A text key needs a length on SQL Server and MySQL (`TextKeyNeedsLength`)
+            if unique && ty != (SqlType::Text { max_len: None }) {
+                b = b.unique();
+            }
         }
         b.build().unwrap()
     }
@@ -54,6 +62,7 @@ prop_compose! {
                 columns: vec![Ident::new("id").unwrap()],
                 ref_table: tables[0].name.clone(),
                 ref_columns: vec![Ident::new("id").unwrap()],
+                extra: ForeignKeyExtra::default(),
             };
             tables[1].foreign_keys.push(fk);
         }
@@ -77,6 +86,12 @@ enum Mutation {
     RenameTable,
     /// The column as `<name>_old`.
     RenameColumn(usize),
+    /// Canyon's uniques gone.
+    DropUniques,
+    /// A UNIQUE made by hand on the column: Canyon leaves it alone.
+    HandUnique(usize),
+    /// A UNIQUE Canyon made on the column, no longer declared: Canyon drops it.
+    OwnedUnique(usize),
 }
 
 fn mutation() -> impl Strategy<Value = Mutation> {
@@ -92,6 +107,9 @@ fn mutation() -> impl Strategy<Value = Mutation> {
         Just(Mutation::MoveSchema),
         Just(Mutation::RenameTable),
         (0usize..6).prop_map(Mutation::RenameColumn),
+        Just(Mutation::DropUniques),
+        (0usize..6).prop_map(Mutation::HandUnique),
+        (0usize..6).prop_map(Mutation::OwnedUnique),
     ]
 }
 
@@ -148,8 +166,14 @@ fn mutate(desired: &SchemaModel, muts: &[Mutation]) -> SchemaModel {
                 }
                 let keys = t.primary_key.iter_mut().flat_map(|pk| &mut pk.columns);
                 let fks = t.foreign_keys.iter_mut().flat_map(|fk| &mut fk.columns);
+                let uniques = t.unique_keys.iter_mut().flat_map(|u| &mut u.columns);
                 let cols = t.columns.iter_mut().map(|c| &mut c.name);
-                for c in cols.chain(keys).chain(fks).filter(|c| **c == old) {
+                for c in cols
+                    .chain(keys)
+                    .chain(fks)
+                    .chain(uniques)
+                    .filter(|c| **c == old)
+                {
                     *c = new.clone();
                 }
                 let refs = (m.tables.values_mut())
@@ -174,6 +198,7 @@ fn mutate(desired: &SchemaModel, muts: &[Mutation]) -> SchemaModel {
                     t.primary_key = None;
                 }
                 t.foreign_keys.retain(|fk| !fk.columns.contains(&c));
+                t.unique_keys.retain(|u| !u.columns.contains(&c));
             }
             Mutation::ChangeType(i, ty) if *i < t.columns.len() => {
                 t.columns[*i].ty = Logical::Known(*ty)
@@ -191,6 +216,31 @@ fn mutate(desired: &SchemaModel, muts: &[Mutation]) -> SchemaModel {
                 }
             }
             Mutation::DropFks => t.foreign_keys.clear(),
+            Mutation::DropUniques => t.unique_keys.clear(),
+            Mutation::OwnedUnique(i) if *i < t.columns.len() => {
+                let column = t.columns[*i].name.clone();
+                if !t.unique_keys.iter().any(|u| u.columns == [column.clone()]) {
+                    t.unique_keys.push(UniqueKey {
+                        name: Some(crate::dialect::uq_name(
+                            &t.name,
+                            std::slice::from_ref(&column),
+                        )),
+                        columns: vec![column],
+                    });
+                }
+            }
+            Mutation::HandUnique(i) if *i < t.columns.len() => {
+                let column = t.columns[*i].name.clone();
+                if !t.unique_keys.iter().any(|u| u.columns == [column.clone()]) {
+                    t.unique_keys.push(UniqueKey {
+                        name: Some(Ident::from_catalog(&format!(
+                            "hand_{}_{column}",
+                            t.name.name
+                        ))),
+                        columns: vec![column],
+                    });
+                }
+            }
             // A table can't have the column twice
             Mutation::ExtraColumn if t.column("extra").is_none() => t.columns.push(ColumnDef {
                 name: Ident::new("extra").unwrap(),
@@ -236,7 +286,7 @@ struct Scenario {
     previous: Previous,
 }
 
-/// One line per table: `s1.t0 (id Int!, c0 Text?) pk[id]+ fk[id -> t0]`.
+/// One line per table: `s1.t0 (id Int!, c0 Text?) pk[id]+ fk[id -> t0] uq[c0]`.
 fn show(m: &SchemaModel) -> String {
     let table = |t: &TableDef| {
         let cols: Vec<String> = (t.columns.iter())
@@ -268,13 +318,24 @@ fn show(m: &SchemaModel) -> String {
                 )
             })
             .collect();
+        let uniques: Vec<String> = (t.unique_keys.iter())
+            .map(|u| {
+                let cols: Vec<&str> = u.columns.iter().map(Ident::as_str).collect();
+                format!(
+                    " uq[{}] {:?}",
+                    cols.join(","),
+                    u.name.as_ref().map(Ident::as_str)
+                )
+            })
+            .collect();
         format!(
-            "\n    {} {:?} ({}){}{}",
+            "\n    {} {:?} ({}){}{}{}",
             t.name,
             t.entity,
             cols.join(", "),
             pk.unwrap_or_default(),
-            fks.concat()
+            fks.concat(),
+            uniques.concat()
         )
     };
     m.tables.values().map(table).collect()
@@ -388,19 +449,143 @@ fn ops(plan: &Plan) -> Vec<Op> {
 
 /// With every destructive op allowed and an empty database there is always a plan, it
 /// applies and its result meets `desired`.
-fn reaches<D: DdlDialect>(s: &Scenario) -> Result<Plan, TestCaseError> {
-    let plan = run::<D>(s, everything_allowed(), |_| 0)
-        .map_err(|c| TestCaseError::fail(format!("unexpected conflicts: {c:?}")))?;
+/// A table no entity has keeps a foreign key to a key the plan drops (or that a
+/// rebuild loses): no plan exists, and the conflict says so.
+fn blocked_by_unmanaged(s: &Scenario, conflicts: &[Conflict]) -> bool {
+    !conflicts.is_empty()
+        && conflicts.iter().all(|c| match c {
+            Conflict::KeyReferenced { referenced_by, .. }
+            | Conflict::UniqueReferenced { referenced_by, .. }
+            | Conflict::RebuildLosesKey { referenced_by, .. } => {
+                s.desired.table(referenced_by).is_none()
+            }
+            _ => false,
+        })
+}
+
+/// A `blocked_by_unmanaged` stop is real: without the foreign keys of the tables that
+/// block, there is a plan, and at least one of those keys (renamed the way the plan
+/// renames) can't be added back to its result: nothing holds what it points at.
+fn justified<D: DdlDialect>(s: &Scenario, conflicts: &[Conflict]) -> Result<(), TestCaseError> {
+    let blockers: Vec<&QualifiedName> = (conflicts.iter())
+        .filter_map(|c| match c {
+            Conflict::KeyReferenced { referenced_by, .. }
+            | Conflict::UniqueReferenced { referenced_by, .. }
+            | Conflict::RebuildLosesKey { referenced_by, .. } => Some(referenced_by),
+            _ => None,
+        })
+        .collect();
+    let mut freed = s.actual.clone();
+    for t in freed.tables.values_mut() {
+        if blockers.contains(&&t.name) {
+            t.foreign_keys.clear();
+        }
+    }
+    let without = Scenario {
+        desired: s.desired.clone(),
+        actual: freed,
+        previous: s.previous.clone(),
+    };
+    let plan = run::<D>(&without, everything_allowed(), |_| 0).map_err(|c| {
+        TestCaseError::fail(format!("still blocked without the blocking keys: {c:?}"))
+    })?;
+    let result = apply_in_memory(&without.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
+    // The blocking keys as the plan's renames leave them
+    let renames: Vec<Op> = (plan.ops.iter())
+        .filter(|p| p.phase == 2)
+        .map(|p| p.op.clone())
+        .collect();
+    let renamed = apply_in_memory(&s.actual, &renames).map_err(TestCaseError::fail)?;
+    for blocker in blockers {
+        let keys = renamed
+            .table(blocker)
+            .map(|t| t.foreign_keys.clone())
+            .unwrap_or_default();
+        let refused = keys.iter().any(|key| {
+            let add = Op::AddForeignKey {
+                table: blocker.clone(),
+                key: key.clone(),
+            };
+            apply_in_memory(&result, &[add]).is_err()
+        });
+        prop_assert!(
+            refused,
+            "`{blocker}` blocks the plan, but all its keys fit after it: {conflicts:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Canyon owns what ends in `_ukey`: in the result, no table of `desired` keeps one the
+/// model doesn't declare. Every hand-made UNIQUE of `actual` whose columns are all still
+/// there (after the plan's renames) is still there, with its name.
+fn ownership_kept(s: &Scenario, plan: &Plan, result: &SchemaModel) -> Result<(), TestCaseError> {
+    for want in s.desired.tables.values() {
+        let Some(have) = result.table(&want.name) else {
+            continue;
+        };
+        for u in &have.unique_keys {
+            let name = unique_name_of(&have.name, u);
+            let declared = (want.unique_keys.iter()).any(|w| same_columns(&w.columns, &u.columns));
+            prop_assert!(
+                declared || !is_canyon_unique(&name, &u.columns),
+                "{}: `{name}` is Canyon's and not declared",
+                have.name
+            );
+        }
+    }
+    let renames: Vec<Op> = (plan.ops.iter())
+        .filter(|p| p.phase == 2)
+        .map(|p| p.op.clone())
+        .collect();
+    let renamed = apply_in_memory(&s.actual, &renames).map_err(TestCaseError::fail)?;
+    for t in renamed.tables.values() {
+        let Some(after) = result.table(&t.name) else {
+            continue;
+        };
+        for u in &t.unique_keys {
+            let name = unique_name_of(&t.name, u);
+            let survives = (u.columns.iter()).all(|c| after.columns.iter().any(|x| x.name == *c));
+            if is_canyon_unique(&name, &u.columns) || !survives {
+                continue;
+            }
+            let kept = (after.unique_keys.iter())
+                .any(|h| unique_name_of(&after.name, h) == name && h.columns == u.columns);
+            prop_assert!(kept, "{}: hand-made `{name}` is gone", t.name);
+        }
+    }
+    Ok(())
+}
+
+fn unique_name_of(table: &QualifiedName, u: &UniqueKey) -> Ident {
+    u.name
+        .clone()
+        .unwrap_or_else(|| crate::dialect::uq_name(table, &u.columns))
+}
+
+/// `None`: no plan can exist (`blocked_by_unmanaged`).
+fn reaches<D: DdlDialect>(s: &Scenario) -> Result<Option<Plan>, TestCaseError> {
+    let plan = match run::<D>(s, everything_allowed(), |_| 0) {
+        Ok(plan) => plan,
+        Err(c) if blocked_by_unmanaged(s, &c) => {
+            justified::<D>(s, &c)?;
+            return Ok(None);
+        }
+        Err(c) => return Err(TestCaseError::fail(format!("unexpected conflicts: {c:?}"))),
+    };
     let result = apply_in_memory(&s.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
     satisfies(&result, &s.desired).map_err(TestCaseError::fail)?;
+    ownership_kept(s, &plan, &result)?;
     let phases: Vec<u8> = plan.ops.iter().map(|p| p.phase).collect();
     prop_assert!(phases.is_sorted(), "phases go backwards: {phases:?}");
-    Ok(plan)
+    Ok(Some(plan))
 }
 
 /// Planning again against the database the plan left finds nothing to do.
 fn idempotent<D: DdlDialect>(s: &Scenario) -> Result<(), TestCaseError> {
-    let plan = reaches::<D>(s)?;
+    let Some(plan) = reaches::<D>(s)? else {
+        return Ok(());
+    };
     let result = apply_in_memory(&s.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
     let again = Scenario {
         desired: s.desired.clone(),
@@ -564,10 +749,11 @@ mod sql_server {
 
         #[test]
         fn plan_reaches_the_desired_model(s in scenario()) {
-            let plan = reaches::<D>(&s)?;
-            // SQL Server can't add or drop an identity: the table is rebuilt instead
-            let identity = |p: &PlannedOp| matches!(p.op, Op::AddIdentity { .. } | Op::DropIdentity { .. });
-            prop_assert!(!plan.ops.iter().any(identity), "{:?}", plan.ops);
+            if let Some(plan) = reaches::<D>(&s)? {
+                // SQL Server can't add or drop an identity: the table is rebuilt instead
+                let identity = |p: &PlannedOp| matches!(p.op, Op::AddIdentity { .. } | Op::DropIdentity { .. });
+                prop_assert!(!plan.ops.iter().any(identity), "{:?}", plan.ops);
+            }
         }
 
         #[test]

@@ -1,7 +1,8 @@
 //! Neutral schema changes, the statements a dialect turns them into, and what a dialect may look at.
 
 use crate::model::{
-    ColumnDef, ForeignKey, Ident, PrimaryKey, QualifiedName, SchemaModel, TableDef, type_words,
+    ColumnDef, ForeignKey, Ident, PrimaryKey, QualifiedName, SchemaModel, TableDef, UniqueKey,
+    type_words,
 };
 use canyon_core::query::parameters::QueryParameter;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
@@ -68,6 +69,15 @@ pub enum Op {
         table: QualifiedName,
         name: Ident,
     },
+    AddUnique {
+        table: QualifiedName,
+        key: UniqueKey,
+    },
+    /// `name` is the constraint's name once the renames ran.
+    DropUnique {
+        table: QualifiedName,
+        name: Ident,
+    },
     /// SQL Server only (`DdlDialect::needs_rebuild`): a new table, the rows copied, the
     /// old one dropped and the new one renamed. Other tables' foreign keys to it must be
     /// dropped before and added back after.
@@ -110,6 +120,8 @@ impl Op {
             Self::DropIdentity { .. } => "DropIdentity",
             Self::AddForeignKey { .. } => "AddForeignKey",
             Self::DropForeignKey { .. } => "DropForeignKey",
+            Self::AddUnique { .. } => "AddUnique",
+            Self::DropUnique { .. } => "DropUnique",
             Self::RebuildTable { .. } => "RebuildTable",
             Self::MoveTable { .. } => "MoveTable",
             Self::FillColumn { .. } => "FillColumn",
@@ -137,6 +149,8 @@ impl Op {
             | Self::DropIdentity { table, .. }
             | Self::AddForeignKey { table, .. }
             | Self::DropForeignKey { table, .. }
+            | Self::AddUnique { table, .. }
+            | Self::DropUnique { table, .. }
             | Self::FillColumn { table, .. } => table,
         })
     }
@@ -157,12 +171,13 @@ impl Op {
             Self::AddColumn { column, .. } | Self::AlterColumnType { column, .. } => {
                 Some(&column.name)
             }
-            Self::DropForeignKey { name, .. } => Some(name),
+            Self::DropForeignKey { name, .. } | Self::DropUnique { name, .. } => Some(name),
             Self::CreateTable(_)
             | Self::DropTable(_)
             | Self::AddPrimaryKey { .. }
             | Self::DropPrimaryKey { .. }
             | Self::AddForeignKey { .. }
+            | Self::AddUnique { .. }
             | Self::RebuildTable { .. } => None,
         };
         ConfirmKey {
@@ -210,6 +225,12 @@ impl Op {
             ),
             Self::DropForeignKey { table, name } => {
                 format!("drop foreign key {name} of {table}")
+            }
+            Self::AddUnique { table, key } => {
+                format!("add unique constraint to {table} ({})", join(&key.columns))
+            }
+            Self::DropUnique { table, name } => {
+                format!("drop unique constraint {name} of {table}")
             }
             Self::RebuildTable { from, .. } => rebuild_description(&from.name),
             Self::MoveTable {

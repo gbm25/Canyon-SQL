@@ -8,7 +8,6 @@ use super::runner::{id, league, lock_for, params, q, settings};
 use super::scenarios::{num, planned, target};
 use crate::support::test_db::TestDb;
 use crate::support::{is_mysql, is_postgres, per_backend};
-use canyon_migrations::dialect::DdlDialect;
 use canyon_migrations::memory::{
     Declined, HistoryRow, SnapshotDoc, canyon_tables, insert_history, insert_snapshot, new_run_id,
     read_legacy, read_snapshot,
@@ -21,8 +20,7 @@ use canyon_sql::connection::{DatabaseType, DbConnection};
 use canyon_sql::core::{CanyonRows, SqlType};
 use canyon_sql::date_time::NaiveDate;
 use canyon_sql::migrations::{
-    ApplyOptions, DbIdentity, MigrationError, MigrationsConfig, Target, plan_models, run_models,
-    run_models_with,
+    ApplyOptions, MigrationError, MigrationsConfig, run_models, run_models_with,
 };
 use canyon_sql::query::QueryParameter;
 use canyon_sql::runtime::tokio;

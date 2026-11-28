@@ -226,6 +226,29 @@ pub fn all_ops() -> Vec<(&'static str, Op)> {
                 value: Param::Int(0),
             },
         ),
+        (
+            "create_table_with_unique",
+            Op::CreateTable({
+                let mut p = player();
+                p.foreign_keys.clear();
+                p.unique_keys.push(unique(None, &["name"]));
+                p
+            }),
+        ),
+        (
+            "add_unique",
+            Op::AddUnique {
+                table: t.clone(),
+                key: unique(None, &["name"]),
+            },
+        ),
+        (
+            "drop_unique",
+            Op::DropUnique {
+                table: t.clone(),
+                name: Ident::from_catalog("player_name_ukey"),
+            },
+        ),
         ("create_schema", Op::CreateSchema { schema: id("s") }),
         (
             "move_table",
@@ -242,6 +265,23 @@ pub fn all_ops() -> Vec<(&'static str, Op)> {
             },
         ),
     ]
+}
+
+/// A UNIQUE on `columns`, named `name` (as a catalog reports it) or by the dialect.
+pub fn unique(name: Option<&str>, columns: &[&str]) -> UniqueKey {
+    UniqueKey {
+        name: name.map(Ident::from_catalog),
+        columns: columns.iter().map(|c| id(c)).collect(),
+    }
+}
+
+/// `player` with Canyon's UNIQUE on `name` and a hand-made one on `age`.
+fn with_uniques(mut t: TableDef) -> TableDef {
+    t.unique_keys = vec![
+        unique(Some("player_name_ukey"), &["name"]),
+        unique(Some("UQ__player__1A2B3C4D"), &["age"]),
+    ];
+    t
 }
 
 /// The rebuild SQL Server uses for identity changes: `from` without identity → `player`.
@@ -446,6 +486,39 @@ pub fn edge_cases(
             SchemaModel::default(),
         ),
         (
+            "rename_table_renames_canyon_uniques",
+            Op::RenameTable {
+                from: q("player"),
+                to: id("players"),
+            },
+            model(with_uniques(actual_player(raw_int, raw_text, None))),
+        ),
+        (
+            "rename_column_renames_canyon_uniques",
+            Op::RenameColumn {
+                table: q("player"),
+                from: id("name"),
+                to: id("nick"),
+            },
+            model(with_uniques(actual_player(raw_int, raw_text, None))),
+        ),
+        (
+            "rebuild_adds_uniques_back",
+            match rebuild_op_from(with_uniques(player())) {
+                Op::RebuildTable {
+                    from,
+                    to: _,
+                    column_map,
+                } => Op::RebuildTable {
+                    to: with_uniques(player()),
+                    from,
+                    column_map,
+                },
+                _ => unreachable!(),
+            },
+            SchemaModel::default(),
+        ),
+        (
             "set_not_null_keeps_on_update",
             Op::SetNotNull {
                 table: q("stamp"),
@@ -552,6 +625,13 @@ pub fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Precheck)> {
             },
         ),
         (
+            "unique_duplicates",
+            UniqueDuplicates {
+                table: q("player"),
+                columns: vec![id("name"), id("age")],
+            },
+        ),
+        (
             "orphans",
             Orphans {
                 table: q("player"),
@@ -573,6 +653,22 @@ pub fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Precheck)> {
                     ),
                     (KeyValue::Fill(crate::op::Param::Int(7)), id("id")),
                 ],
+            },
+        ),
+        (
+            "name_taken",
+            NameTaken {
+                schema: None,
+                table: q("player"),
+                name: id("player_name_ukey"),
+            },
+        ),
+        (
+            "name_taken_in_schema",
+            NameTaken {
+                schema: Some(id("sports")),
+                table: q("sports.player"),
+                name: id("player_name_ukey"),
             },
         ),
         ("row_count", RowCount(q("player"))),

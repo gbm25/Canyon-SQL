@@ -4,51 +4,38 @@ use quote::ToTokens;
 use std::convert::TryFrom;
 use syn::{Attribute, Field, Type};
 
-use super::field_annotation::EntityFieldAnnotation;
+use super::column_options::ColumnOptions;
 /// Represents any of the fields and annotations (if any valid annotation) found for an Rust struct
 #[derive(PartialDebug, Clone)]
 pub struct EntityField {
     pub name: Ident,
     pub field_type: Type,
-    pub attributes: Vec<EntityFieldAnnotation>,
+    pub options: ColumnOptions,
+    /// The field's doc comments, kept on the regenerated struct.
+    pub docs: Vec<Attribute>,
 }
 
 impl EntityField {
-    pub fn get_field_type_as_string(&self) -> String {
-        match &self.field_type {
-            Type::Array(type_) => type_.to_token_stream().to_string(),
-            Type::BareFn(type_) => type_.to_token_stream().to_string(),
-            Type::Group(type_) => type_.to_token_stream().to_string(),
-            Type::ImplTrait(type_) => type_.to_token_stream().to_string(),
-            Type::Infer(type_) => type_.to_token_stream().to_string(),
-            Type::Macro(type_) => type_.to_token_stream().to_string(),
-            Type::Never(type_) => type_.to_token_stream().to_string(),
-            Type::Paren(type_) => type_.to_token_stream().to_string(),
-            Type::Path(type_) => type_.to_token_stream().to_string(),
-            Type::Ptr(type_) => type_.to_token_stream().to_string(),
-            Type::Reference(type_) => type_.to_token_stream().to_string(),
-            Type::Slice(type_) => type_.to_token_stream().to_string(),
-            Type::TraitObject(type_) => type_.to_token_stream().to_string(),
-            Type::Tuple(type_) => type_.to_token_stream().to_string(),
-            Type::Verbatim(type_) => type_.to_token_stream().to_string(),
-            _ => "".to_owned(),
-        }
-    }
-
     pub fn new(name: &Ident, raw_helper_attributes: &[Attribute], ty: &Type) -> syn::Result<Self> {
-        let mut attributes = Vec::new();
+        let mut docs = Vec::new();
         for attr in raw_helper_attributes {
-            let result = Some(EntityFieldAnnotation::try_from(&attr)?);
-            match result {
-                Some(res) => attributes.push(res),
-                None => continue,
+            if attr.path().is_ident("doc") {
+                docs.push(attr.clone());
+            } else if !ColumnOptions::is_canyon_attr(attr) {
+                // other crates' attributes on entity fields were an error before: keep that behaviour
+                let path = attr.path().to_token_stream().to_string().replace(' ', "");
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    format!("Unknown attribute `{path}`"),
+                ));
             }
         }
 
         Ok(Self {
             name: name.clone(),
             field_type: ty.clone(),
-            attributes,
+            options: ColumnOptions::from_attrs(raw_helper_attributes)?,
+            docs,
         })
     }
 }

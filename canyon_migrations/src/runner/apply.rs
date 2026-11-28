@@ -71,10 +71,10 @@ impl Staged {
             }
         };
         let started = Instant::now();
-        let doc = SnapshotDoc::new(self.desired.clone(), self.declined.clone());
-        if ops.is_empty() && self.previous.as_ref() == Some(&doc) {
+        if self.is_up_to_date() {
             return Ok(self.report(run_id, 0, started));
         }
+        let doc = SnapshotDoc::new(self.desired.clone(), self.declined.clone());
         // Built before anything runs: a snapshot that can't be stored stops the run here
         let snapshot =
             insert_snapshot::<D>(run_id, &doc).map_err(|source| MigrationError::Snapshot {

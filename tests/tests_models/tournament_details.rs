@@ -1,3 +1,6 @@
+// Keeps the old `#[primary_key]`: the deprecated form still works the same
+#![allow(deprecated)]
+
 use canyon_sql::macros::*;
 
 /// Parent fixture for foreign-key integration tests.
@@ -9,6 +12,7 @@ use canyon_sql::macros::*;
 pub struct TournamentDetails {
     #[primary_key]
     id: i32,
+    #[canyon_column(unique)]
     external_id: i64,
     description: String,
 }

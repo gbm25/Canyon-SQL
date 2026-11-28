@@ -1,0 +1,325 @@
+//! What `#[canyon_entity]` generates: the desired tables of real entities, read through
+//! `resolve`. Nothing here touches a database.
+
+#[cfg(feature = "postgres")]
+use crate::crud::hex_arch_example::LeagueHex;
+use crate::tests_models::{
+    ENTITIES, league::League, player::Player, tournament::Tournament,
+    tournament_details::TournamentDetails, tournament_entry::TournamentEntry,
+    tournament_organizer::TournamentOrganizer,
+};
+use canyon_sql::core::SqlType;
+use canyon_sql::macros::{CanyonMapper, canyon_entity};
+use canyon_sql::migrations::{EntitySchema, Generated, TableDef, resolve};
+use canyon_sql::query::bounds::EntityRuntimeInfo;
+
+const OWN_CRATE: &str = "canyon_integration_tests";
+const TEXT: SqlType = SqlType::Text { max_len: None };
+const IDENTITY: Option<Generated> = Some(Generated::Identity);
+
+fn league_columns(table: &str, entity: &str) -> TableDef {
+    TableDef::builder(entity, table)
+        .column("id", SqlType::Int, false)
+        .primary_key(IDENTITY)
+        .column("ext_id", SqlType::BigInt, false)
+        .column("slug", TEXT, false)
+        .column("name", TEXT, false)
+        .column("region", TEXT, false)
+        .column("image_url", TEXT, false)
+        .build()
+        .unwrap()
+}
+
+fn expected() -> Vec<TableDef> {
+    vec![
+        league_columns("league", "League"),
+        TableDef::builder("Player", "player")
+            .column("id", SqlType::Int, false)
+            .column("ext_id", SqlType::BigInt, false)
+            .column("first_name", TEXT, false)
+            .column("last_name", TEXT, false)
+            .column("summoner_name", TEXT, false)
+            .column("image_url", TEXT, true)
+            .column("role", TEXT, false)
+            .build()
+            .unwrap(),
+        TableDef::builder("Tournament", "tournament")
+            .column("id", SqlType::Int, false)
+            .primary_key(IDENTITY)
+            .column("ext_id", SqlType::BigInt, false)
+            .column("slug", TEXT, false)
+            .column("start_date", SqlType::Date, false)
+            .column("end_date", SqlType::Date, false)
+            .column("league", SqlType::Int, false)
+            .foreign_key("league", "id")
+            .build()
+            .unwrap(),
+        TableDef::builder("TournamentDetails", "tournament_details")
+            .column("id", SqlType::Int, false)
+            .primary_key(IDENTITY)
+            .column("external_id", SqlType::BigInt, false)
+            .unique()
+            .column("description", TEXT, false)
+            .build()
+            .unwrap(),
+        TableDef::builder("TournamentEntry", "tournament_entries")
+            .column("id", SqlType::Int, false)
+            .primary_key(IDENTITY)
+            .column("details_id", SqlType::BigInt, false)
+            .foreign_key("tournament_details", "external_id")
+            .column("organizer_id", SqlType::BigInt, false)
+            .foreign_key("tournament_organizers", "external_id")
+            .column("label", TEXT, false)
+            .build()
+            .unwrap(),
+        TableDef::builder("TournamentOrganizer", "tournament_organizers")
+            .column("id", SqlType::Int, false)
+            .primary_key(IDENTITY)
+            .column("external_id", SqlType::BigInt, false)
+            .unique()
+            .column("name", TEXT, false)
+            .build()
+            .unwrap(),
+    ]
+}
+
+#[test]
+fn the_crud_models_as_a_list() {
+    let resolved = resolve(None, &[ENTITIES]).unwrap();
+    // sorted by table name
+    assert_eq!(resolved.tables, expected());
+}
+
+#[test]
+fn the_own_crate_has_the_crud_models_and_league_hex() {
+    let resolved = resolve(Some(OWN_CRATE), &[]).unwrap();
+    let find = |name: &str| {
+        resolved
+            .tables
+            .iter()
+            .find(|t| t.name.to_string() == name)
+            .unwrap_or_else(|| panic!("no table `{name}`"))
+    };
+    for table in expected() {
+        assert_eq!(find(&table.name.to_string()), &table);
+    }
+    #[cfg(feature = "postgres")]
+    assert_eq!(
+        find("league_hex"),
+        &league_columns("league_hex", "LeagueHex")
+    );
+    // the `maps_to` adapters map `league`: no table of their own (else a duplicate)
+    let leagues = resolved
+        .tables
+        .iter()
+        .filter(|t| t.name.to_string() == "league");
+    assert_eq!(leagues.count(), 1);
+    // `entity_lib` is linked (the tests below name it): its entities aren't the own crate's
+    assert_eq!(
+        resolved.unlisted,
+        [
+            "entity_lib::LibChild",
+            "entity_lib::LibEntity",
+            "entity_lib::LibScoped"
+        ]
+    );
+}
+
+/// Entities of another crate, schemas included, through the crate's `ENTITIES` const.
+#[test]
+fn another_crates_entities_as_a_list() {
+    let resolved = resolve(None, &[entity_lib::ENTITIES]).unwrap();
+    let expected = [
+        TableDef::builder("LibEntity", "lib_entity")
+            .column("id", SqlType::Int, false)
+            .primary_key(IDENTITY)
+            .column("name", TEXT, false)
+            .build()
+            .unwrap(),
+        TableDef::builder("LibChild", "lib_child")
+            .schema("canyon_test_lib_schema")
+            .column("id", SqlType::Int, false)
+            .primary_key(IDENTITY)
+            .column("scoped", SqlType::Int, false)
+            .foreign_key("canyon_test_lib_schema.lib_scoped", "id")
+            .build()
+            .unwrap(),
+        TableDef::builder("LibScoped", "lib_scoped")
+            .schema("canyon_test_lib_schema")
+            .column("id", SqlType::Int, false)
+            .primary_key(IDENTITY)
+            .column("label", TEXT, false)
+            .build()
+            .unwrap(),
+    ];
+    // sorted by name, the default schema first
+    let tables = resolved.tables;
+    assert_eq!(tables, expected);
+    assert_eq!(
+        tables[1].name.to_string(),
+        "canyon_test_lib_schema.lib_child"
+    );
+    let fk = &tables[1].foreign_keys[0];
+    assert_eq!(
+        fk.ref_table.to_string(),
+        "canyon_test_lib_schema.lib_scoped"
+    );
+    assert_eq!(
+        <entity_lib::LibScoped as EntitySchema>::TABLE,
+        "canyon_test_lib_schema.lib_scoped"
+    );
+    assert_eq!(
+        <entity_lib::LibChild as EntitySchema>::PATH,
+        "entity_lib::LibChild"
+    );
+    // the crate's own registrations aren't in a list's set
+    assert!(
+        !resolved
+            .unlisted
+            .iter()
+            .any(|p| p.starts_with("entity_lib::"))
+    );
+}
+
+/// A struct reached twice (two lists, or registered and listed) is one table.
+#[test]
+fn a_list_given_twice_is_one_set() {
+    let once = resolve(None, &[entity_lib::ENTITIES]).unwrap();
+    let twice = resolve(None, &[entity_lib::ENTITIES, entity_lib::PARTIAL]).unwrap();
+    assert_eq!(once.tables, twice.tables);
+    let own = resolve(Some("entity_lib"), &[entity_lib::ENTITIES]).unwrap();
+    assert_eq!(once.tables, own.tables);
+}
+
+/// The queries and the migrations name the same table (`EntityRuntimeInfo` comes from
+/// the derives, `EntitySchema` from `#[canyon_entity]`).
+#[test]
+fn both_table_consts_agree() {
+    fn same<E: EntityRuntimeInfo + EntitySchema>() {
+        assert_eq!(<E as EntityRuntimeInfo>::TABLE, <E as EntitySchema>::TABLE);
+    }
+    same::<League>();
+    same::<Player>();
+    same::<Tournament>();
+    same::<TournamentDetails>();
+    same::<TournamentEntry>();
+    same::<TournamentOrganizer>();
+    #[cfg(feature = "postgres")]
+    same::<LeagueHex>();
+    same::<Archived>();
+    assert_eq!(<Archived as EntitySchema>::TABLE, "archive.archived_rows");
+}
+
+#[test]
+fn paths_start_with_the_crate() {
+    assert_eq!(
+        <League as EntitySchema>::PATH,
+        "canyon_integration_tests::tests_models::league::League"
+    );
+}
+
+#[allow(dead_code, deprecated)]
+#[canyon_entity(table_name = "old_form")]
+struct OldForm {
+    #[primary_key]
+    id: i32,
+    #[foreign_key(references = League::id)]
+    league: i32,
+}
+
+#[allow(dead_code)]
+#[canyon_entity(table_name = "new_form")]
+struct NewForm {
+    #[canyon_column(primary_key)]
+    id: i32,
+    #[canyon_column(foreign_key(references = League::id))]
+    league: i32,
+}
+
+#[test]
+fn old_and_new_attributes_build_the_same_table() {
+    let mut old = OldForm::table().unwrap();
+    let new = NewForm::table().unwrap();
+    assert_eq!(old.entity.as_deref(), Some("OldForm"));
+    assert_eq!(old.name.to_string(), "old_form");
+    old.entity = new.entity.clone();
+    old.name = new.name.clone();
+    assert_eq!(old, new);
+}
+
+#[derive(CanyonMapper)]
+#[allow(dead_code)]
+#[canyon_entity(schema = "archive", table_name = "archived_rows")]
+struct Archived {
+    #[canyon_column(primary_key)]
+    id: i32,
+}
+
+/// Names that are Rust or SQL keywords, a composite key, and foreign keys to the entity
+/// itself (written both ways).
+#[allow(dead_code)]
+#[canyon_entity]
+struct EdgeNames {
+    #[canyon_column(primary_key(autoincremental = false))]
+    order: i32,
+    #[canyon_column(primary_key(autoincremental = false), length = 20)]
+    r#type: String,
+    #[canyon_column(foreign_key(references = Self::order))]
+    parent: Option<i32>,
+    #[canyon_column(foreign_key(references = EdgeNames::r#type), length = 20)]
+    kind: Option<String>,
+    #[canyon_column(precision = 3)]
+    at: canyon_sql::date_time::NaiveDateTime,
+}
+
+#[test]
+fn keywords_composite_keys_and_self_references() {
+    let expected = TableDef::builder("EdgeNames", "edge_names")
+        .column("order", SqlType::Int, false)
+        .primary_key(None)
+        .column("type", SqlType::Text { max_len: Some(20) }, false)
+        .primary_key(None)
+        .column("parent", SqlType::Int, true)
+        .foreign_key("edge_names", "order")
+        .column("kind", SqlType::Text { max_len: Some(20) }, true)
+        .foreign_key("edge_names", "type")
+        .column("at", SqlType::Timestamp { precision: 3 }, false)
+        .build()
+        .unwrap();
+    assert_eq!(EdgeNames::table().unwrap(), expected);
+    let pk = expected.primary_key.unwrap();
+    assert_eq!(pk.columns.len(), 2);
+    assert_eq!(pk.generated, None);
+}
+
+/// The CRUD model `tournament_entries` references `external_id` of both parents: the `unique`
+/// on those fields makes them valid targets, also on a database that has nothing yet.
+#[test]
+fn the_tournament_parents_have_a_unique_external_id() {
+    use canyon_migrations::model::SchemaModel;
+    use canyon_migrations::planning::validate;
+    use canyon_sql::query::querybuilder::syntax::dialect::*;
+
+    let resolved = resolve(None, &[ENTITIES]).unwrap();
+    for parent in ["tournament_details", "tournament_organizers"] {
+        let table = resolved
+            .tables
+            .iter()
+            .find(|t| t.name.to_string() == parent)
+            .unwrap();
+        let uniques: Vec<Vec<String>> = table
+            .unique_keys
+            .iter()
+            .map(|u| u.columns.iter().map(ToString::to_string).collect())
+            .collect();
+        assert_eq!(uniques, [["external_id"]], "{parent}");
+    }
+    let desired = SchemaModel::from_tables(resolved.tables).unwrap();
+    let empty = SchemaModel::default();
+    #[cfg(feature = "postgres")]
+    assert_eq!(validate::<PgDialect>(&desired, &empty), []);
+    #[cfg(feature = "mssql")]
+    assert_eq!(validate::<MsSql>(&desired, &empty), []);
+    #[cfg(feature = "mysql")]
+    assert_eq!(validate::<MySql>(&desired, &empty), []);
+}

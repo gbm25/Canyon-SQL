@@ -1,7 +1,7 @@
 use super::test_db::{
     MAX_SCHEMA_SUFFIX_LEN, PREFIX, STALE_AFTER_SECS, TestDb, create_database, created_at, db_name,
-    drop_database, is_safe_name, is_stale, is_valid_schema_suffix, list_test_databases, now_secs,
-    random_suffix, sweep_stale,
+    drop_database, drop_login, is_mysql_test_user, is_safe_name, is_stale, is_valid_schema_suffix,
+    list_test_databases, list_test_logins, now_secs, random_suffix, sweep_stale,
 };
 use canyon_sql::connection::{DatabaseType, DbConnection};
 use canyon_sql::core::Canyon;
@@ -176,6 +176,82 @@ async fn sweep_drops_only_stale_databases(datasource: &str) -> CanyonResult<()> 
     Ok(())
 }
 per_backend!(harness_sweep, super::sweep_drops_only_stale_databases);
+
+#[test]
+fn mysql_test_users_are_cna_and_8_hex() {
+    assert!(is_mysql_test_user("cna_0123abcd"));
+    for bad in [
+        "cna_0123abc",
+        "cna_0123abcde",
+        "cna_0123ABCD",
+        "cna_0123abcg",
+        "root",
+        "cna_",
+    ] {
+        assert!(!is_mysql_test_user(bad), "{bad}");
+    }
+}
+
+const SWEEP_PASSWORD: &str = "Sweep-pass-1";
+
+async fn create_login(datasource: &str, name: &str) -> CanyonResult<()> {
+    let admin = Canyon::instance()?.get_connection(datasource)?;
+    let p = SWEEP_PASSWORD;
+    let sql = match admin.get_db_type() {
+        #[cfg(feature = "postgres")]
+        DatabaseType::PostgreSql => format!("CREATE ROLE \"{name}\" LOGIN PASSWORD '{p}'"),
+        #[cfg(feature = "mssql")]
+        DatabaseType::SqlServer => {
+            format!("CREATE LOGIN [{name}] WITH PASSWORD = '{p}', CHECK_POLICY = OFF")
+        }
+        #[cfg(feature = "mysql")]
+        DatabaseType::MySQL => format!("CREATE USER '{name}'@'%' IDENTIFIED BY '{p}'"),
+    };
+    admin.execute(&sql, &[]).await.map(|_| ())
+}
+
+// A stale login (old time in its name) goes, a fresh one stays. MySQL users carry no time
+// in their name (the server's password time counts), so there only the fresh case
+async fn sweep_drops_only_stale_logins(datasource: &str) -> CanyonResult<()> {
+    let mysql = crate::support::is_mysql(
+        Canyon::instance()?
+            .get_connection(datasource)?
+            .get_db_type(),
+    );
+    let old = now_secs() - STALE_AFTER_SECS - 60;
+    let (stale, fresh) = if mysql {
+        (None, format!("cna_{:08x}", random_suffix()))
+    } else {
+        (
+            Some(db_name("harness_stale_login", old, random_suffix())),
+            db_name("harness_fresh_login", now_secs(), random_suffix()),
+        )
+    };
+    if let Some(stale) = &stale {
+        create_login(datasource, stale).await?;
+    }
+    create_login(datasource, &fresh).await?;
+
+    let swept = sweep_stale(datasource).await;
+    let left: Vec<String> = (list_test_logins(datasource).await?.into_iter())
+        .map(|(name, _)| name)
+        .collect();
+    drop_login(datasource, &fresh).await?;
+    if let Some(stale) = &stale {
+        drop_login(datasource, stale).await?;
+    }
+
+    swept?;
+    if let Some(stale) = &stale {
+        assert!(!left.contains(stale), "{stale} should have been swept");
+    }
+    assert!(
+        left.contains(&fresh),
+        "a fresh login must not be swept: {left:?}"
+    );
+    Ok(())
+}
+per_backend!(harness_sweep_logins, super::sweep_drops_only_stale_logins);
 
 async fn companion_schema_is_cleaned_up(datasource: &str) -> CanyonResult<()> {
     let db = TestDb::new(datasource, "harness_schema").await?;

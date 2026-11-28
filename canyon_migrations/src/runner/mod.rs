@@ -112,6 +112,15 @@ impl Staged {
         self.session.db_type()
     }
 
+    /// No ops, no conflict, and the snapshot already holds this model and these declined
+    /// offers: applying writes nothing.
+    pub(crate) fn is_up_to_date(&self) -> bool {
+        matches!(&self.outcome, Ok(ops) if ops.is_empty())
+            && (self.previous.as_ref()).is_some_and(|p| {
+                *p == SnapshotDoc::new(self.desired.clone(), self.declined.clone())
+            })
+    }
+
     /// Everything that stops this datasource's plan; empty when it can be applied.
     pub fn conflicts(&self) -> &[Conflict] {
         match &self.outcome {

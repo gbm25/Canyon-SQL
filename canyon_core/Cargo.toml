@@ -36,3 +36,4 @@ mysql = ["mysql_async", "mysql_common"]
 
 [dev-dependencies]
 serde_json = { workspace = true }
+canyon_entities = { workspace = true }

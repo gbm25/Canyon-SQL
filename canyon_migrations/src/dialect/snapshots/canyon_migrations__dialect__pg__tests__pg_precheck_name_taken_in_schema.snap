@@ -1,0 +1,7 @@
+---
+source: canyon_migrations/src/dialect/pg.rs
+expression: show(&st)
+---
+SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = $1 AND n.nspname = $2) OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($3) AND conname = $4) THEN 1 ELSE 0 END AS BIGINT)
+  params: [Text("player_name_ukey"), Text("sports"), Text("\"sports\".\"player\""), Text("player_name_ukey")]
+  transactional: true

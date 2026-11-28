@@ -1,9 +1,9 @@
 use crate::utils::{
     canyon_crud_attribute::CrudAttribute, primary_key_attribute::PrimaryKeyAttribute,
 };
-use canyon_entities::field_annotation::EntityFieldAnnotation;
+use canyon_entities::column_options::{ColumnOptions, ForeignKeyOption};
 use proc_macro2::Ident;
-use std::convert::TryFrom;
+use syn::ext::IdentExt;
 use syn::{Attribute, DeriveInput, Field, Fields, Generics, Type, Visibility};
 
 /// Provides a convenient way of store the data for the TokenStream
@@ -63,6 +63,7 @@ impl<'a> MacroTokens<'a> {
         }
     }
 
+    #[cfg(any(feature = "postgres", feature = "mssql", feature = "mysql"))]
     pub fn fields(&self) -> Vec<(Visibility, Ident, Type)> {
         self.fields
             .iter()
@@ -92,7 +93,7 @@ impl<'a> MacroTokens<'a> {
         self.fields
             .iter()
             .map(|field| {
-                let column_name = field.ident.as_ref().unwrap().to_string();
+                let column_name = field.ident.as_ref().unwrap().unraw().to_string();
                 (table_name.to_owned(), column_name)
             })
             .collect()
@@ -120,6 +121,7 @@ impl<'a> MacroTokens<'a> {
                     .ident
                     .as_ref()
                     .expect("Struct fields must be named")
+                    .unraw()
                     .to_string();
 
                 (table_name.to_owned(), column_name)
@@ -142,35 +144,37 @@ impl<'a> MacroTokens<'a> {
     /// column name (field) which belongs
     pub fn get_primary_key_annotation(&self) -> Option<String> {
         self.get_primary_key_field_annotation()
-            .map(|attr| attr.ident.clone().to_string())
+            .map(|attr| attr.ident.unraw().to_string())
     }
 
     pub fn get_primary_key_ident_and_type(&self) -> Option<(&Ident, &Type)> {
-        let primary_key = self.get_primary_key_annotation();
-        if let Some(primary_key) = primary_key {
-            self.fields_with_types()
-                .into_iter()
-                .find(|(i, _t)| i.to_string() == primary_key)
-        } else {
-            None
-        }
+        let primary_key = self.get_primary_key_field_annotation()?.ident;
+        self.fields_with_types()
+            .into_iter()
+            .find(|(i, _t)| *i == primary_key)
     }
 
-    /// Utility for find the `foreign_key` attributes (if exists)
-    pub fn get_fk_annotations(&self) -> syn::Result<Vec<(&Ident, EntityFieldAnnotation)>> {
+    /// Utility for find the foreign keys (if any)
+    pub fn get_fk_annotations(&self) -> syn::Result<Vec<(&Ident, ForeignKeyOption)>> {
         let mut foreign_key_annotations = Vec::new();
 
+        let reported_by_entity = self
+            .attrs
+            .iter()
+            .any(crate::utils::helpers::__impl::is_canyon_entity_attr);
+
         for field in self.fields {
-            let attrs = field
-                .attrs
-                .iter()
-                .filter(|attr| attr.path().segments[0].clone().ident == "foreign_key");
-            for attr in attrs {
-                let fk_annotation = EntityFieldAnnotation::try_from(&attr)?;
+            let options = match ColumnOptions::from_attrs(&field.attrs) {
+                Ok(options) => options,
+                // `#[canyon_entity]` reports it: one error per mistake
+                Err(_) if reported_by_entity => continue,
+                Err(error) => return Err(error),
+            };
+            if let Some(foreign_key) = options.foreign_key {
                 let field_ident = field.ident.as_ref().ok_or_else(|| {
                     syn::Error::new_spanned(field, "Canyon derives require named fields")
                 })?;
-                foreign_key_annotations.push((field_ident, fk_annotation));
+                foreign_key_annotations.push((field_ident, foreign_key));
             }
         }
 
@@ -198,29 +202,27 @@ mod tests {
 }
 
 mod __details {
-    use crate::utils::{helpers, macro_tokens::MacroTokens};
-    use canyon_entities::field_annotation::EntityFieldAnnotation;
+    use crate::utils::macro_tokens::MacroTokens;
+    use canyon_entities::column_options::ColumnOptions;
     use proc_macro2::Span;
     use syn::{Field, Fields};
 
+    // Option errors are reported by `#[canyon_entity]`; the derives ignore them
+    // so that one mistake shows one error.
     pub(super) fn find_primary_key_field_annotation(fields: &Fields) -> Option<&Field> {
-        fields.iter().enumerate().find_map(|index_and_field| {
-            let field = index_and_field.1;
-            if helpers::field_has_target_attribute(field, "primary_key") {
-                Some(field)
-            } else {
-                None
-            }
+        fields.iter().find(|field| {
+            ColumnOptions::from_attrs(&field.attrs)
+                .ok()
+                .and_then(|options| options.primary_key)
+                .is_some()
         })
     }
 
     pub(super) fn primary_key_is_autoincremental(field: &Field) -> bool {
-        field
-            .attrs
-            .iter()
-            .find(|attr| attr.path().is_ident("primary_key"))
-            .and_then(|attr| EntityFieldAnnotation::try_from(&attr).ok())
-            .is_none_or(|annotation| matches!(annotation, EntityFieldAnnotation::PrimaryKey(true)))
+        ColumnOptions::from_attrs(&field.attrs)
+            .ok()
+            .and_then(|options| options.primary_key)
+            .is_none_or(|primary_key| primary_key.autoincremental)
     }
 
     pub(crate) fn raise_crud_only_for_structs_err<'a>() -> Result<MacroTokens<'a>, syn::Error> {

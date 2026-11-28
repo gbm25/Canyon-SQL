@@ -95,6 +95,58 @@ pub struct ForeignKey {
     pub columns: Vec<Ident>,
     pub ref_table: QualifiedName,
     pub ref_columns: Vec<Ident>,
+    /// Read from the database only; left out of the JSON when empty.
+    #[serde(default, skip_serializing_if = "ForeignKeyExtra::is_empty")]
+    pub extra: ForeignKeyExtra,
+}
+
+impl ForeignKey {
+    pub fn new(columns: Vec<Ident>, ref_table: QualifiedName, ref_columns: Vec<Ident>) -> Self {
+        Self {
+            name: None,
+            columns,
+            ref_table,
+            ref_columns,
+            extra: ForeignKeyExtra::default(),
+        }
+    }
+}
+
+/// What stops Canyon from dropping a foreign key and adding it back as it is. Canyon
+/// writes a key with none of these, so a plan that has to drop one for a while stops
+/// before it runs. Read from the database only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ForeignKeyExtra {
+    /// The options Canyon doesn't write, as the catalog shows them (`ON DELETE CASCADE`,
+    /// `DEFERRABLE`, `NOT VALID`, …).
+    pub options: Option<String>,
+    /// The connection has no right to alter the key's table. Read on every table on
+    /// PostgreSQL and SQL Server; on MySQL, where a right from a role reads as missing,
+    /// only on the tables of schemas the model doesn't name.
+    pub no_alter: bool,
+}
+
+impl ForeignKeyExtra {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The same columns, in any order: how keys are compared.
+pub fn same_columns(a: &[Ident], b: &[Ident]) -> bool {
+    a.len() == b.len() && b.iter().all(|c| a.contains(c)) && a.iter().all(|c| b.contains(c))
+}
+
+/// A UNIQUE constraint. Canyon's own are single-column and named with `uq_name`; the
+/// database may have others, with any name and any number of columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct UniqueKey {
+    /// `None` in the desired model: the dialect names it. The real name in the actual model.
+    pub name: Option<Ident>,
+    pub columns: Vec<Ident>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +158,9 @@ pub struct TableDef {
     pub columns: Vec<ColumnDef>,
     pub primary_key: Option<PrimaryKey>,
     pub foreign_keys: Vec<ForeignKey>,
+    /// Left out of the JSON when empty, so older snapshots read the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unique_keys: Vec<UniqueKey>,
 }
 
 impl TableDef {
@@ -117,6 +172,7 @@ impl TableDef {
             columns: Vec::new(),
             pk: None,
             fks: Vec::new(),
+            uniques: Vec::new(),
             orphan_key: false,
         }
     }
@@ -141,6 +197,7 @@ pub struct TableDefBuilder {
     columns: Vec<(String, SqlType, bool)>,
     pk: Option<(Vec<String>, Option<Generated>)>,
     fks: Vec<(String, String, String)>,
+    uniques: Vec<String>,
     orphan_key: bool,
 }
 
@@ -174,6 +231,15 @@ impl TableDefBuilder {
             Some((name, ..)) => self
                 .fks
                 .push((name.clone(), table.to_owned(), column.to_owned())),
+            None => self.orphan_key = true,
+        }
+        self
+    }
+
+    /// A UNIQUE constraint on the last declared column.
+    pub fn unique(mut self) -> Self {
+        match self.columns.last() {
+            Some((name, ..)) => self.uniques.push(name.clone()),
             None => self.orphan_key = true,
         }
         self
@@ -234,16 +300,32 @@ impl TableDefBuilder {
                 })
             })
             .transpose()?;
+        let repeated = (self.uniques.iter())
+            .enumerate()
+            .find_map(|(i, c)| self.uniques[..i].contains(c).then_some(c));
+        if let Some(col) = repeated {
+            return Err(ModelError::DuplicateColumn {
+                table: name.to_string(),
+                column: col.clone(),
+            });
+        }
+        let unique_keys = (self.uniques.iter())
+            .map(|c| -> Result<_, ModelError> {
+                Ok(UniqueKey {
+                    name: None,
+                    columns: vec![Ident::new(c)?],
+                })
+            })
+            .collect::<Result<_, _>>()?;
         let foreign_keys = self
             .fks
             .into_iter()
             .map(|(col, table, ref_col)| -> Result<_, ModelError> {
-                Ok(ForeignKey {
-                    name: None,
-                    columns: vec![Ident::new(&col)?],
-                    ref_table: QualifiedName::parse(&table)?,
-                    ref_columns: vec![Ident::new(&ref_col)?],
-                })
+                Ok(ForeignKey::new(
+                    vec![Ident::new(&col)?],
+                    QualifiedName::parse(&table)?,
+                    vec![Ident::new(&ref_col)?],
+                ))
             })
             .collect::<Result<_, _>>()?;
         Ok(TableDef {
@@ -252,6 +334,7 @@ impl TableDefBuilder {
             columns,
             primary_key,
             foreign_keys,
+            unique_keys,
         })
     }
 }
@@ -299,6 +382,16 @@ mod tests {
     use super::*;
     use canyon_core::types::SqlType;
 
+    #[test]
+    fn same_columns_is_symmetric() {
+        let ids =
+            |cols: &[&str]| -> Vec<Ident> { cols.iter().map(|c| Ident::new(c).unwrap()).collect() };
+        let (ab, aa) = (ids(&["a", "b"]), ids(&["a", "a"]));
+        assert!(!same_columns(&ab, &aa));
+        assert!(!same_columns(&aa, &ab));
+        assert!(same_columns(&ab, &ids(&["b", "a"])));
+    }
+
     fn player() -> TableDef {
         TableDef::builder("Player", "player")
             .column("id", SqlType::Int, false)
@@ -323,6 +416,33 @@ mod tests {
         assert_eq!(t.foreign_keys[0].columns, [Ident::new("league").unwrap()]);
         assert!(t.is_identity(&Ident::new("id").unwrap()));
         assert!(!t.is_identity(&Ident::new("name").unwrap()));
+    }
+
+    #[test]
+    fn builder_collects_unique_columns() {
+        let t = TableDef::builder("Player", "player")
+            .column("id", SqlType::Int, false)
+            .primary_key(None)
+            .column("slug", SqlType::Text { max_len: Some(100) }, false)
+            .unique()
+            .column("code", SqlType::BigInt, false)
+            .unique()
+            .build()
+            .unwrap();
+        let columns: Vec<_> = t.unique_keys.iter().map(|u| u.columns.clone()).collect();
+        assert_eq!(
+            columns,
+            [[Ident::new("slug").unwrap()], [Ident::new("code").unwrap()]]
+        );
+        assert!(t.unique_keys.iter().all(|u| u.name.is_none()));
+        let orphan = TableDef::builder("X", "x").unique().build();
+        assert!(matches!(orphan, Err(ModelError::KeyWithoutColumn { .. })));
+        let twice = TableDef::builder("X", "x")
+            .column("a", SqlType::Int, false)
+            .unique()
+            .unique()
+            .build();
+        assert!(matches!(twice, Err(ModelError::DuplicateColumn { .. })));
     }
 
     #[test]
@@ -397,6 +517,25 @@ mod tests {
             serde_json::from_str::<SchemaModel>(&twice).is_err(),
             "duplicate table"
         );
+    }
+
+    #[test]
+    fn unique_keys_round_trip_and_stay_out_of_json_when_empty() {
+        let mut t = player();
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(!json.contains("unique_keys"), "{json}");
+        assert_eq!(serde_json::from_str::<TableDef>(&json).unwrap(), t);
+        t.unique_keys.push(UniqueKey {
+            name: None,
+            columns: vec![Ident::new("name").unwrap()],
+        });
+        let model = SchemaModel::from_tables(vec![t]).unwrap();
+        let json = serde_json::to_string(&model).unwrap();
+        assert!(
+            json.contains(r#""unique_keys":[{"name":null,"columns":["name"]}]"#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<SchemaModel>(&json).unwrap(), model);
     }
 
     #[test]

@@ -1,0 +1,16 @@
+[package]
+name = "entity_lib"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+# A library with entities, as a user writes it: no `#[cfg]` and no `migrations` feature,
+# the app that migrates them turns it on
+[dependencies]
+canyon_sql = { path = "../../.." }
+
+# canyon_core needs a backend: `cargo check -p entity_lib` alone needs one of these
+[features]
+postgres = ["canyon_sql/postgres"]
+mssql = ["canyon_sql/mssql"]
+mysql = ["canyon_sql/mysql"]

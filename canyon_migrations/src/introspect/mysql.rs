@@ -2,7 +2,7 @@
 //! connection's.
 
 use super::{IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
-use super::{schema_filter, version};
+use super::{bind_list, bind_rows, schema_filter, version};
 use crate::dialect::DdlWriter;
 use crate::dialect::mysql::is_bit_value;
 use crate::model::{CatalogSql, ColumnDefault, ColumnExtra, Length, NativeType};
@@ -26,15 +26,45 @@ const COLUMNS_TAIL: &str =
 
 const KEYS: &str = "SELECT k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, \
     k.COLUMN_NAME, k.ORDINAL_POSITION, k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, \
-    k.REFERENCED_COLUMN_NAME \
-    FROM information_schema.KEY_COLUMN_USAGE k \
+    k.REFERENCED_COLUMN_NAME, \
+    CASE WHEN tc.CONSTRAINT_TYPE = 'FOREIGN KEY' THEN NULLIF(CONCAT_WS(' ', \
+      CASE WHEN rc.UPDATE_RULE NOT IN ('NO ACTION', 'RESTRICT') THEN CONCAT('ON UPDATE ', rc.UPDATE_RULE) END, \
+      CASE WHEN rc.DELETE_RULE NOT IN ('NO ACTION', 'RESTRICT') THEN CONCAT('ON DELETE ', rc.DELETE_RULE) END), \
+      '') END";
+// InnoDB's RESTRICT is NO ACTION, what a key Canyon writes gets: neither is an option.
+// The right to alter a table: the current user's grants, named `'user'@'host'` as the
+// privilege views do. Only direct grants are there: a right from a role reads as missing
+const ALTERABLE: &str = ", (EXISTS (SELECT 1 FROM information_schema.USER_PRIVILEGES p \
+      WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'ALTER') \
+    OR EXISTS (SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES p \
+      WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'ALTER' AND k.TABLE_SCHEMA LIKE p.TABLE_SCHEMA) \
+    OR EXISTS (SELECT 1 FROM information_schema.TABLE_PRIVILEGES p \
+      WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'ALTER' \
+      AND p.TABLE_SCHEMA = k.TABLE_SCHEMA AND p.TABLE_NAME = k.TABLE_NAME))";
+const GRANTEE: &str = " JOIN (SELECT CONCAT('''', \
+      LEFT(CURRENT_USER(), CHAR_LENGTH(CURRENT_USER()) - CHAR_LENGTH(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)) - 1), \
+      '''@''', SUBSTRING_INDEX(CURRENT_USER(), '@', -1), '''') AS grantee) g";
+const INCOMING_FROM: &str = " FROM information_schema.REFERENTIAL_CONSTRAINTS rc \
+    JOIN information_schema.KEY_COLUMN_USAGE k ON k.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA \
+      AND k.TABLE_NAME = rc.TABLE_NAME AND k.CONSTRAINT_NAME = rc.CONSTRAINT_NAME \
     JOIN information_schema.TABLE_CONSTRAINTS tc ON tc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
       AND tc.TABLE_SCHEMA = k.TABLE_SCHEMA AND tc.TABLE_NAME = k.TABLE_NAME \
       AND tc.CONSTRAINT_NAME = k.CONSTRAINT_NAME";
+const KEYS_FROM: &str = " FROM information_schema.KEY_COLUMN_USAGE k \
+    JOIN information_schema.TABLE_CONSTRAINTS tc ON tc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
+      AND tc.TABLE_SCHEMA = k.TABLE_SCHEMA AND tc.TABLE_NAME = k.TABLE_NAME \
+      AND tc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+    LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc ON rc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
+      AND rc.TABLE_NAME = k.TABLE_NAME AND rc.CONSTRAINT_NAME = k.CONSTRAINT_NAME";
 // Constraints are joined by name: a UNIQUE key may share its name with a foreign key, so a
-// foreign key only takes the rows that reference something
-const KEYS_TAIL: &str = " AND tc.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'FOREIGN KEY') \
+// foreign key only takes the rows that reference something. A UNIQUE here is any unique
+// index; one on a prefix (`s(10)`) or an expression doesn't read as plain columns: left out
+const KEYS_TAIL: &str = " AND tc.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'FOREIGN KEY', 'UNIQUE') \
     AND (tc.CONSTRAINT_TYPE = 'FOREIGN KEY') = (k.REFERENCED_TABLE_NAME IS NOT NULL) \
+    AND (tc.CONSTRAINT_TYPE <> 'UNIQUE' OR NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS s \
+      WHERE s.TABLE_SCHEMA = k.TABLE_SCHEMA AND s.TABLE_NAME = k.TABLE_NAME \
+      AND s.INDEX_NAME = k.CONSTRAINT_NAME \
+      AND (s.SUB_PART IS NOT NULL OR s.EXPRESSION IS NOT NULL))) \
     ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
 
 fn rows<'a>(rows: &'a CanyonRows, stage: &'static str) -> Result<&'a [Row], IntrospectError> {
@@ -218,9 +248,37 @@ impl Reader for MysqlReader {
     }
 
     fn keys_query(w: &mut DdlWriter<MySql>, schemas: &[String]) {
-        w.raw(KEYS);
+        w.raw(KEYS).raw(", 1").raw(KEYS_FROM);
         schema_filter(w, "k.TABLE_SCHEMA", schemas);
         w.raw(KEYS_TAIL);
+    }
+
+    // `information_schema` spans the whole server. `REFERENTIAL_CONSTRAINTS` is looked up
+    // by the referenced table, then the key's columns by its name: 0.9 ms with 100 other
+    // databases and 2000 keys on the server, where filtering `KEY_COLUMN_USAGE` on the
+    // referenced table scans every key (20 ms)
+    fn incoming_keys_query(w: &mut DdlWriter<MySql>, schemas: &[String], tables: &[(&str, &str)]) {
+        w.raw("SELECT STRAIGHT_JOIN ")
+            .raw(&KEYS["SELECT ".len()..])
+            .raw(ALTERABLE)
+            .raw(INCOMING_FROM)
+            .raw(GRANTEE);
+        w.raw(" WHERE (rc.UNIQUE_CONSTRAINT_SCHEMA, rc.REFERENCED_TABLE_NAME) IN ");
+        let rows: Vec<[&str; 2]> = (tables.iter()).map(|&(s, t)| [s, t]).collect();
+        bind_rows(w, &rows);
+        w.raw(" AND rc.CONSTRAINT_SCHEMA NOT IN ");
+        bind_list(w, schemas);
+        w.raw(KEYS_TAIL);
+    }
+
+    fn incoming_columns_query(w: &mut DdlWriter<MySql>, _: &[String], keys: &[RawKey]) {
+        w.raw(COLUMNS)
+            .raw(" WHERE (c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME) IN ");
+        let rows: Vec<[&str; 3]> = (keys.iter())
+            .map(|k| [k.schema.as_str(), k.table.as_str(), k.column.as_str()])
+            .collect();
+        bind_rows(w, &rows);
+        w.raw(COLUMNS_TAIL);
     }
 
     fn keys(result: &CanyonRows) -> Result<Vec<RawKey>, IntrospectError> {
@@ -234,6 +292,7 @@ impl Reader for MysqlReader {
                     name: required(row, K, 2)?,
                     kind: match required::<String>(row, K, 3)?.as_str() {
                         "PRIMARY KEY" => KeyKind::Primary,
+                        "UNIQUE" => KeyKind::Unique,
                         _ => KeyKind::Foreign,
                     },
                     column: required(row, K, 4)?,
@@ -241,6 +300,8 @@ impl Reader for MysqlReader {
                     ref_schema: opt(row, K, 6)?,
                     ref_table: opt(row, K, 7)?,
                     ref_column: opt(row, K, 8)?,
+                    fk_options: opt(row, K, 9)?,
+                    alterable: required::<i64>(row, K, 10)? == 1,
                 })
             })
             .collect()
@@ -357,6 +418,27 @@ mod tests {
         assert_eq!(read(""), None);
     }
 
+    /// `UNIQUE` rows are read, prefix and functional ones left out: they don't read as
+    /// plain columns.
+    #[test]
+    fn keys_include_plain_uniques_only() {
+        let mut w = DdlWriter::<MySql>::new();
+        MysqlReader::keys_query(&mut w, &["db".into()]);
+        let sql = w.finish().sql;
+        assert!(
+            sql.contains("tc.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'FOREIGN KEY', 'UNIQUE')"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("s.SUB_PART IS NOT NULL OR s.EXPRESSION IS NOT NULL"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("tc.CONSTRAINT_TYPE <> 'UNIQUE' OR NOT EXISTS"),
+            "{sql}"
+        );
+    }
+
     #[test]
     fn schemas_are_bound() {
         let mut w = DdlWriter::<MySql>::new();
@@ -367,5 +449,53 @@ mod tests {
                 .contains(" WHERE c.TABLE_SCHEMA IN (?, ?) AND t.TABLE_TYPE")
         );
         assert_eq!(st.params.len(), 2);
+    }
+
+    #[test]
+    fn incoming_keys_and_their_columns() {
+        let schemas = ["app".to_owned(), "s1".to_owned()];
+        let tables = [("app", "t0"), ("s1", "u")];
+        let mut w = DdlWriter::<MySql>::new();
+        MysqlReader::incoming_keys_query(&mut w, &schemas, &tables);
+        let st = w.finish();
+        assert!(
+            st.sql.contains(
+                " WHERE (rc.UNIQUE_CONSTRAINT_SCHEMA, rc.REFERENCED_TABLE_NAME) IN ((?, ?), (?, ?)) \
+                 AND rc.CONSTRAINT_SCHEMA NOT IN (?, ?) AND tc.CONSTRAINT_TYPE"
+            ),
+            "{}",
+            st.sql
+        );
+        assert!(
+            st.sql
+                .starts_with("SELECT STRAIGHT_JOIN k.TABLE_SCHEMA, k.TABLE_NAME")
+        );
+        assert!(st.sql.contains("k.TABLE_SCHEMA LIKE p.TABLE_SCHEMA"));
+        assert_eq!(st.params.len(), 6);
+
+        let key = RawKey {
+            schema: "other".into(),
+            table: "x".into(),
+            name: "x_r_fkey".into(),
+            kind: KeyKind::Foreign,
+            column: "r".into(),
+            ordinal: 1,
+            ref_schema: Some("app".into()),
+            ref_table: Some("t0".into()),
+            ref_column: Some("id".into()),
+            fk_options: None,
+            alterable: true,
+        };
+        let mut w = DdlWriter::<MySql>::new();
+        MysqlReader::incoming_columns_query(&mut w, &schemas, &[key]);
+        let st = w.finish();
+        assert!(
+            st.sql.contains(
+                " WHERE (c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME) IN ((?, ?, ?)) AND t.TABLE_TYPE"
+            ),
+            "{}",
+            st.sql
+        );
+        assert_eq!(st.params.len(), 3);
     }
 }

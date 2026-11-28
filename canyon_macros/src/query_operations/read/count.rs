@@ -1,17 +1,15 @@
 use crate::query_operations::consts;
+use canyon_entities::table_name::TableName;
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::borrow::Cow;
 
 pub fn generate_count_operations_tokens(table_schema_data: &str) -> TokenStream {
-    let table_metadata =
-        canyon_core::query::querybuilder::syntax::table_metadata::TableMetadata::from(
-            table_schema_data,
-        );
-    let schema_name = table_metadata.schema;
+    let table_metadata = TableName::parse(table_schema_data);
+    let schema_name = table_metadata.schema.map(Cow::Owned);
     let table_name = table_metadata.name;
-    let count = create_count_macro(schema_name.clone(), table_name.as_ref());
-    let count_with = create_count_with_macro(schema_name, table_name.as_ref());
+    let count = create_count_macro(schema_name.clone(), &table_name);
+    let count_with = create_count_with_macro(schema_name, &table_name);
 
     quote! {
         #count

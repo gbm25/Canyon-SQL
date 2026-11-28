@@ -6,7 +6,7 @@ use canyon_sql::{
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "users")]
 struct User {
-    #[primary_key]
+    #[canyon_column(primary_key)]
     id: i64,
     name: String,
 }

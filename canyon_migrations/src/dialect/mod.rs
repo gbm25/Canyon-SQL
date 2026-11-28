@@ -13,11 +13,11 @@ mod pg;
 #[cfg(test)]
 pub(crate) mod fixtures;
 
-pub use naming::{fk_name, pk_name};
+pub use naming::{fk_name, is_canyon_unique, pk_name, uq_name};
 pub use writer::{DdlWriter, TypeSql};
 
 use crate::model::{CatalogSql, ColumnDef, ColumnDefault, ForeignKey, Ident, Logical};
-use crate::model::{NativeType, PrimaryKey};
+use crate::model::{NativeType, PrimaryKey, UniqueKey};
 use crate::model::{QualifiedName, TableDef};
 use crate::op::{Ctx, Op, Param, Statement};
 use crate::planning::diff::{KeyValue, Precheck};
@@ -48,9 +48,39 @@ pub trait DdlDialect: SqlDialect + Sized {
     /// The biggest row `CREATE TABLE` takes, as `mysql_row_bytes` counts it (MySQL).
     const MAX_ROW_BYTES: Option<u64> = None;
 
+    /// The biggest index entry of a primary key, as [`DdlDialect::key_bytes`] counts it.
+    /// MySQL refuses a bigger key; SQL Server makes it (a clustered index) with a
+    /// warning, then refuses every row that doesn't fit.
+    const MAX_PRIMARY_KEY_BYTES: Option<u64> = None;
+
+    /// The same for a UNIQUE constraint (a nonclustered index on SQL Server).
+    const MAX_UNIQUE_KEY_BYTES: Option<u64> = None;
+
+    /// The same for the index a foreign key gets on its own columns (MySQL makes one).
+    const MAX_FOREIGN_KEY_BYTES: Option<u64> = None;
+
+    /// The bytes a column of type `ty` takes in an index entry, at its longest.
+    fn key_bytes(_ty: SqlType) -> u64 {
+        0
+    }
+
     /// `ALTER COLUMN` is refused on a primary key column (SQL Server): the key is dropped
-    /// and added back around a type change.
+    /// and added back around a type change. A UNIQUE constraint blocks nullability
+    /// changes too: dropped and added back around both.
     const KEY_COLUMNS_BLOCK_TYPE_CHANGE: bool = false;
+
+    /// NULLs never repeat in a UNIQUE column: any number of rows may hold one
+    /// (PostgreSQL, MySQL). SQL Server takes one NULL only.
+    const UNIQUE_NULLS_DISTINCT: bool = true;
+
+    /// A UNIQUE index may be the index a foreign key on the same columns needs, and
+    /// can't be dropped while the key exists (MySQL): those keys are dropped and added
+    /// back around the drop.
+    const UNIQUE_MAY_BACK_FOREIGN_KEYS: bool = false;
+
+    /// A foreign key may point at the left part of an index, not only at a whole key
+    /// (MySQL): dropping a UNIQUE takes those keys along too.
+    const FK_MAY_REFERENCE_INDEX_PREFIX: bool = false;
 
     /// Changing a column's type or nullability restates the whole column (SQL Server
     /// `ALTER COLUMN`, MySQL `MODIFY`), which a generated column doesn't survive.
@@ -121,7 +151,9 @@ pub(crate) const SNAPSHOT_TABLE: &str = "canyon_schema_snapshot";
 /// The inner SELECT of the prechecks that look the same everywhere; `false` for the others.
 pub(crate) fn exists_body<D: DdlDialect>(w: &mut DdlWriter<D>, p: &Precheck) -> bool {
     match p {
-        Precheck::NonNull { columns, .. } | Precheck::Duplicates { columns, .. } => {
+        Precheck::NonNull { columns, .. }
+        | Precheck::Duplicates { columns, .. }
+        | Precheck::UniqueDuplicates { columns, .. } => {
             debug_assert!(!columns.is_empty(), "a precheck needs at least one column");
         }
         Precheck::Orphans {
@@ -188,6 +220,20 @@ pub(crate) fn exists_body<D: DdlDialect>(w: &mut DdlWriter<D>, p: &Precheck) -> 
                 .idents(columns)
                 .raw(" HAVING COUNT(*) > 1");
         }
+        // A row with a NULL in any column never collides where NULLs are distinct
+        Precheck::UniqueDuplicates { table, columns } => {
+            w.raw("SELECT 1 FROM ").qualified(table);
+            if D::UNIQUE_NULLS_DISTINCT {
+                for (i, c) in columns.iter().enumerate() {
+                    w.raw(if i == 0 { " WHERE " } else { " AND " })
+                        .ident(c)
+                        .raw(" IS NOT NULL");
+                }
+            }
+            w.raw(" GROUP BY ")
+                .idents(columns)
+                .raw(" HAVING COUNT(*) > 1");
+        }
         Precheck::Orphans {
             table,
             columns,
@@ -247,7 +293,10 @@ pub(crate) fn exists_body<D: DdlDialect>(w: &mut DdlWriter<D>, p: &Precheck) -> 
             w.raw(")");
         }
         // they differ per backend: each dialect writes them
-        Precheck::LongerThan { .. } | Precheck::RowCount(_) | Precheck::RowEstimate(_) => {
+        Precheck::LongerThan { .. }
+        | Precheck::RowCount(_)
+        | Precheck::RowEstimate(_)
+        | Precheck::NameTaken { .. } => {
             return false;
         }
     }
@@ -413,6 +462,7 @@ pub(crate) fn rewritable(column: &ColumnDef) -> Result<(), LowerError> {
     }
 }
 
+#[cfg_attr(not(any(feature = "postgres", feature = "mssql")), allow(dead_code))]
 pub(crate) fn add_primary_key<D: DdlDialect>(
     table: &QualifiedName,
     key: &PrimaryKey,
@@ -427,6 +477,37 @@ pub(crate) fn add_primary_key<D: DdlDialect>(
         .idents(&key.columns)
         .raw(")");
     w
+}
+
+/// `ALTER TABLE … ADD CONSTRAINT … UNIQUE (…)`, the same on the three.
+pub(crate) fn add_unique<D: DdlDialect>(table: &QualifiedName, key: &UniqueKey) -> DdlWriter<D> {
+    let mut w = DdlWriter::new();
+    w.raw("ALTER TABLE ")
+        .qualified(table)
+        .raw(" ADD CONSTRAINT ")
+        .ident(&unique_name(table, key))
+        .raw(" UNIQUE (")
+        .idents(&key.columns)
+        .raw(")");
+    w
+}
+
+/// `, CONSTRAINT … UNIQUE (…)` for each of the table's uniques, inside a `CREATE TABLE`.
+pub(crate) fn inline_uniques<D: DdlDialect>(w: &mut DdlWriter<D>, table: &TableDef) {
+    for key in &table.unique_keys {
+        w.raw(", CONSTRAINT ")
+            .ident(&unique_name(&table.name, key))
+            .raw(" UNIQUE (")
+            .idents(&key.columns)
+            .raw(")");
+    }
+}
+
+/// The name a UNIQUE has, or the one Canyon gives it.
+pub(crate) fn unique_name(table: &QualifiedName, key: &UniqueKey) -> Ident {
+    key.name
+        .clone()
+        .unwrap_or_else(|| uq_name(table, &key.columns))
 }
 
 /// `UPDATE … SET column = value WHERE column IS NULL`, the value bound.
@@ -469,6 +550,7 @@ pub(crate) fn add_foreign_key<D: DdlDialect>(
     w
 }
 
+#[cfg_attr(not(any(feature = "postgres", feature = "mssql")), allow(dead_code))]
 pub(crate) fn drop_constraint<D: DdlDialect>(table: &QualifiedName, name: &Ident) -> DdlWriter<D> {
     let mut w = DdlWriter::new();
     w.raw("ALTER TABLE ")
@@ -478,11 +560,38 @@ pub(crate) fn drop_constraint<D: DdlDialect>(table: &QualifiedName, name: &Ident
     w
 }
 
+/// The UNIQUEs of `actual` (the table `table`) that carry the name Canyon gives them and
+/// use column `from`, with the name they get once it is called `to`.
+pub(crate) fn renamed_column_uniques(
+    actual: Option<&TableDef>,
+    table: &QualifiedName,
+    from: &Ident,
+    to: &Ident,
+) -> Vec<(Ident, Ident)> {
+    let Some(actual) = actual else {
+        return Vec::new();
+    };
+    (actual.unique_keys.iter())
+        .filter_map(|u| {
+            let name = u.name.clone()?;
+            if !u.columns.contains(from) || name != uq_name(table, &u.columns) {
+                return None;
+            }
+            let columns: Vec<Ident> = (u.columns.iter())
+                .map(|c| if c == from { to.clone() } else { c.clone() })
+                .collect();
+            Some((name, uq_name(table, &columns)))
+        })
+        .collect()
+}
+
 /// The constraints of `actual` that carry the name Canyon gives them, with the name
 /// they get once the table is called `to`. Constraints named by hand keep their name.
 pub(crate) struct RenamedConstraints<'a> {
+    #[cfg_attr(not(any(feature = "postgres", feature = "mssql")), allow(dead_code))]
     pub primary_key: Option<(Ident, Ident)>,
     pub foreign_keys: Vec<(&'a ForeignKey, Ident, Ident)>,
+    pub uniques: Vec<(Ident, Ident)>,
 }
 
 pub(crate) fn renamed_constraints<'a>(
@@ -494,6 +603,7 @@ pub(crate) fn renamed_constraints<'a>(
         return RenamedConstraints {
             primary_key: None,
             foreign_keys: Vec::new(),
+            uniques: Vec::new(),
         };
     };
     let primary_key = actual
@@ -510,9 +620,18 @@ pub(crate) fn renamed_constraints<'a>(
             (name == fk_name(from, &fk.columns)).then(|| (fk, name, fk_name(to, &fk.columns)))
         })
         .collect();
+    let uniques = actual
+        .unique_keys
+        .iter()
+        .filter_map(|u| {
+            let name = u.name.clone()?;
+            (name == uq_name(from, &u.columns)).then(|| (name, uq_name(to, &u.columns)))
+        })
+        .collect();
     RenamedConstraints {
         primary_key,
         foreign_keys,
+        uniques,
     }
 }
 
@@ -520,6 +639,67 @@ pub(crate) fn renamed_constraints<'a>(
 mod tests {
     use super::*;
     use crate::model::{CatalogSql, ColumnExtra, TableDef};
+
+    /// `#[canyon_entity]` checks the same limits at compile time, from its own copy.
+    fn limits_agree<D: DdlDialect>(limits: canyon_entities::schema_codegen::BackendLimits) {
+        assert_eq!(limits.backends, [D::NAME]);
+        assert_eq!(limits.text_key_needs_length, D::TEXT_KEY_NEEDS_LENGTH);
+        assert_eq!(limits.key_length, D::MAX_KEY_LENGTH);
+        assert_eq!(limits.length, D::MAX_LENGTH);
+        assert_eq!(limits.precision, D::MAX_PRECISION);
+    }
+
+    #[test]
+    fn entity_macro_limits_match_the_dialects() {
+        use canyon_entities::schema_codegen::{BackendLimits, MAX_IDENT_LEN};
+        assert_eq!(MAX_IDENT_LEN, crate::model::MAX_IDENT_LEN);
+        #[cfg(feature = "postgres")]
+        limits_agree::<canyon_core::query::querybuilder::syntax::dialect::PgDialect>(
+            BackendLimits::from_enabled(true, false, false),
+        );
+        #[cfg(feature = "mssql")]
+        limits_agree::<canyon_core::query::querybuilder::syntax::dialect::MsSql>(
+            BackendLimits::from_enabled(false, true, false),
+        );
+        #[cfg(feature = "mysql")]
+        limits_agree::<canyon_core::query::querybuilder::syntax::dialect::MySql>(
+            BackendLimits::from_enabled(false, false, true),
+        );
+    }
+
+    /// NULLs never collide in a UNIQUE on PostgreSQL and MySQL, so their rows don't count
+    /// there; SQL Server takes one NULL only, so they count.
+    #[test]
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
+    fn unique_duplicates_skip_nulls_where_they_never_collide() {
+        use canyon_core::query::querybuilder::syntax::dialect::{MsSql, MySql, PgDialect};
+        let p = Precheck::UniqueDuplicates {
+            table: QualifiedName::parse("t").unwrap(),
+            columns: vec![Ident::new("a").unwrap(), Ident::new("b").unwrap()],
+        };
+        for sql in [
+            PgDialect::precheck(&p, "public").sql,
+            MySql::precheck(&p, "db").sql,
+        ] {
+            assert!(
+                sql.contains(" WHERE \"a\" IS NOT NULL AND \"b\" IS NOT NULL GROUP BY ")
+                    || sql.contains(" WHERE `a` IS NOT NULL AND `b` IS NOT NULL GROUP BY "),
+                "{sql}"
+            );
+        }
+        let sql = MsSql::precheck(&p, "dbo").sql;
+        assert!(!sql.contains("IS NOT NULL"), "{sql}");
+        // The primary key's check stays as it was
+        let pk = Precheck::Duplicates {
+            table: QualifiedName::parse("t").unwrap(),
+            columns: vec![Ident::new("a").unwrap()],
+        };
+        assert!(
+            !PgDialect::precheck(&pk, "public")
+                .sql
+                .contains("IS NOT NULL")
+        );
+    }
 
     fn stamp(default: &str, on_update: Option<&str>) -> ColumnDef {
         let mut column = TableDef::builder("T", "t")

@@ -9,22 +9,63 @@ Year format is defined as: `YYYY-m-d`
 
 ## [Unreleased]
 
+### Breaking
+
+- Migrations run when the program starts, against the real database, not when it's built. Building doesn't need a database anymore
+- With `migrations`, an entity field must have a supported column type: `bool`, `i16`, `i32`, `i64`, `String`, `NaiveDate`, `NaiveTime`, `NaiveDateTime` and `Option` of them. It's a compile error otherwise: use `i64` instead of an unsigned integer
+- With `migrations`, a primary key with autoincrement must be an integer field. A `String` key needs `primary_key(autoincremental = false)`. A primary key can't be `Option`, and a composite primary key can't be autoincremental
+- With `migrations` and SQL Server or MySQL enabled, a `String` primary key, foreign key or `unique` column needs `#[canyon_column(length = n)]`
+- With `migrations`, a `foreign_key` must reference the other entity's primary key, a field marked `#[canyon_column(unique)]`, or a column with a UNIQUE constraint in the database. On MySQL any unique index counts; on PostgreSQL and SQL Server only a constraint does, so make a `CREATE UNIQUE INDEX` a constraint. Otherwise the migrations stop with a conflict and nothing is applied
+- With `migrations`, an entity with a foreign key to a table that isn't a Canyon entity is a compile error
+- `#[canyon_entity]` above `#[derive(...)]` is an error when a field has `#[canyon_column]`, `#[primary_key]` or `#[foreign_key]`: put the derives first
+- `table_name` or `schema` declared twice in `#[canyon_entity]` is an error
+- With `migrations`, `table_name` and `schema` must be valid identifiers, and a generic struct can't be an entity unless it has `#[canyon_crud(maps_to = ...)]`
+- `i16` columns that older Canyon versions created as `integer` (PostgreSQL) or `INT` (SQL Server) are changed to `smallint` on the first run, because the drivers can't read or write an `i16` from a wider column. If a value doesn't fit, the migrations stop with a conflict
+- SQL Server `time` and `datetime2` columns are created with precision 6. Existing ones with precision 7 are kept
+- Renames are found from the last applied schema, not from file paths. `canyon_memory` is replaced by `canyon_schema_snapshot`: the old table is read once and left as it is
+
 ### Added
 
+- `#[canyon_column(...)]` on entity fields, with `primary_key`, `foreign_key(references = ...)`, `length`, `precision` and `unique`
+- `#[canyon_column(unique)]`: migrations create a UNIQUE constraint on that column (named `<table>_<column>_ukey`), and drop it when the attribute goes. Canyon owns every UNIQUE whose name ends in `_ukey`: one made by hand with that suffix is dropped too when no field declares it. Any other UNIQUE made by hand is adopted and kept, unless its column is dropped. `unique` on an `Option` field, on a primary key or with a value is a compile error
 - `ColumnType` and `SqlType` in `canyon_sql::core`: the column type each Rust field type maps to
 - `QueryParameter` for `Option<i16>` and `Option<bool>`
-- `migrations` table in `canyon.toml` for a datasource, with `enabled`, `allow_destructive`, `rebuild_confirm_rows` and `lock_timeout_secs`. `migrations = 'enabled'` keeps working; an unknown key in the table is an error
+- `migrations` table in `canyon.toml` for a datasource, with `enabled`, `at_startup`, `allow_destructive`, `rebuild_confirm_rows` and `lock_timeout_secs`. `migrations = 'enabled'` keeps working; an unknown key in the table is an error. `at_startup = false` skips the migrations when the application starts
 - `canyon_migration_history` table: one row per migration statement. When a statement fails, `error` keeps Canyon's message and the database's error code (SQLSTATE on PostgreSQL, error number on SQL Server and MySQL), never the database's own text
+- Migrations on MySQL
+- Table and column renames without annotations
+- Migrations handle entities with `schema = "…"`: the schema is created if missing, and changing it moves the table
+- Migrations can change a table that has foreign keys from other schemas or from tables that aren't entities. They drop and add those keys back around the change. When a key has options Canyon doesn't model (`ON DELETE CASCADE`, for example) and would be lost, the migrations stop with a conflict before anything runs
 
 ### Changed
 
 - `canyon_core::column::NativeColumnType` is `#[non_exhaustive]` (its variants depend on the enabled features): a `match` needs a `_` arm
 - `canyon_core::connection::datasources::Migrations` is now `Simple(MigrationsSwitch)` or `Full(MigrationsConfig)`: `Migrations::Enabled` is `Migrations::Simple(MigrationsSwitch::Enabled)`
+- With `migrations`, `#[canyon_sql::main]` migrates the datasources with `at_startup` (the default) to the `#[canyon_entity]` structs of its own crate, before the body of `main`. Entities of other crates aren't migrated there. With no entities the migrations stop with an error. The migration lock is only taken when a database isn't up to date, so instances that start at once don't wait for each other
+- A warning for a `#[canyon_entity]` that isn't migrated goes to stderr when the application has no `tracing` subscriber
+- `#[canyon_sql::main]` prints the error and exits with code 1 when Canyon can't start or the migrations fail, instead of panicking
+- An error in `canyon.toml` keeps its line and column, but no longer prints the quoted line or the value it read, which can hold a password. Its `Debug` output doesn't print the file either
+- More than one `#[canyon_entity]` per file is allowed. Two entities can't share a table, and entities declared inside functions can't share a path
+- The entities' constraints are checked when the crate compiles, with the limits of every enabled backend: the smallest `length`, key length and `precision` of them apply
+- A key of more than one column that can be longer than the database's index entry stops the migrations with a conflict before anything runs: 3072 bytes on MySQL (4 per character), 900 for a primary key and 1700 for a UNIQUE on SQL Server (2 per character)
 
 ### Deprecated
 
+- `#[primary_key]` and `#[foreign_key(...)]`: use `#[canyon_column(primary_key)]` and `#[canyon_column(foreign_key(references = ...))]`. Removed in 0.8.0. A field can't use both forms
 - `canyon_core::column::ColumnType`: renamed to `NativeColumnType`, so `ColumnType` is only the field type trait. Variant imports (`use ...::ColumnType::*`) need the new name
 - `canyon_core::column::ColType`: unused, will be removed
+
+### Removed
+
+- The old migrations engine: `canyon_sql::migrations::{handler, processor}`, `canyon_migrations::migrations`, `QUERIES_TO_EXECUTE`, `CM_QUERIES_TO_EXECUTE`, `save_migrations_query_to_execute`, `canyon_entities::CANYON_REGISTER_ENTITIES` and `canyon_entities::register_types`
+- `canyon_macros` doesn't depend on `canyon_core` or `canyon_migrations` anymore; its backend features are plain flags
+- `canyon_entities::entity_fields::EntityField::attributes`: the field's Canyon attributes are in `options` (`ColumnOptions`). `EntityField::get_field_type_as_string` is gone too
+
+### Fixed
+
+- Doc comments on the fields of an entity compile, and they stay on the generated struct. The variants of the generated `Field`, `FieldValue` and `<Entity>Table` enums get a short doc, so `#![deny(missing_docs)]` passes
+- `cargo test` on a library with public entities no longer fails on the example in the docs of the generated `<Entity>Table` enum
+- A field with a raw name (`r#type`) is the column `type` everywhere: in the migrations, the CRUD queries, the field enums and the row mapping
 
 ## [0.5.0 - 2023 - 12 - 10]
 

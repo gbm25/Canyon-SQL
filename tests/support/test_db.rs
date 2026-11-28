@@ -189,6 +189,29 @@ impl TestDb {
         &self.name
     }
 
+    /// A connection pool to this test's database as another login (made by the test).
+    #[cfg_attr(not(feature = "migrations"), allow(dead_code))]
+    pub async fn connect_as(&self, user: &str, password: &str) -> CanyonResult<DatabaseConnector> {
+        use canyon_core::connection::datasources::*;
+        let canyon = Canyon::instance()?;
+        let mut config = canyon
+            .find_datasource_by_name_or_default(&self.datasource)?
+            .clone();
+        config.properties.db_name = self.name.clone();
+        let (username, password) = (user.to_owned(), password.to_owned());
+        config.auth = match self.db_type {
+            #[cfg(feature = "postgres")]
+            DatabaseType::PostgreSql => Auth::Postgres(PostgresAuth::Basic { username, password }),
+            #[cfg(feature = "mssql")]
+            DatabaseType::SqlServer => Auth::SqlServer(SqlServerAuth::Basic { username, password }),
+            #[cfg(feature = "mysql")]
+            DatabaseType::MySQL => Auth::MySQL(MySQLAuth::Basic { username, password }),
+        };
+        let conn = DatabaseConnector::new(&config).await?;
+        conn.query_rows("SELECT 1", &[]).await?;
+        Ok(conn)
+    }
+
     /// The backend of the datasource this database lives on.
     pub fn db_type(&self) -> DatabaseType {
         self.db_type
@@ -357,8 +380,10 @@ fn names_from(rows: CanyonRows) -> Vec<String> {
     }
 }
 
-/// Drops the `canyon_test_*` databases older than [`STALE_AFTER_SECS`] and returns how
-/// many it dropped. A drop that fails is printed and skipped: the next sweep tries again.
+/// Drops the `canyon_test_*` databases older than [`STALE_AFTER_SECS`], then the test
+/// logins older than that (a cancelled test leaves its login behind, see
+/// [`list_test_logins`]), and returns how many it dropped. A drop that fails is printed
+/// and skipped: the next sweep tries again.
 pub async fn sweep_stale(datasource: &str) -> CanyonResult<usize> {
     let now = now_secs();
     let mut dropped = 0;
@@ -372,5 +397,111 @@ pub async fn sweep_stale(datasource: &str) -> CanyonResult<usize> {
             }
         }
     }
+    // After the databases: a PostgreSQL role can't go while it owns objects in one
+    for (name, created) in list_test_logins(datasource).await? {
+        if now.saturating_sub(created) > STALE_AFTER_SECS {
+            match drop_login(datasource, &name).await {
+                Ok(()) => dropped += 1,
+                Err(error) => {
+                    eprintln!("dropping stale login `{name}` on `{datasource}` failed: {error}")
+                }
+            }
+        }
+    }
     Ok(dropped)
+}
+
+/// `true` for the MySQL user names tests make: `cna_` and 8 lowercase hex digits (MySQL
+/// user names take 32 characters at most, a test database's name doesn't fit).
+pub fn is_mysql_test_user(name: &str) -> bool {
+    name.strip_prefix("cna_").is_some_and(|hex| {
+        hex.len() == 8
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// The logins tests make on the datasource's server, with their creation time (unix
+/// seconds): PostgreSQL roles and SQL Server logins named like a test database (the time
+/// is in the name), MySQL users `'cna_<hex>'@'%'` (the time is when their password was
+/// set, by the server's clock).
+pub async fn list_test_logins(datasource: &str) -> CanyonResult<Vec<(String, u64)>> {
+    let admin = Canyon::instance()?.get_connection(datasource)?;
+    let db_type = admin.get_db_type();
+    #[cfg(feature = "mysql")]
+    if matches!(db_type, DatabaseType::MySQL) {
+        let rows = admin
+            .query_rows(
+                "SELECT User, CAST(UNIX_TIMESTAMP(password_last_changed) AS SIGNED) \
+                 FROM mysql.user WHERE Host = '%' AND User LIKE 'cna%'",
+                &[],
+            )
+            .await?;
+        #[allow(unreachable_patterns)]
+        let rows = match rows {
+            CanyonRows::MySQL(rows) => rows,
+            _ => return Ok(Vec::new()),
+        };
+        return Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let name: String = row.get(0)?;
+                let created: Option<i64> = row.get(1)?;
+                Some((name, created.map_or(0, |t| t.max(0) as u64)))
+            })
+            .filter(|(name, _)| is_mysql_test_user(name))
+            .collect());
+    }
+    #[cfg(any(feature = "postgres", feature = "mssql"))]
+    {
+        let sql = match db_type {
+            #[cfg(feature = "postgres")]
+            DatabaseType::PostgreSql => "SELECT rolname::text FROM pg_roles WHERE rolname LIKE $1",
+            #[cfg(feature = "mssql")]
+            DatabaseType::SqlServer => {
+                "SELECT name FROM sys.server_principals WHERE type = 'S' AND name LIKE @P1"
+            }
+            #[allow(unreachable_patterns)]
+            _ => return Ok(Vec::new()),
+        };
+        let pattern = format!("{PREFIX}%");
+        let rows = admin.query_rows(sql, &[&pattern]).await?;
+        Ok(names_from(rows)
+            .into_iter()
+            .filter(|name| is_safe_name(name))
+            .filter_map(|name| created_at(&name).map(|t| (name, t)))
+            .collect())
+    }
+    #[cfg(not(any(feature = "postgres", feature = "mssql")))]
+    {
+        let _ = db_type;
+        Ok(Vec::new())
+    }
+}
+
+/// Drops a login [`list_test_logins`] lists.
+///
+/// # Panics
+/// If `name` isn't a test login's name.
+pub async fn drop_login(datasource: &str, name: &str) -> CanyonResult<()> {
+    let admin = Canyon::instance()?.get_connection(datasource)?;
+    let sql = match admin.get_db_type() {
+        #[cfg(feature = "postgres")]
+        DatabaseType::PostgreSql => {
+            assert!(is_safe_name(name), "not a test login: {name}");
+            format!("DROP ROLE IF EXISTS \"{name}\"")
+        }
+        #[cfg(feature = "mssql")]
+        DatabaseType::SqlServer => {
+            assert!(is_safe_name(name), "not a test login: {name}");
+            format!("IF SUSER_ID(N'{name}') IS NOT NULL DROP LOGIN [{name}]")
+        }
+        #[cfg(feature = "mysql")]
+        DatabaseType::MySQL => {
+            assert!(is_mysql_test_user(name), "not a test login: {name}");
+            format!("DROP USER IF EXISTS '{name}'@'%'")
+        }
+    };
+    admin.execute(&sql, &[]).await.map(|_| ())
 }

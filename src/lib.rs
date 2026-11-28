@@ -19,10 +19,77 @@ pub mod migrations {
     // The new engine, no public API promise yet
     #[doc(hidden)]
     pub use canyon_migrations::api::*;
-    pub use canyon_migrations::migrations::{handler, processor};
+    #[doc(hidden)]
+    pub use canyon_migrations::model::{Generated, ModelError, TableDef};
+    #[doc(hidden)]
+    pub use canyon_migrations::registry::{
+        Entities, EntityRegistration, EntitySchema, Resolved, inventory, resolve,
+    };
+}
+
+#[cfg(feature = "migrations")]
+#[doc(hidden)]
+pub use canyon_migrations::registry::Entities;
+
+/// Inert without `migrations`: entity libraries need no `#[cfg]`.
+#[cfg(not(feature = "migrations"))]
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct Entities(());
+
+#[cfg(not(feature = "migrations"))]
+impl Entities {
+    #[doc(hidden)]
+    pub const fn __new() -> Self {
+        Self(())
+    }
+}
+
+/// The entities of a crate, as a const: `entities![Invoice, Payment]`.
+#[cfg(feature = "migrations")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! entities {
+    ($($entity:path),* $(,)?) => {
+        $crate::Entities::__new(const {
+            &[$($crate::migrations::EntityRegistration::of::<$entity>()),*]
+        })
+    };
+}
+
+/// Without `migrations` each type is still named (a typo stays an error), nothing else.
+#[cfg(not(feature = "migrations"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! entities {
+    ($($entity:path),* $(,)?) => {{
+        $(let _ = ::core::marker::PhantomData::<$entity>;)*
+        $crate::Entities::__new()
+    }};
 }
 
 pub use canyon_core::error::{CanyonError, CanyonResult};
+
+/// Used by `#[canyon_sql::main]` when Canyon can't start: prints `error` with its causes
+/// to stderr and exits with code 1.
+#[doc(hidden)]
+pub fn __init_failed(error: &CanyonError) -> ! {
+    eprintln!(
+        "Canyon couldn't start: {}.",
+        canyon_core::error::error_chain(error)
+    );
+    std::process::exit(1)
+}
+
+/// Used by `#[canyon_sql::main]` when the migrations at startup fail: prints `error` to
+/// stderr and exits with code 1.
+#[cfg(feature = "migrations")]
+#[doc(hidden)]
+pub fn __migrations_failed(error: &canyon_migrations::error::MigrationError) -> ! {
+    eprintln!("{error}");
+    std::process::exit(1)
+}
+
 /// The top level reexport. Here we define the path to some really important
 /// things in `Canyon-SQL`, like the `main` macro, the IT macro.
 pub use canyon_macros::main;

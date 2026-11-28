@@ -2,6 +2,7 @@ use partialdebug::placeholder::PartialDebug;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 use std::convert::TryFrom;
+use syn::ext::IdentExt;
 use syn::{
     Attribute, Generics, ItemStruct, LitStr, Visibility,
     parse::{Parse, ParseBuffer},
@@ -42,7 +43,8 @@ impl CanyonEntity {
             .iter()
             .map(|f| {
                 let field_name = &f.name;
-                quote! { #field_name }
+                let doc = format!("The `{field_name}` field.");
+                quote! { #[doc = #doc] #field_name }
             })
             .collect::<Vec<_>>()
     }
@@ -57,7 +59,8 @@ impl CanyonEntity {
             .map(|f| {
                 let field_name = &f.name;
                 let field_ty = &f.field_type;
-                quote! { #field_name(#field_ty) }
+                let doc = format!("The `{field_name}` field.");
+                quote! { #[doc = #doc] #field_name(#field_ty) }
             })
             .collect::<Vec<_>>()
     }
@@ -67,7 +70,7 @@ impl CanyonEntity {
             .iter()
             .map(|f| {
                 let field_name = &f.name;
-                let field_name_as_str = f.name.to_string();
+                let field_name_as_str = f.name.unraw().to_string();
 
                 quote! {
                     #enum_name::#field_name => #field_name_as_str
@@ -85,7 +88,7 @@ impl CanyonEntity {
             .iter()
             .map(|f| {
                 let field_name = &f.name;
-                let full_name = format!("{}.{}", db_table_name, f.name);
+                let full_name = format!("{}.{}", db_table_name, f.name.unraw());
                 let full_name_lit = LitStr::new(&full_name, Span::call_site());
 
                 quote! {
@@ -104,7 +107,7 @@ impl CanyonEntity {
             .iter()
             .map(|f| {
                 let field_name = &f.name;
-                let field_name_as_str = f.name.to_string();
+                let field_name_as_str = f.name.unraw().to_string();
 
                 quote! {
                     #enum_name::#field_name => canyon_sql::query::ColumnRef {
@@ -128,7 +131,7 @@ impl CanyonEntity {
             .iter()
             .map(|f| {
                 let field_name = &f.name;
-                let field_name_as_string = f.name.to_string();
+                let field_name_as_string = f.name.unraw().to_string();
 
                 quote! {
                     #enum_name::#field_name => #field_name_as_string.to_string()
@@ -143,7 +146,8 @@ impl CanyonEntity {
             .map(|f| {
                 let name = &f.name;
                 let ty = &f.field_type;
-                quote! { pub #name: #ty }
+                let docs = &f.docs;
+                quote! { #(#docs)* pub #name: #ty }
             })
             .collect::<Vec<_>>()
     }

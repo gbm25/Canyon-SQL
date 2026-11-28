@@ -340,9 +340,17 @@ async fn reads_other_schemas(datasource: &str) -> CanyonResult<()> {
         assert!(table(&catalog.model, "league").name.schema.is_none());
         assert_eq!(catalog.existing_schemas, [s1]);
 
+        // Not asked for, but its foreign key points into the default schema: the key
+        // comes with its column only, no primary key, nothing else to diff
         let only_default = read_model(db).await;
-        assert!(only_default.table(&child_name).is_none());
-        assert_eq!(only_default.tables.len(), 1);
+        let outside = (only_default.table(&child_name))
+            .unwrap_or_else(|| panic!("no {child_name} in {:?}", only_default.tables.keys()));
+        let columns: Vec<String> = outside.columns.iter().map(|c| c.name.to_string()).collect();
+        assert_eq!(columns, ["league"]);
+        assert!(outside.primary_key.is_none());
+        assert_eq!(outside.foreign_keys.len(), 1);
+        assert!(outside.foreign_keys[0].extra.is_empty());
+        assert_eq!(only_default.tables.len(), 2);
         Ok(())
     })
     .await

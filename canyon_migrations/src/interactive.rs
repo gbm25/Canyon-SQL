@@ -132,6 +132,13 @@ pub fn questions(
             | Conflict::ValuesOutOfRange { .. }
             | Conflict::ValuesTooLong { .. }
             | Conflict::DuplicateKeyValues { .. }
+            | Conflict::DuplicateUniqueValues { .. }
+            | Conflict::FillBreaksUnique { .. }
+            | Conflict::KeyReferenced { .. }
+            | Conflict::UniqueNameTaken { .. }
+            | Conflict::UniqueReferenced { .. }
+            | Conflict::ForeignKeyNotRestorable { .. }
+            | Conflict::RebuildLosesKey { .. }
             | Conflict::OrphanRows { .. }
             | Conflict::GeneratedColumn { .. }
             | Conflict::GeneratedColumnDependency { .. }
@@ -610,6 +617,33 @@ mod tests {
             Conflict::DuplicateKeyValues {
                 table: q("a"),
                 columns: vec![id("x")],
+            },
+            Conflict::DuplicateUniqueValues {
+                table: q("a"),
+                columns: vec![id("x")],
+            },
+            Conflict::FillBreaksUnique {
+                table: q("a"),
+                column: id("x"),
+            },
+            Conflict::KeyReferenced {
+                table: q("a"),
+                columns: vec![id("x")],
+                referenced_by: q("b"),
+            },
+            Conflict::UniqueNameTaken {
+                table: q("a"),
+                name: id("a_x_ukey"),
+            },
+            Conflict::UniqueReferenced {
+                table: q("a"),
+                columns: vec![id("x")],
+                referenced_by: q("b"),
+            },
+            Conflict::RebuildLosesKey {
+                table: q("a"),
+                columns: vec![id("x")],
+                referenced_by: q("b"),
             },
             Conflict::OrphanRows {
                 table: q("a"),

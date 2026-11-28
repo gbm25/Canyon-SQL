@@ -4,6 +4,7 @@ use super::restated;
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
 use super::{SNAPSHOT_TABLE, exists_body, known, length_param, pk_name, renamed_constraints};
 use super::{add_foreign_key, add_primary_key, desired_type, drop_constraint, fk_name, one};
+use super::{add_unique, inline_uniques, renamed_column_uniques};
 use crate::model::{ColumnDef, Ident, Length, Logical, NativeType, QualifiedName, TableDef};
 use crate::op::{Ctx, Op, Param, Statement};
 use crate::planning::diff::Precheck;
@@ -67,7 +68,7 @@ impl DdlDialect for PgDialect {
             .raw(" AS bigint)");
     }
 
-    fn precheck(p: &Precheck, _default_schema: &str) -> Statement {
+    fn precheck(p: &Precheck, default_schema: &str) -> Statement {
         let mut w = W::new();
         match p {
             Precheck::RowEstimate(table) => {
@@ -78,6 +79,28 @@ impl DdlDialect for PgDialect {
                     .raw("WHERE oid = pg_catalog.to_regclass(")
                     .param(Param::Text(name.into_sql()))
                     .raw(")), 0), 0) AS BIGINT)");
+            }
+            // A UNIQUE's index is a relation of the schema; constraint names are per table
+            Precheck::NameTaken {
+                schema,
+                table,
+                name,
+            } => {
+                let schema = schema.as_ref().map_or(default_schema, Ident::as_str);
+                let mut quoted = W::new();
+                quoted.qualified(table);
+                w.raw("SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_class c ")
+                    .raw("JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ")
+                    .raw("WHERE c.relname = ")
+                    .param(Param::Text(name.to_string()))
+                    .raw(" AND n.nspname = ")
+                    .param(Param::Text(schema.to_owned()))
+                    .raw(") OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint ")
+                    .raw("WHERE conrelid = pg_catalog.to_regclass(")
+                    .param(Param::Text(quoted.into_sql()))
+                    .raw(") AND conname = ")
+                    .param(Param::Text(name.to_string()))
+                    .raw(") THEN 1 ELSE 0 END AS BIGINT)");
             }
             Precheck::RowCount(table) => {
                 w.raw("SELECT CAST(pg_catalog.count(*) AS BIGINT) FROM (SELECT 1 FROM ")
@@ -150,12 +173,10 @@ impl DdlDialect for PgDialect {
                 // Canyon names constraints after the table: rename them too, or a new
                 // table with the old name collides with them
                 let constraints = renamed_constraints(ctx.actual_table(from), from, &renamed);
-                let pairs = constraints.primary_key.into_iter().chain(
-                    constraints
-                        .foreign_keys
-                        .into_iter()
-                        .map(|(_, old, new)| (old, new)),
-                );
+                // A UNIQUE's index is renamed with it
+                let pairs = (constraints.primary_key.into_iter())
+                    .chain((constraints.foreign_keys.into_iter()).map(|(_, old, new)| (old, new)))
+                    .chain(constraints.uniques);
                 for (old, new) in pairs {
                     let mut w = W::new();
                     w.raw("ALTER TABLE ")
@@ -187,7 +208,19 @@ impl DdlDialect for PgDialect {
                     .ident(from)
                     .raw(" TO ")
                     .ident(to);
-                one(w)
+                let mut out = vec![w.finish()];
+                // A UNIQUE Canyon named after the column follows it
+                for (old, new) in renamed_column_uniques(ctx.actual_table(table), table, from, to) {
+                    let mut w = W::new();
+                    w.raw("ALTER TABLE ")
+                        .qualified(table)
+                        .raw(" RENAME CONSTRAINT ")
+                        .ident(&old)
+                        .raw(" TO ")
+                        .ident(&new);
+                    out.push(w.finish());
+                }
+                Ok(out)
             }
             Op::FillColumn {
                 table,
@@ -304,6 +337,8 @@ impl DdlDialect for PgDialect {
                 one(add_foreign_key::<Self>(table, &name, key, &key.ref_table))
             }
             Op::RebuildTable { .. } => Err(LowerError::NotForThisDialect(op.kind())),
+            Op::AddUnique { table, key } => one(add_unique::<Self>(table, key)),
+            Op::DropUnique { table, name } => one(drop_constraint::<Self>(table, name)),
             Op::CreateSchema { schema } => {
                 let mut w = W::new();
                 w.raw("CREATE SCHEMA IF NOT EXISTS ").ident(schema);
@@ -355,6 +390,7 @@ fn create_table(table: &TableDef) -> Result<W, LowerError> {
             .idents(&pk.columns)
             .raw(")");
     }
+    inline_uniques(&mut w, table);
     w.raw(")");
     Ok(w)
 }

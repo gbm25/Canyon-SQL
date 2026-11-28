@@ -4,11 +4,6 @@
 
 extern crate proc_macro;
 
-#[cfg(feature = "migrations")]
-use canyon_macro::main_with_queries;
-#[cfg(feature = "migrations")]
-mod canyon_macro;
-
 mod canyon_entity_macro;
 
 mod canyon_mapper_macro;
@@ -70,7 +65,9 @@ fn derive_operations_tokens(input: CompilerTokenStream, generator: DeriveGenerat
 /// Canyon's application entry point.
 ///
 /// Initializes Canyon inside its Tokio runtime before executing the user's
-/// `main` body and, when enabled, runs the generated migration setup.
+/// `main` body. With the `migrations` feature, it then migrates the datasources
+/// with `at_startup` to the `#[canyon_entity]` structs of this crate. If either
+/// fails, it prints the error and exits with code 1.
 #[proc_macro_attribute]
 pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerTokenStream {
     let function = parse_macro_input!(input as FunctionParser);
@@ -89,13 +86,17 @@ pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerT
     let attributes = function.attrs;
     let body = function.block.stmts;
 
-    #[allow(unused_mut, unused_assignments)]
-    let mut migrations_tokens = quote! {};
-
-    #[cfg(feature = "migrations")]
-    {
-        migrations_tokens = main_with_queries();
-    }
+    let migrations_tokens = if cfg!(feature = "migrations") {
+        quote! {
+            if let ::core::result::Result::Err(error) =
+                ::canyon_sql::migrations::__startup(::core::env!("CARGO_CRATE_NAME")).await
+            {
+                ::canyon_sql::__migrations_failed(&error);
+            }
+        }
+    } else {
+        quote! {}
+    };
 
     quote! {
         #(#attributes)*
@@ -103,11 +104,11 @@ pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerT
             canyon_sql::runtime::get_canyon_tokio_runtime()
                 .handle()
                 .block_on(async {
-                    canyon_sql::core::Canyon::init()
-                        .await
-                        .expect(
-                            "error initializing Canyon's connection pools",
-                        );
+                    if let ::core::result::Result::Err(error) =
+                        ::canyon_sql::core::Canyon::init().await
+                    {
+                        ::canyon_sql::__init_failed(&error);
+                    }
 
                     #migrations_tokens
                     #(#body)*

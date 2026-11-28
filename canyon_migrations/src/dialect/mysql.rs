@@ -4,6 +4,7 @@
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
 use super::{SNAPSHOT_TABLE, exists_body, length_param};
 use super::{actual_column, actual_type, add_foreign_key, desired_type, fk_name, one};
+use super::{add_unique, inline_uniques, renamed_column_uniques};
 use super::{is_current_timestamp, known, renamed_constraints, restated, rewritable};
 use crate::model::NativeType;
 use crate::model::{ColumnDef, ColumnDefault, ForeignKey, Ident, Length, Logical};
@@ -26,10 +27,30 @@ impl DdlDialect for MySql {
     const MAX_LENGTH: u32 = 16_383;
     const MAX_PRECISION: u8 = 6;
     const MAX_ROW_BYTES: Option<u64> = Some(65_535);
+    const MAX_PRIMARY_KEY_BYTES: Option<u64> = Some(3072);
+    const MAX_UNIQUE_KEY_BYTES: Option<u64> = Some(3072);
+    const MAX_FOREIGN_KEY_BYTES: Option<u64> = Some(3072);
     const REWRITES_COLUMN: bool = true;
     const FK_COLUMNS_BLOCK_IDENTITY_CHANGE: bool = true;
+    const UNIQUE_MAY_BACK_FOREIGN_KEYS: bool = true;
+    const FK_MAY_REFERENCE_INDEX_PREFIX: bool = true;
     const TEXT_PARAM_TYPES: &'static [&'static str] =
         &["char", "varchar", "tinytext", "text", "mediumtext"];
+
+    // utf8mb4: 4 bytes per character, the length bytes not counted
+    fn key_bytes(ty: SqlType) -> u64 {
+        match ty {
+            SqlType::Bool => 1,
+            SqlType::SmallInt => 2,
+            SqlType::Int => 4,
+            SqlType::BigInt => 8,
+            SqlType::Text { max_len } => 4 * u64::from(max_len.unwrap_or(0)),
+            SqlType::Date => 3,
+            SqlType::Time { precision } => 3 + u64::from(precision).div_ceil(2),
+            SqlType::Timestamp { precision } => 5 + u64::from(precision).div_ceil(2),
+            _ => 0,
+        }
+    }
 
     fn type_sql(ty: SqlType) -> Result<TypeSql, LowerError> {
         Ok(TypeSql::new(match ty {
@@ -99,6 +120,18 @@ impl DdlDialect for MySql {
                     .param(Param::Text(schema.to_owned()))
                     .raw(" AND TABLE_NAME = ")
                     .param(Param::Text(table.name.as_str().to_owned()));
+            }
+            // Index names are per table on MySQL
+            Precheck::NameTaken { table, name, .. } => {
+                let schema = table.schema.as_ref().map_or(default_schema, Ident::as_str);
+                w.raw("SELECT CAST(EXISTS (SELECT 1 FROM information_schema.STATISTICS ")
+                    .raw("WHERE TABLE_SCHEMA = ")
+                    .param(Param::Text(schema.to_owned()))
+                    .raw(" AND TABLE_NAME = ")
+                    .param(Param::Text(table.name.as_str().to_owned()))
+                    .raw(" AND INDEX_NAME = ")
+                    .param(Param::Text(name.to_string()))
+                    .raw(") AS SIGNED)");
             }
             Precheck::RowCount(table) => {
                 w.raw("SELECT CAST(COUNT(*) AS SIGNED) FROM (SELECT 1 FROM ")
@@ -177,6 +210,17 @@ impl DdlDialect for MySql {
                     out.push(drop.finish());
                     out.push(add_fk(&renamed, &new, key, ctx).finish());
                 }
+                // A UNIQUE is an index; renaming it doesn't touch the keys that use it
+                for (old, new) in constraints.uniques {
+                    let mut w = W::new();
+                    w.raw("ALTER TABLE ")
+                        .qualified(&renamed)
+                        .raw(" RENAME INDEX ")
+                        .ident(&old)
+                        .raw(" TO ")
+                        .ident(&new);
+                    out.push(w.finish());
+                }
                 Ok(out)
             }
             Op::DropTable(table) => {
@@ -198,7 +242,19 @@ impl DdlDialect for MySql {
                     .ident(from)
                     .raw(" TO ")
                     .ident(to);
-                one(w)
+                let mut out = vec![w.finish()];
+                // A UNIQUE Canyon named after the column follows it
+                for (old, new) in renamed_column_uniques(ctx.actual_table(table), table, from, to) {
+                    let mut w = W::new();
+                    w.raw("ALTER TABLE ")
+                        .qualified(table)
+                        .raw(" RENAME INDEX ")
+                        .ident(&old)
+                        .raw(" TO ")
+                        .ident(&new);
+                    out.push(w.finish());
+                }
+                Ok(out)
             }
             Op::FillColumn {
                 table,
@@ -269,6 +325,15 @@ impl DdlDialect for MySql {
                 one(w)
             }
             Op::RebuildTable { .. } => Err(LowerError::NotForThisDialect(op.kind())),
+            Op::AddUnique { table, key } => one(add_unique::<Self>(table, key)),
+            Op::DropUnique { table, name } => {
+                let mut w = W::new();
+                w.raw("ALTER TABLE ")
+                    .qualified(table)
+                    .raw(" DROP INDEX ")
+                    .ident(name);
+                one(w)
+            }
             Op::CreateSchema { schema } => {
                 let mut w = W::new();
                 w.raw("CREATE DATABASE IF NOT EXISTS ").ident(schema);
@@ -406,6 +471,7 @@ fn create_table(table: &TableDef) -> Result<W, LowerError> {
     if let Some(pk) = &table.primary_key {
         w.raw(", PRIMARY KEY (").idents(&pk.columns).raw(")");
     }
+    inline_uniques(&mut w, table);
     w.raw(")");
     Ok(w)
 }

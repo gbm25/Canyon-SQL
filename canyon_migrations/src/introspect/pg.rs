@@ -4,7 +4,7 @@
 //! function another role created on the search path.
 
 use super::{IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
-use super::{schema_filter, version};
+use super::{bind_list, schema_filter, version};
 use crate::dialect::DdlWriter;
 use crate::model::{CatalogSql, ColumnDefault, ColumnExtra, Length, NativeType};
 use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
@@ -47,16 +47,42 @@ const KEYS: &str = "SELECT n.nspname::text AS schema_name, c.relname::text AS ta
     rn.nspname::text AS ref_schema, rc.relname::text AS ref_table, \
     ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(con.confkey) WITH ORDINALITY k(attnum, ord) \
           JOIN pg_catalog.pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum \
-          ORDER BY k.ord) AS ref_columns \
-    FROM pg_catalog.pg_constraint con \
+          ORDER BY k.ord) AS ref_columns, \
+    CASE WHEN con.contype = 'f' THEN NULLIF(pg_catalog.concat_ws(' ', \
+      CASE con.confupdtype WHEN 'r' THEN 'ON UPDATE RESTRICT' WHEN 'c' THEN 'ON UPDATE CASCADE' \
+        WHEN 'n' THEN 'ON UPDATE SET NULL' WHEN 'd' THEN 'ON UPDATE SET DEFAULT' END, \
+      CASE con.confdeltype WHEN 'r' THEN 'ON DELETE RESTRICT' WHEN 'c' THEN 'ON DELETE CASCADE' \
+        WHEN 'n' THEN 'ON DELETE SET NULL' WHEN 'd' THEN 'ON DELETE SET DEFAULT' END, \
+      CASE con.confmatchtype WHEN 'f' THEN 'MATCH FULL' WHEN 'p' THEN 'MATCH PARTIAL' END, \
+      CASE WHEN con.condeferrable THEN 'DEFERRABLE' END, \
+      CASE WHEN (pg_catalog.to_jsonb(con) ->> 'conenforced') = 'false' THEN 'NOT ENFORCED' \
+        WHEN NOT con.convalidated THEN 'NOT VALID' END), '') END AS fk_options";
+// Altering a table takes owning it (or a role that does) and the right to use its schema
+const ALTERABLE: &str = ", pg_catalog.pg_has_role(c.relowner, 'USAGE') \
+    AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS alterable";
+const KEYS_FROM: &str = " FROM pg_catalog.pg_constraint con \
     JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
     LEFT JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid \
     LEFT JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace";
-const KEYS_TAIL: &str = " AND con.contype IN ('p', 'f') AND NOT c.relispartition \
+// A deferrable UNIQUE can't be a foreign key's target: left out
+const KEYS_TAIL: &str = " AND con.contype IN ('p', 'f', 'u') \
+    AND NOT (con.contype = 'u' AND con.condeferrable) AND NOT c.relispartition \
     ORDER BY 1, 2, 3";
 
 const SCHEMA_COLUMN: &str = "n.nspname::text";
+
+// A partition's copy of its table's key (`conparentid`) is left out with the partition
+const INCOMING_TABLES: &str = " AND c.oid IN (SELECT con.conrelid FROM pg_catalog.pg_constraint con \
+    JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid \
+    JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace \
+    WHERE con.contype = 'f' AND con.conparentid = 0 AND rn.nspname::text IN ";
+
+/// ` WHERE <schema> NOT IN (…)`: the tables outside the wanted schemas.
+fn outside(w: &mut DdlWriter<PgDialect>, schemas: &[String]) {
+    w.raw(" WHERE ").raw(SCHEMA_COLUMN).raw(" NOT IN ");
+    bind_list(w, schemas);
+}
 
 fn rows<'a>(rows: &'a CanyonRows, stage: &'static str) -> Result<&'a [Row], IntrospectError> {
     rows.get_postgres_rows()
@@ -149,8 +175,25 @@ impl Reader for PgReader {
     }
 
     fn keys_query(w: &mut DdlWriter<PgDialect>, schemas: &[String]) {
-        w.raw(KEYS);
+        w.raw(KEYS).raw(ALTERABLE).raw(KEYS_FROM);
         schema_filter(w, SCHEMA_COLUMN, schemas);
+        w.raw(KEYS_TAIL);
+    }
+
+    fn incoming_columns_query(w: &mut DdlWriter<PgDialect>, schemas: &[String], _: &[RawKey]) {
+        w.raw(COLUMNS);
+        outside(w, schemas);
+        w.raw(INCOMING_TABLES);
+        bind_list(w, schemas);
+        w.raw(")").raw(COLUMNS_TAIL);
+    }
+
+    // One database's catalog, already filtered by schema: no need to name the tables
+    fn incoming_keys_query(w: &mut DdlWriter<PgDialect>, schemas: &[String], _: &[(&str, &str)]) {
+        w.raw(KEYS).raw(ALTERABLE).raw(KEYS_FROM);
+        outside(w, schemas);
+        w.raw(" AND con.contype = 'f' AND con.conparentid = 0 AND rn.nspname::text IN ");
+        bind_list(w, schemas);
         w.raw(KEYS_TAIL);
     }
 
@@ -163,12 +206,15 @@ impl Reader for PgReader {
             let name: String = get(row, K, "name")?;
             let kind = match get::<String>(row, K, "kind")?.as_str() {
                 "p" => KeyKind::Primary,
+                "u" => KeyKind::Unique,
                 _ => KeyKind::Foreign,
             };
             let ref_schema: Option<String> = get(row, K, "ref_schema")?;
             let ref_table: Option<String> = get(row, K, "ref_table")?;
             let ref_columns: Vec<String> = get(row, K, "ref_columns")?;
             let key_columns: Vec<String> = get(row, K, "columns")?;
+            let fk_options: Option<String> = get(row, K, "fk_options")?;
+            let alterable: bool = get(row, K, "alterable")?;
             for (i, column) in key_columns.into_iter().enumerate() {
                 keys.push(RawKey {
                     schema: schema.clone(),
@@ -180,6 +226,8 @@ impl Reader for PgReader {
                     ref_schema: ref_schema.clone(),
                     ref_table: ref_table.clone(),
                     ref_column: ref_columns.get(i).cloned(),
+                    fk_options: fk_options.clone(),
+                    alterable,
                 });
             }
         }
@@ -232,11 +280,29 @@ mod tests {
         assert_eq!(st.params.len(), 2);
     }
 
+    /// UNIQUE constraints are read, but not deferrable ones: those can't be a foreign
+    /// key's target.
+    #[test]
+    fn keys_include_unique_constraints_but_not_deferrable_ones() {
+        let mut w = DdlWriter::<PgDialect>::new();
+        PgReader::keys_query(&mut w, &["public".into()]);
+        let sql = w.finish().sql;
+        assert!(sql.contains("con.contype IN ('p', 'f', 'u')"), "{sql}");
+        assert!(
+            sql.contains("NOT (con.contype = 'u' AND con.condeferrable)"),
+            "{sql}"
+        );
+    }
+
     /// Every function call goes through `pg_catalog.`.
     #[test]
     fn functions_are_qualified() {
-        for sql in [VERSION, COLUMNS, KEYS] {
+        for sql in [VERSION, COLUMNS, KEYS, ALTERABLE] {
             for function in [
+                "concat_ws(",
+                "to_jsonb(",
+                "pg_has_role(",
+                "has_schema_privilege(",
                 "current_setting(",
                 "current_schema(",
                 "format_type(",
@@ -252,5 +318,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The foreign keys from the tables outside the wanted schemas that point into them,
+    /// with the right to alter their tables; the columns of only those tables.
+    #[test]
+    fn incoming_keys_and_their_columns() {
+        let schemas = ["public".to_owned(), "s1".to_owned()];
+        let mut w = DdlWriter::<PgDialect>::new();
+        PgReader::incoming_keys_query(&mut w, &schemas, &[]);
+        let st = w.finish();
+        assert!(
+            st.sql.contains(
+                " WHERE n.nspname::text NOT IN ($1, $2) AND con.contype = 'f' \
+                 AND con.conparentid = 0 AND rn.nspname::text IN ($3, $4)"
+            ),
+            "{}",
+            st.sql
+        );
+        assert!(
+            st.sql
+                .contains("pg_catalog.pg_has_role(c.relowner, 'USAGE')")
+        );
+        assert_eq!(st.params.len(), 4);
+
+        let mut w = DdlWriter::<PgDialect>::new();
+        PgReader::incoming_columns_query(&mut w, &schemas, &[]);
+        let st = w.finish();
+        assert!(
+            st.sql.contains(
+                " WHERE n.nspname::text NOT IN ($1, $2) AND c.oid IN (SELECT con.conrelid"
+            )
+        );
+        assert!(
+            st.sql
+                .contains("AND rn.nspname::text IN ($3, $4)) AND c.relkind"),
+            "{}",
+            st.sql
+        );
+        assert_eq!(st.params.len(), 4);
+
+        // The tables of the wanted schemas too: one without an entity may belong to
+        // another role
+        let mut w = DdlWriter::<PgDialect>::new();
+        PgReader::keys_query(&mut w, &schemas);
+        assert!(w.finish().sql.contains(ALTERABLE));
     }
 }
