@@ -29,6 +29,39 @@ macro_rules! per_backend {
 #[allow(unused_imports)]
 pub(crate) use per_backend;
 
+/// A test per backend: `$body(&TestDb)` in its own database (`TestDb::with`), named
+/// `$name` (the test database's tag too).
+macro_rules! db_test {
+    ($name:ident, $body:expr) => {
+        pub(crate) async fn $name(datasource: &str) -> canyon_sql::CanyonResult<()> {
+            crate::support::test_db::TestDb::with(datasource, stringify!($name), $body).await
+        }
+        crate::support::per_backend!($name, super::$name);
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use db_test;
+
+/// One test on one backend (`$feature`, `$datasource`): `$body(&TestDb)` in its own
+/// database. The test is `<$name>::only`.
+macro_rules! db_test_on {
+    ($name:ident, $feature:literal, $datasource:path, $body:expr) => {
+        #[cfg(feature = $feature)]
+        pub(crate) async fn $name(datasource: &str) -> canyon_sql::CanyonResult<()> {
+            crate::support::test_db::TestDb::with(datasource, stringify!($name), $body).await
+        }
+        mod $name {
+            #[cfg(feature = $feature)]
+            #[canyon_sql::macros::canyon_tokio_test]
+            fn only() {
+                super::$name($datasource).await?;
+            }
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use db_test_on;
+
 /// `db` is MySQL (always `false` when the `mysql` feature is off).
 #[allow(dead_code)]
 pub fn is_mysql(db: canyon_sql::connection::DatabaseType) -> bool {

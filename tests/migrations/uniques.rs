@@ -6,8 +6,8 @@
 
 use super::introspection::read;
 use super::runner::{id, q, settings};
-use crate::support::per_backend;
 use crate::support::test_db::TestDb;
+use crate::support::{db_test, db_test_on};
 use canyon_migrations::introspect::Catalog;
 use canyon_migrations::model::{Generated, TableDef, TableDefBuilder};
 use canyon_migrations::op::Param;
@@ -18,7 +18,6 @@ use canyon_sql::CanyonResult;
 use canyon_sql::connection::{DatabaseConnector, DatabaseType, DbConnection};
 use canyon_sql::core::SqlType;
 use canyon_sql::migrations::{DbIdentity, MigrationError, Target, run_models_with};
-use std::panic::AssertUnwindSafe;
 
 const INT: SqlType = SqlType::Int;
 const BIG: SqlType = SqlType::BigInt;
@@ -32,13 +31,13 @@ fn text(n: u32) -> SqlType {
 // Every variant is named in the checks, one is made per enabled feature
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Backend {
+pub(super) enum Backend {
     Pg,
     Mssql,
     Mysql,
 }
 
-fn backend(db: &TestDb) -> Backend {
+pub(super) fn backend(db: &TestDb) -> Backend {
     match db.db_type() {
         #[cfg(feature = "postgres")]
         DatabaseType::PostgreSql => Backend::Pg,
@@ -51,7 +50,7 @@ fn backend(db: &TestDb) -> Backend {
 
 /// Runs each statement as written, but `VARCHAR(` becomes `NVARCHAR(` on SQL Server
 /// (what Canyon makes for a text column there).
-async fn exec(db: &TestDb, statements: &[&str]) -> CanyonResult<()> {
+pub(super) async fn exec(db: &TestDb, statements: &[&str]) -> CanyonResult<()> {
     for sql in statements {
         let sql = match backend(db) {
             Backend::Mssql => sql.replace("VARCHAR(", "NVARCHAR("),
@@ -77,16 +76,11 @@ async fn exec_loose_fks(db: &TestDb, statements: &[&str]) -> CanyonResult<()> {
 
 /// The statement fails because a key refuses the row: a foreign key or UNIQUE / primary
 /// key violation, not any error (a typo, a NOT NULL).
-async fn refused(db: &TestDb, sql: &str) {
+pub(super) async fn refused(db: &TestDb, sql: &str) {
     let Err(err) = db.conn().execute(sql, &[]).await else {
         panic!("the database took `{sql}`");
     };
-    let mut text = err.to_string();
-    let mut source = std::error::Error::source(&err);
-    while let Some(e) = source {
-        text.push_str(&format!(" / {e}"));
-        source = e.source();
-    }
+    let text = canyon_sql::core::error_chain(&err);
     let by_a_key = match backend(db) {
         // 23503 foreign key, 23505 unique
         Backend::Pg => {
@@ -108,7 +102,7 @@ async fn count(db: &TestDb, from: &str) -> CanyonResult<i64> {
 }
 
 /// The decisions a run takes; `allow_destructive` as given.
-fn decisions(allow_destructive: bool) -> Decisions {
+pub(super) fn decisions(allow_destructive: bool) -> Decisions {
     Decisions::from_config(allow_destructive, Decisions::DEFAULT_REBUILD_CONFIRM_ROWS)
 }
 
@@ -133,7 +127,7 @@ async fn plan(
 }
 
 /// [`plan`] through `conn`, a connection to `db`.
-async fn plan_on(
+pub(super) async fn plan_on(
     conn: &DatabaseConnector,
     db: &TestDb,
     desired: &[TableDef],
@@ -170,13 +164,13 @@ async fn plan_on(
 }
 
 /// `"<phase> <description>"` of each op.
-fn shown(ops: &[RenderedOp]) -> Vec<String> {
+pub(super) fn shown(ops: &[RenderedOp]) -> Vec<String> {
     ops.iter()
         .map(|o| format!("{} {}", o.phase, o.description))
         .collect()
 }
 
-fn owned(ops: &[&str]) -> Vec<String> {
+pub(super) fn owned(ops: &[&str]) -> Vec<String> {
     ops.iter().map(|o| (*o).to_owned()).collect()
 }
 
@@ -184,7 +178,7 @@ async fn run(db: &TestDb, desired: &[TableDef], d: &Decisions) -> Result<(), Mig
     run_on(db.conn(), desired, d).await
 }
 
-async fn run_on(
+pub(super) async fn run_on(
     conn: &DatabaseConnector,
     desired: &[TableDef],
     d: &Decisions,
@@ -202,13 +196,24 @@ async fn applies(
     d: &Decisions,
     want: &[&str],
 ) -> CanyonResult<Vec<RenderedOp>> {
-    let ops = match plan(db, desired, d).await? {
+    applies_on(db.conn(), db, desired, d, want).await
+}
+
+/// [`applies`], planned and run through `conn`, a connection to `db`.
+pub(super) async fn applies_on(
+    conn: &DatabaseConnector,
+    db: &TestDb,
+    desired: &[TableDef],
+    d: &Decisions,
+    want: &[&str],
+) -> CanyonResult<Vec<RenderedOp>> {
+    let ops = match plan_on(conn, db, desired, d).await? {
         Ok(ops) => ops,
         Err(conflicts) => panic!("conflicts instead of {want:?}: {conflicts:#?}"),
     };
     assert_eq!(shown(&ops), owned(want), "planned ops");
-    run(db, desired, d).await?;
-    let again = plan(db, desired, d).await?.map(|ops| shown(&ops));
+    run_on(conn, desired, d).await?;
+    let again = plan_on(conn, db, desired, d).await?.map(|ops| shown(&ops));
     assert_eq!(
         again,
         Ok(Vec::new()),
@@ -228,7 +233,7 @@ async fn refuses(
 }
 
 /// [`refuses`], planned and run through `conn`; the checks read through `db`'s own.
-async fn refuses_on(
+pub(super) async fn refuses_on(
     conn: &DatabaseConnector,
     db: &TestDb,
     desired: &[TableDef],
@@ -263,7 +268,10 @@ async fn refuses_on(
 
 /// `(table, COUNT(*), MAX(id))` of each of Canyon's tables the database has: a run
 /// that wrote history or a snapshot changes them.
-async fn canyon_rows(db: &TestDb, catalog: &Catalog) -> CanyonResult<Vec<(String, i64, i64)>> {
+pub(super) async fn canyon_rows(
+    db: &TestDb,
+    catalog: &Catalog,
+) -> CanyonResult<Vec<(String, i64, i64)>> {
     let mut found = Vec::new();
     for table in &catalog.canyon_tables {
         let rows = count(db, table).await?;
@@ -346,16 +354,6 @@ fn entries(fk: bool) -> TableDef {
         t
     };
     t.build().unwrap()
-}
-
-/// A test per backend: `$body(&TestDb)` in its own database.
-macro_rules! db_test {
-    ($name:ident, $body:expr) => {
-        pub(crate) async fn $name(datasource: &str) -> CanyonResult<()> {
-            TestDb::with(datasource, stringify!($name), $body).await
-        }
-        per_backend!($name, super::$name);
-    };
 }
 
 const HAND_DETAILS: &str =
@@ -882,23 +880,6 @@ fn details_on(entity: &str, table: &str) -> TableDef {
         .unwrap()
 }
 
-/// One test on one backend: `$body(&TestDb)` in its own database.
-macro_rules! db_test_on {
-    ($name:ident, $feature:literal, $datasource:path, $body:expr) => {
-        #[cfg(feature = $feature)]
-        pub(crate) async fn $name(datasource: &str) -> CanyonResult<()> {
-            TestDb::with(datasource, stringify!($name), $body).await
-        }
-        mod $name {
-            #[cfg(feature = $feature)]
-            #[canyon_sql::macros::canyon_tokio_test]
-            fn only() {
-                super::$name($datasource).await?;
-            }
-        }
-    };
-}
-
 // ---- a SQL Server rebuild adds every UNIQUE back before the foreign keys
 
 db_test!(rebuild_keeps_the_uniques, async |db| {
@@ -1389,7 +1370,7 @@ db_test!(hand_made_unique_on_a_renamed_table, async |db| {
 
 // ---- a primary key an unmanaged foreign key needs
 
-fn t0(with_old: bool) -> TableDef {
+pub(super) fn t0(with_old: bool) -> TableDef {
     let t = b("T0", "t0").column("id", BIG, false).primary_key(None);
     let t = if with_old {
         t.column("id_old", INT, false)
@@ -1399,7 +1380,7 @@ fn t0(with_old: bool) -> TableDef {
     t.column("c0", INT, true).build().unwrap()
 }
 
-const T0: &str = "CREATE TABLE t0 (id_old INT NOT NULL PRIMARY KEY, c0 INT NULL)";
+pub(super) const T0: &str = "CREATE TABLE t0 (id_old INT NOT NULL PRIMARY KEY, c0 INT NULL)";
 
 /// Destructive ops allowed; `t0.id_old` wasn't renamed to `id`.
 fn not_renamed() -> Decisions {
@@ -1464,7 +1445,7 @@ db_test!(primary_key_moves_onto_a_unique_left_behind, async |db| {
 // ---- the same in another schema: the FK is on a table of a schema the model doesn't name
 
 /// `CREATE SCHEMA` for `s1` (a database on MySQL), and how a table of `s1` names `t0`.
-fn other_schema(db: &TestDb, s1: &str) -> (String, String) {
+pub(super) fn other_schema(db: &TestDb, s1: &str) -> (String, String) {
     let create = match backend(db) {
         Backend::Mysql => format!("CREATE DATABASE {s1}"),
         // Alone in its batch
@@ -1604,142 +1585,6 @@ db_test!(
         .await
     }
 );
-
-// ---- No right to alter the table of a foreign key the plan has to cycle
-
-const NO_ALTER_PASSWORD: &str = "Noalter-pass-1";
-
-/// Makes a login with every right on the test's database (MySQL: on `db`, plus SELECT
-/// on `s1.t1`; PostgreSQL: owner of `t0`) but none to alter `s1.t1`, runs `body` as it,
-/// and drops the login after, also when `body` fails. The name is a test database's
-/// name with the tag `noalter`; MySQL user names take 32 characters at most, so there
-/// it's `cna_<hex>`.
-async fn as_no_alter_login(
-    db: &TestDb,
-    s1: &str,
-    body: impl AsyncFnOnce(&DatabaseConnector) -> CanyonResult<()>,
-) -> CanyonResult<()> {
-    use crate::support::test_db::{db_name, now_secs, random_suffix};
-    use canyon_sql::runtime::futures::FutureExt;
-    let user = match backend(db) {
-        Backend::Mysql => format!("cna_{:08x}", random_suffix()),
-        _ => db_name("noalter", now_secs(), random_suffix()),
-    };
-    let p = NO_ALTER_PASSWORD;
-    let (setup, teardown): (Vec<String>, Vec<String>) = match backend(db) {
-        Backend::Pg => (
-            vec![
-                format!("CREATE ROLE \"{user}\" LOGIN PASSWORD '{p}'"),
-                format!("GRANT ALL ON SCHEMA public TO \"{user}\""),
-                format!("GRANT USAGE ON SCHEMA {s1} TO \"{user}\""),
-                format!("ALTER TABLE t0 OWNER TO \"{user}\""),
-            ],
-            // `t0` goes back to the test's login: dropping it would hit `s1.t1`'s key
-            vec![
-                format!("REASSIGN OWNED BY \"{user}\" TO CURRENT_USER"),
-                format!("DROP OWNED BY \"{user}\""),
-                format!("DROP ROLE \"{user}\""),
-            ],
-        ),
-        Backend::Mssql => (
-            vec![
-                format!("CREATE LOGIN [{user}] WITH PASSWORD = '{p}', CHECK_POLICY = OFF"),
-                format!("CREATE USER [{user}] FOR LOGIN [{user}]"),
-                format!(
-                    "GRANT ALTER, SELECT, INSERT, UPDATE, DELETE, REFERENCES, VIEW DEFINITION \
-                     ON SCHEMA::dbo TO [{user}]"
-                ),
-                format!("GRANT CREATE TABLE TO [{user}]"),
-                format!("GRANT VIEW DEFINITION ON SCHEMA::{s1} TO [{user}]"),
-            ],
-            vec![
-                format!("DROP USER [{user}]"),
-                format!(
-                    "DECLARE @k nvarchar(max) = N''; \
-                     SELECT @k = @k + N'KILL ' + CAST(session_id AS nvarchar(10)) + N';' \
-                     FROM sys.dm_exec_sessions WHERE login_name = N'{user}'; EXEC (@k)"
-                ),
-                format!("DROP LOGIN [{user}]"),
-            ],
-        ),
-        Backend::Mysql => (
-            vec![
-                format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{p}'"),
-                format!("GRANT ALL ON `{}`.* TO '{user}'@'%'", db.name()),
-                format!("GRANT SELECT ON `{s1}`.t1 TO '{user}'@'%'"),
-            ],
-            vec![format!("DROP USER '{user}'@'%'")],
-        ),
-    };
-    let made = async {
-        for sql in &setup {
-            db.conn().execute(sql, &[]).await?;
-        }
-        Ok::<_, canyon_sql::CanyonError>(())
-    }
-    .await;
-    let outcome = match made {
-        Ok(()) => {
-            AssertUnwindSafe(async {
-                let conn = db.connect_as(&user, p).await?;
-                body(&conn).await
-            })
-            .catch_unwind()
-            .await
-        }
-        Err(e) => Ok(Err(e)),
-    };
-    // Best effort, every statement: a failed setup leaves part of it
-    let mut cleanup = Ok(());
-    for sql in &teardown {
-        if let Err(e) = db.conn().execute(sql, &[]).await {
-            eprintln!("`{sql}` failed: {e}");
-            cleanup = Err(e);
-        }
-    }
-    match outcome {
-        Ok(result) => result.and(cleanup),
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
-}
-
-db_test!(no_right_to_alter_an_fk_in_another_schema, async |db| {
-    let s1 = db.schema("s1");
-    let (create_schema, parent) = other_schema(db, &s1);
-    let child = format!(
-        "CREATE TABLE {s1}.t1 (id INT NOT NULL PRIMARY KEY, r INT NULL, \
-         CONSTRAINT t1_r_fkey FOREIGN KEY (r) REFERENCES {parent} (id_old))"
-    );
-    exec(
-        db,
-        &[
-            T0,
-            "ALTER TABLE t0 ADD CONSTRAINT t0_id_old_hand UNIQUE (id_old)",
-            &create_schema,
-            &child,
-        ],
-    )
-    .await?;
-    let t1 = q(&format!("{s1}.t1"));
-    // The database's own login may: the plan cycles the key
-    let ops = plan(db, &[t0(true)], &decisions(true)).await?;
-    assert!(ops.is_ok(), "{ops:?}");
-    as_no_alter_login(db, &s1, async |conn| {
-        refuses_on(
-            conn,
-            db,
-            &[t0(true)],
-            &decisions(true),
-            &[Conflict::ForeignKeyNotRestorable {
-                table: t1.clone(),
-                name: id("t1_r_fkey"),
-                reason: NotRestorable::NoAlter,
-            }],
-        )
-        .await
-    })
-    .await
-});
 
 // A foreign key of an entity, given ON DELETE CASCADE by hand. Canyon doesn't model the
 // option: a change that needs the key dropped and added back stops (Canyon would add it

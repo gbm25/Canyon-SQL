@@ -258,7 +258,7 @@ fn destructive() -> MigrationsConfig {
 }
 
 /// The first column of every row, as text (`NULL` read as `None`).
-async fn texts(db: &TestDb, sql: &str) -> CanyonResult<Vec<Option<String>>> {
+pub(super) async fn texts(db: &TestDb, sql: &str) -> CanyonResult<Vec<Option<String>>> {
     Ok(match db.conn().query_rows(sql, &[]).await? {
         #[cfg(feature = "postgres")]
         CanyonRows::Postgres(rows) => rows

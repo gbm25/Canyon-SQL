@@ -5,6 +5,7 @@ mod engine;
 mod entity_set;
 mod introspection;
 mod prechecks;
+mod privileges;
 mod raw_idents;
 mod registry;
 mod runner;
