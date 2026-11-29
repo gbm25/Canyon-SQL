@@ -152,7 +152,9 @@ pub struct UniqueKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TableDef {
-    /// The Rust struct; `None` for a table that exists only in the database.
+    /// The struct's path ([`EntitySchema::PATH`](crate::registry::EntitySchema::PATH)), or a
+    /// bare struct name from `canyon_memory` or an older snapshot; `None` for a table that
+    /// exists only in the database.
     pub entity: Option<String>,
     pub name: QualifiedName,
     pub columns: Vec<ColumnDef>,

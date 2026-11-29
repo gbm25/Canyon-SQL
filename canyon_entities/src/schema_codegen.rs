@@ -168,7 +168,8 @@ pub fn schema_tokens(
             const TABLE: &'static str = #qualified;
             const PATH: &'static str = ::core::concat!(::core::module_path!(), "::", #entity_name);
             fn table() -> ::core::result::Result<::canyon_sql::migrations::TableDef, ::canyon_sql::migrations::ModelError> {
-                ::canyon_sql::migrations::TableDef::builder(#entity_name, #table)
+                // the path is the struct's identity for renames
+                ::canyon_sql::migrations::TableDef::builder(<Self as ::canyon_sql::migrations::EntitySchema>::PATH, #table)
                     #schema_call
                     #(#columns)*
                     .build()
@@ -427,7 +428,7 @@ mod tests {
             const TABLE: &'static str = "players";
             const PATH: &'static str = ::core::concat!(::core::module_path!(), "::", "Player");
             fn table() -> ::core::result::Result<::canyon_sql::migrations::TableDef, ::canyon_sql::migrations::ModelError> {
-                ::canyon_sql::migrations::TableDef::builder("Player", "players")
+                ::canyon_sql::migrations::TableDef::builder(<Self as ::canyon_sql::migrations::EntitySchema>::PATH, "players")
                     .column("id", <i32 as ::canyon_sql::core::ColumnType>::SQL, <i32 as ::canyon_sql::core::ColumnType>::NULLABLE)
                     .primary_key(::core::option::Option::Some(::canyon_sql::migrations::Generated::Identity))
                     .column("name", <String as ::canyon_sql::core::ColumnType>::SQL.with_length(100), <String as ::canyon_sql::core::ColumnType>::NULLABLE)
@@ -481,7 +482,7 @@ mod tests {
         );
         assert!(
             out.contains(&squash(
-                r#"TableDef::builder("Player", "players").schema("s").column("id""#
+                r#"TableDef::builder(<Selfas::canyon_sql::migrations::EntitySchema>::PATH,"players").schema("s").column("id""#
             )),
             "{out}"
         );

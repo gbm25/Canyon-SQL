@@ -627,6 +627,42 @@ scenario!(ambiguous_column_rename, || Scenario::new(
     conflicts(&["AmbiguousColumnRename", "Destructive"]),
 ));
 
+// Two structs swap their `table_name`: the struct is the table's identity, so it's two
+// renames that take each other's names: refused, nothing runs
+scenario!(structs_swap_table_names, || Scenario::new(
+    vec![
+        table("app::A", "a", id_name()),
+        table("app::B", "b", id_name())
+    ],
+    vec![
+        table("app::A", "b", id_name()),
+        table("app::B", "a", id_name())
+    ],
+    conflicts(&["RenameCycle"]),
+)
+.rows("a", two_players()));
+
+// Two `Account` structs in different modules, same columns, both renamed: the path
+// tells them apart
+scenario!(same_struct_name_in_two_modules, || Scenario::new(
+    vec![
+        table("app::auth::Account", "auth_account", id_name()),
+        table("app::billing::Account", "billing_account", id_name())
+    ],
+    vec![
+        table("app::auth::Account", "logins", id_name()),
+        table("app::billing::Account", "payers", id_name())
+    ],
+    applies_then(
+        &[
+            "rename table auth_account to logins",
+            "rename table billing_account to payers"
+        ],
+        |db, _| kept_names(db, "payers", "name")
+    ),
+)
+.rows("billing_account", two_players()));
+
 // ---- 12-17: column types and nullability
 
 fn ages(rows: &[(i32, Param)]) -> Vec<Vec<(&'static str, Param)>> {

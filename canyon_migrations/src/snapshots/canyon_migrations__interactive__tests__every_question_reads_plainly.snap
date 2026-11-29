@@ -2,10 +2,10 @@
 source: canyon_migrations/src/interactive.rs
 expression: "text.join(\"\\n---\\n\")"
 ---
-pg: table `player` is gone. Was it renamed?
+pg: was table `player` renamed?
   [1] rename player → athlete (keeps the data)
   [2] rename player → sport.athlete (keeps the data)
-  [3] not a rename: leave `player` as it is
+  [3] not a rename: `player` keeps its name (an entity on that name takes it)
   [a] abort
 > 
 ---

@@ -32,8 +32,8 @@ fn league_columns(table: &str, entity: &str) -> TableDef {
 
 fn expected() -> Vec<TableDef> {
     vec![
-        league_columns("league", "League"),
-        TableDef::builder("Player", "player")
+        league_columns("league", <League as EntitySchema>::PATH),
+        TableDef::builder(<Player as EntitySchema>::PATH, "player")
             .column("id", SqlType::Int, false)
             .column("ext_id", SqlType::BigInt, false)
             .column("first_name", TEXT, false)
@@ -43,7 +43,7 @@ fn expected() -> Vec<TableDef> {
             .column("role", TEXT, false)
             .build()
             .unwrap(),
-        TableDef::builder("Tournament", "tournament")
+        TableDef::builder(<Tournament as EntitySchema>::PATH, "tournament")
             .column("id", SqlType::Int, false)
             .primary_key(IDENTITY)
             .column("ext_id", SqlType::BigInt, false)
@@ -54,32 +54,41 @@ fn expected() -> Vec<TableDef> {
             .foreign_key("league", "id")
             .build()
             .unwrap(),
-        TableDef::builder("TournamentDetails", "tournament_details")
-            .column("id", SqlType::Int, false)
-            .primary_key(IDENTITY)
-            .column("external_id", SqlType::BigInt, false)
-            .unique()
-            .column("description", TEXT, false)
-            .build()
-            .unwrap(),
-        TableDef::builder("TournamentEntry", "tournament_entries")
-            .column("id", SqlType::Int, false)
-            .primary_key(IDENTITY)
-            .column("details_id", SqlType::BigInt, false)
-            .foreign_key("tournament_details", "external_id")
-            .column("organizer_id", SqlType::BigInt, false)
-            .foreign_key("tournament_organizers", "external_id")
-            .column("label", TEXT, false)
-            .build()
-            .unwrap(),
-        TableDef::builder("TournamentOrganizer", "tournament_organizers")
-            .column("id", SqlType::Int, false)
-            .primary_key(IDENTITY)
-            .column("external_id", SqlType::BigInt, false)
-            .unique()
-            .column("name", TEXT, false)
-            .build()
-            .unwrap(),
+        TableDef::builder(
+            <TournamentDetails as EntitySchema>::PATH,
+            "tournament_details",
+        )
+        .column("id", SqlType::Int, false)
+        .primary_key(IDENTITY)
+        .column("external_id", SqlType::BigInt, false)
+        .unique()
+        .column("description", TEXT, false)
+        .build()
+        .unwrap(),
+        TableDef::builder(
+            <TournamentEntry as EntitySchema>::PATH,
+            "tournament_entries",
+        )
+        .column("id", SqlType::Int, false)
+        .primary_key(IDENTITY)
+        .column("details_id", SqlType::BigInt, false)
+        .foreign_key("tournament_details", "external_id")
+        .column("organizer_id", SqlType::BigInt, false)
+        .foreign_key("tournament_organizers", "external_id")
+        .column("label", TEXT, false)
+        .build()
+        .unwrap(),
+        TableDef::builder(
+            <TournamentOrganizer as EntitySchema>::PATH,
+            "tournament_organizers",
+        )
+        .column("id", SqlType::Int, false)
+        .primary_key(IDENTITY)
+        .column("external_id", SqlType::BigInt, false)
+        .unique()
+        .column("name", TEXT, false)
+        .build()
+        .unwrap(),
     ]
 }
 
@@ -106,7 +115,7 @@ fn the_own_crate_has_the_crud_models_and_league_hex() {
     #[cfg(feature = "postgres")]
     assert_eq!(
         find("league_hex"),
-        &league_columns("league_hex", "LeagueHex")
+        &league_columns("league_hex", <LeagueHex as EntitySchema>::PATH)
     );
     // the `maps_to` adapters map `league`: no table of their own (else a duplicate)
     let leagues = resolved
@@ -130,13 +139,13 @@ fn the_own_crate_has_the_crud_models_and_league_hex() {
 fn another_crates_entities_as_a_list() {
     let resolved = resolve(None, &[entity_lib::ENTITIES]).unwrap();
     let expected = [
-        TableDef::builder("LibEntity", "lib_entity")
+        TableDef::builder(<entity_lib::LibEntity as EntitySchema>::PATH, "lib_entity")
             .column("id", SqlType::Int, false)
             .primary_key(IDENTITY)
             .column("name", TEXT, false)
             .build()
             .unwrap(),
-        TableDef::builder("LibChild", "lib_child")
+        TableDef::builder(<entity_lib::LibChild as EntitySchema>::PATH, "lib_child")
             .schema("canyon_test_lib_schema")
             .column("id", SqlType::Int, false)
             .primary_key(IDENTITY)
@@ -144,7 +153,7 @@ fn another_crates_entities_as_a_list() {
             .foreign_key("canyon_test_lib_schema.lib_scoped", "id")
             .build()
             .unwrap(),
-        TableDef::builder("LibScoped", "lib_scoped")
+        TableDef::builder(<entity_lib::LibScoped as EntitySchema>::PATH, "lib_scoped")
             .schema("canyon_test_lib_schema")
             .column("id", SqlType::Int, false)
             .primary_key(IDENTITY)
@@ -246,7 +255,8 @@ struct EdgeNames {
 
 #[test]
 fn keywords_hand_set_keys_and_self_references() {
-    let expected = TableDef::builder("EdgeNames", "edge_names")
+    // the entity is the struct's path (rename identity)
+    let expected = TableDef::builder(<EdgeNames as EntitySchema>::PATH, "edge_names")
         .column("order", SqlType::Int, false)
         .primary_key(None)
         .column("type", SqlType::Text { max_len: Some(20) }, false)

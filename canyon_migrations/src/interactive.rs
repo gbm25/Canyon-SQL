@@ -310,10 +310,12 @@ pub fn render(question: &Question) -> String {
             old,
             candidates,
         } => {
-            out += &format!("{datasource}: table `{old}` is gone. Was it renamed?\n");
+            out += &format!("{datasource}: was table `{old}` renamed?\n");
             let options = (candidates.iter())
                 .map(|c| format!("rename {old} → {c} (keeps the data)"))
-                .chain([format!("not a rename: leave `{old}` as it is")]);
+                .chain([format!(
+                    "not a rename: `{old}` keeps its name (an entity on that name takes it)"
+                )]);
             push_options(&mut out, options);
         }
         Question::ColumnRename {

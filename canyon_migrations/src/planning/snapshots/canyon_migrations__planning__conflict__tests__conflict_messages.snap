@@ -44,7 +44,7 @@ Migrations for datasource `postgres_docker` stopped: 45 conflicts, nothing was a
   15. schema `DBO` only differs in case from the default schema `dbo`.
      Write it as `dbo`, or leave `schema` out.
 
-  16. table `player` is gone and `gamer` or `athlete` could be its new name.
+  16. table `player` may have been renamed: `gamer` or `athlete` could be its new name.
      Run `migrate` to choose.
 
   17. player: column `age` (integer) was removed and `birth_date` (date) was added.

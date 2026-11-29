@@ -1,8 +1,13 @@
 //! Which tables and columns were renamed since the last run.
 //!
-//! Tables, first match wins: same name; same entity with another name; an old table
-//! sharing enough columns with exactly one new one (both ways), else
-//! `AmbiguousTableRename`. An old table with no match is left alone, not dropped.
+//! Tables, first match wins: same entity (the struct's path,
+//! [`EntitySchema::PATH`](crate::registry::EntitySchema::PATH)), one each way; same name;
+//! an old table sharing enough columns with exactly one new one (both ways), else
+//! `AmbiguousTableRename`. The struct goes first: two entities that swap their
+//! `table_name` are two renames (a swap conflict), not one table each with the other's
+//! rows. When a struct with no history takes the name a known struct gives up, the model
+//! can't tell a renamed table from a new struct on the old name: `AmbiguousTableRename`.
+//! An old table with no match is left alone, not dropped.
 //! Columns of a matched pair: same name; else one compatible candidate each way, else
 //! `AmbiguousColumnRename`.
 
@@ -65,6 +70,18 @@ pub fn previous_from_database(actual: &SchemaModel, legacy: &[LegacyRow]) -> Pre
     Previous::Synthesized(model)
 }
 
+/// `old` (previous model) and `new` (an entity's path, `module_path!()` + name) are the
+/// same struct. A bare name (`Player`, from an old `canyon_memory` row or a snapshot
+/// written before paths) matches a path ending in it.
+fn same_entity(old: &str, new: &str) -> bool {
+    old == new || (!old.contains("::") && new.rsplit("::").next() == Some(old))
+}
+
+/// The struct name of a path (`app::Player` → `Player`).
+fn last(entity: &str) -> &str {
+    entity.rsplit("::").next().unwrap_or(entity)
+}
+
 fn compatible(old: &Logical, new: &Logical) -> bool {
     match new {
         Logical::Known(ty) => compat(old, *ty) != Compat::Incompatible,
@@ -103,15 +120,105 @@ pub fn resolve(
     let mut new_left: BTreeSet<&QualifiedName> = desired.tables.keys().collect();
     let mut pairs: Vec<(&TableDef, &TableDef)> = Vec::new();
 
-    // 1. same name
-    for name in new_left.clone() {
-        if old_left.remove(name) {
-            new_left.remove(name);
-            pairs.push((&previous.tables[name], &desired.tables[name]));
+    // An entity the previous model has: a struct with history
+    let known = |e: &str| {
+        (previous.tables.values()).any(|o| o.entity.as_deref().is_some_and(|oe| same_entity(oe, e)))
+    };
+    // The user's answer for `old`: `Some(new name)`, or `None` ("not a rename")
+    let answer = |old: &QualifiedName| decisions.table_renames.get(old);
+    // A struct with no history wants `name`, which a known struct gives up: renamed table,
+    // or a new struct on the old name? The model can't tell, so the user says
+    // ("not a rename" keeps the table on its name)
+    let mut ask = |old: &QualifiedName, candidates: &[&QualifiedName]| {
+        conflicts.push(Conflict::AmbiguousTableRename {
+            old: old.clone(),
+            candidates: candidates.iter().map(|c| (*c).clone()).collect(),
+        });
+    };
+
+    // 1. same struct, one each way: a bare old name matching two paths decides nothing
+    for old in old_left.clone() {
+        let Some(old_entity) = &previous.tables[old].entity else {
+            continue;
+        };
+        if answer(old).is_some() {
+            continue;
         }
+        let found: Vec<(&QualifiedName, &str)> = (new_left.iter())
+            .filter_map(|n| {
+                let e = desired.tables[*n].entity.as_deref()?;
+                same_entity(old_entity, e).then_some((*n, e))
+            })
+            .collect();
+        let [(new, new_entity)] = found[..] else {
+            continue;
+        };
+        let back = (old_left.iter())
+            .filter(|o| {
+                previous.tables[**o]
+                    .entity
+                    .as_deref()
+                    .is_some_and(|e| same_entity(e, new_entity))
+            })
+            .count();
+        if back != 1 {
+            continue;
+        }
+        let name_to_a_new_struct = old != new
+            && (desired.tables.get(old))
+                .and_then(|t| t.entity.as_deref())
+                .is_some_and(|e| !known(e));
+        old_left.remove(old);
+        new_left.remove(new);
+        if name_to_a_new_struct {
+            new_left.remove(old);
+            ask(old, &[new]);
+            continue;
+        }
+        pairs.push((&previous.tables[old], &desired.tables[new]));
+        pair(old, new, &mut renames);
     }
 
-    // answers, for old tables rule 1 didn't match. A target that is gone or taken is
+    // 2. same name, unless the old struct is still wanted elsewhere (moved to another
+    // module, so rule 1 missed it) and a struct with no history takes its name
+    for name in new_left.clone() {
+        let kept = match answer(name) {
+            Some(Some(to)) if to != name => continue,
+            Some(_) => true,
+            None => false,
+        };
+        if !old_left.contains(name) {
+            continue;
+        }
+        let old_entity = previous.tables[name].entity.as_deref();
+        let new_entity = desired.tables[name].entity.as_deref();
+        // the old struct's name elsewhere: every one of them is a candidate
+        let moved: Vec<&QualifiedName> = match (old_entity, new_entity) {
+            (Some(o), Some(n)) if !kept && last(o) != last(n) && !known(n) => (new_left.iter())
+                .filter(|m| {
+                    **m != name
+                        && desired.tables[**m]
+                            .entity
+                            .as_deref()
+                            .is_some_and(|e| last(e) == last(o))
+                })
+                .copied()
+                .collect(),
+            _ => Vec::new(),
+        };
+        old_left.remove(name);
+        new_left.remove(name);
+        if !moved.is_empty() {
+            for m in &moved {
+                new_left.remove(*m);
+            }
+            ask(name, &moved);
+            continue;
+        }
+        pairs.push((&previous.tables[name], &desired.tables[name]));
+    }
+
+    // answers, for old tables rules 1 and 2 didn't match. A target that is gone or taken is
     // ignored and the heuristics decide.
     for (old, answer) in &decisions.table_renames {
         if !old_left.contains(old) {
@@ -129,23 +236,6 @@ pub fn resolve(
             None => renames.unmanaged.push(old.clone()),
         }
         old_left.remove(old);
-    }
-
-    // 2. same struct
-    for old in old_left.clone() {
-        let Some(entity) = &previous.tables[old].entity else {
-            continue;
-        };
-        if let Some(new) = new_left
-            .iter()
-            .copied()
-            .find(|n| desired.tables[*n].entity.as_ref() == Some(entity))
-        {
-            old_left.remove(old);
-            new_left.remove(new);
-            pairs.push((&previous.tables[old], &desired.tables[new]));
-            pair(old, new, &mut renames);
-        }
     }
 
     // 3. shared columns, unique both ways. `back` counts over every leftover old table,
@@ -555,10 +645,203 @@ mod tests {
             }],
         );
         assert!(!previous.is_snapshot());
-        let want = m(vec![t("League", "leagues", &[("id", Int)])]);
+        let want = m(vec![t("app::models::League", "leagues", &[("id", Int)])]);
         let (r, _) = resolve(previous.model(), &want, &none());
         assert_eq!(r.tables, [(q("league"), q("leagues"))]);
     }
+
+    #[test]
+    fn structs_that_swap_table_names_are_two_renames() {
+        // `a` keeps `A`'s rows even though a table called `a` is still wanted
+        let (r, c) = resolve(
+            &m(vec![
+                t("app::A", "a", &[("id", Int)]),
+                t("app::B", "b", &[("id", Int)]),
+            ]),
+            &m(vec![
+                t("app::A", "b", &[("id", Int)]),
+                t("app::B", "a", &[("id", Int)]),
+            ]),
+            &none(),
+        );
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(r.tables, [(q("a"), q("b")), (q("b"), q("a"))]);
+    }
+
+    #[test]
+    fn the_struct_path_is_the_identity() {
+        // two `Account`s in different modules, both renaming their table
+        let (r, c) = resolve(
+            &m(vec![
+                t("app::billing::Account", "billing_account", &[("id", Int)]),
+                t(
+                    "app::auth::Account",
+                    "auth_account",
+                    &[("id", Int), ("pw", Text { max_len: None })],
+                ),
+            ]),
+            &m(vec![
+                t(
+                    "app::auth::Account",
+                    "logins",
+                    &[("id", Int), ("pw", Text { max_len: None })],
+                ),
+                t("app::billing::Account", "invoices_owner", &[("id", Int)]),
+            ]),
+            &none(),
+        );
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(
+            r.tables,
+            [
+                (q("auth_account"), q("logins")),
+                (q("billing_account"), q("invoices_owner"))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_struct_on_a_name_a_known_struct_gives_up_is_asked() {
+        // `Player` moves to `new_player` and a new `Gamer` takes `player`, or `Player`
+        // was renamed to `Gamer` and a new `Player` came: the model can't tell
+        let prev = m(vec![t("app::Player", "player", &[("id", Int)])]);
+        let want = m(vec![
+            t("app::Gamer", "player", &[("id", Int)]),
+            t("app::Player", "new_player", &[("id", Int)]),
+        ]);
+        let (r, c) = resolve(&prev, &want, &none());
+        assert!(r.tables.is_empty(), "{r:?}");
+        assert_eq!(
+            c,
+            [Conflict::AmbiguousTableRename {
+                old: q("player"),
+                candidates: vec![q("new_player")],
+            }]
+        );
+
+        // the answers: the table follows the struct, or keeps its name
+        let mut d = none();
+        d.table_renames.insert(q("player"), Some(q("new_player")));
+        let (r, c) = resolve(&prev, &want, &d);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(r.tables, [(q("player"), q("new_player"))]);
+        let mut d = none();
+        d.table_renames.insert(q("player"), None);
+        let (r, c) = resolve(&prev, &want, &d);
+        assert!(c.is_empty() && r.tables.is_empty(), "{r:?} {c:?}");
+    }
+
+    #[test]
+    fn a_moved_struct_whose_name_a_new_struct_takes_is_asked() {
+        // `Player` moves module and renames its table; a new `Other` takes `player`
+        let prev = m(vec![t("app::old::Player", "player", &[("id", Int)])]);
+        let want = m(vec![
+            t("app::new::Player", "players", &[("id", Int)]),
+            t("app::Other", "player", &[("id", Int)]),
+        ]);
+        let (r, c) = resolve(&prev, &want, &none());
+        assert!(r.tables.is_empty(), "{r:?}");
+        assert_eq!(
+            c,
+            [Conflict::AmbiguousTableRename {
+                old: q("player"),
+                candidates: vec![q("players")],
+            }]
+        );
+        let mut d = none();
+        d.table_renames.insert(q("player"), Some(q("players")));
+        let (r, c) = resolve(&prev, &want, &d);
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(r.tables, [(q("player"), q("players"))]);
+        let mut d = none();
+        d.table_renames.insert(q("player"), None);
+        let (r, c) = resolve(&prev, &want, &d);
+        assert!(c.is_empty() && r.tables.is_empty(), "{r:?} {c:?}");
+    }
+
+    #[test]
+    fn every_place_the_moved_struct_might_be_is_a_candidate() {
+        let prev = m(vec![t("app::old::Player", "player", &[("id", Int)])]);
+        let want = m(vec![
+            t("app::Other", "player", &[("id", Int)]),
+            t("app::a::Player", "pa", &[("id", Int)]),
+            t("app::b::Player", "pb", &[("id", Int)]),
+        ]);
+        let (r, c) = resolve(&prev, &want, &none());
+        assert!(r.tables.is_empty(), "{r:?}");
+        assert_eq!(
+            c,
+            [Conflict::AmbiguousTableRename {
+                old: q("player"),
+                candidates: vec![q("pa"), q("pb")],
+            }]
+        );
+    }
+
+    #[test]
+    fn same_entity_cases() {
+        assert!(same_entity("app::a::P", "app::a::P"));
+        assert!(same_entity("P", "app::a::P"));
+        assert!(!same_entity("P", "app::a::BigP"));
+        assert!(
+            !same_entity("a::P", "app::a::P"),
+            "a path is never a suffix match"
+        );
+        assert!(!same_entity("app::a::P", "app::b::P"));
+    }
+
+    #[test]
+    fn a_bare_name_matches_one_path_only() {
+        // A bare name (old `canyon_memory` row, or a snapshot from before paths)
+        let one = resolve(
+            &m(vec![t("Player", "player", &[("id", Int)])]),
+            &m(vec![t("app::Player", "players", &[("id", Int)])]),
+            &none(),
+        );
+        assert_eq!(one.0.tables, [(q("player"), q("players"))]);
+
+        // Two `Account` paths: the struct decides nothing, the table name does
+        let (r, c) = resolve(
+            &m(vec![t("Account", "account", &[("id", Int)])]),
+            &m(vec![
+                t("app::a::Account", "account", &[("id", Int)]),
+                t("app::b::Account", "other", &[("x", BigInt)]),
+            ]),
+            &none(),
+        );
+        assert!(r.tables.is_empty() && c.is_empty(), "{r:?} {c:?}");
+    }
+
+    #[test]
+    fn a_struct_moved_to_another_module_keeps_its_table() {
+        // New path, same table name: rule 2 pairs them, no rename
+        let (r, c) = resolve(
+            &m(vec![t("app::old::Player", "player", &[("id", Int)])]),
+            &m(vec![t("app::new::Player", "player", &[("id", Int)])]),
+            &none(),
+        );
+        assert!(r.tables.is_empty() && c.is_empty());
+    }
+
+    #[test]
+    fn moved_module_and_renamed_table_falls_back_to_shared_columns() {
+        let (r, c) = resolve(
+            &m(vec![t(
+                "app::old::Player",
+                "player",
+                &[("id", Int), ("name", Int)],
+            )]),
+            &m(vec![t(
+                "app::new::Player",
+                "players",
+                &[("id", Int), ("name", Int)],
+            )]),
+            &none(),
+        );
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(r.tables, [(q("player"), q("players"))]);
+    }
+
     fn in_schema(entity: &str, schema: &str, name: &str) -> TableDef {
         TableDef::builder(entity, name)
             .schema(schema)

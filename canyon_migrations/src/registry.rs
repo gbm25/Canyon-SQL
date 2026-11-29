@@ -15,7 +15,10 @@ pub use inventory;
 pub trait EntitySchema {
     /// `"table"` or `"schema.table"`: what a foreign key to this entity points at.
     const TABLE: &'static str;
-    /// `module_path!()` plus the struct name; the first segment is the crate.
+    /// `module_path!()` plus the struct name; the first segment is the crate. Migrations
+    /// follow a table's renames by this path; a struct that moves to another module keeps
+    /// its table by the table name. Programs that share entities should get them from one
+    /// library crate, so the path is the same in each.
     const PATH: &'static str;
     /// The desired table of the entity.
     fn table() -> Result<TableDef, ModelError>;

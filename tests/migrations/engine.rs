@@ -552,7 +552,8 @@ fn old_canyon_ddl(db: DatabaseType) -> &'static [&'static str] {
 /// always was, and `nick` became an `Option<String>`.
 fn new_canyon_model() -> [TableDef; 2] {
     let text = SqlType::Text { max_len: None };
-    let leagues = TableDef::builder("League", "leagues")
+    // paths, as the macro writes them: the old `canyon_memory` rows have bare names
+    let leagues = TableDef::builder("app::models::League", "leagues")
         .column("id", SqlType::Int, false)
         .primary_key(Some(Generated::Identity))
         .column("ext_id", SqlType::BigInt, false)
@@ -563,7 +564,7 @@ fn new_canyon_model() -> [TableDef; 2] {
         .column("created", SqlType::Timestamp { precision: 6 }, false)
         .build()
         .expect("a valid table");
-    let tournament = TableDef::builder("Tournament", "tournament")
+    let tournament = TableDef::builder("app::models::Tournament", "tournament")
         .column("id", SqlType::Int, false)
         .primary_key(Some(Generated::Identity))
         .column("league", SqlType::Int, false)
