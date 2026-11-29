@@ -6,14 +6,14 @@ use canyon_sql::{
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "users")]
 struct User {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i64,
 }
 
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "teams")]
 struct Team {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i64,
 }
 

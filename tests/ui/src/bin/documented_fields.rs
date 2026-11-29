@@ -10,7 +10,7 @@ pub mod entities {
     #[canyon_entity(table_name = "teams")]
     pub struct Team {
         /// the id
-        #[canyon_column(primary_key)]
+        #[primary_key]
         pub id: i64,
         /// the name
         pub name: String,

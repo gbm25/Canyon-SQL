@@ -1,6 +1,3 @@
-// Keeps the old `#[primary_key]`: the deprecated form still works the same
-#![allow(deprecated)]
-
 use canyon_sql::macros::*;
 
 /// Parent fixture for foreign-key integration tests.

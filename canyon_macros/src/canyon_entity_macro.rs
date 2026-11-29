@@ -1,6 +1,5 @@
 use canyon_entities::entity::CanyonEntity;
 use canyon_entities::manager_builder::generate_user_struct;
-use canyon_entities::schema_codegen::legacy_warnings;
 use proc_macro::TokenStream as CompilerTokenStream;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
@@ -15,7 +14,7 @@ pub fn generate_canyon_entity_tokens(
 ) -> TokenStream {
     let parsed_attrs = parse_canyon_entity_proc_macro_attr(attrs);
 
-    let mut entity = match syn::parse::<CanyonEntity>(input) {
+    let entity = match syn::parse::<CanyonEntity>(input) {
         Ok(entity) => entity,
         Err(error) => return error.into_compile_error(),
     };
@@ -24,22 +23,21 @@ pub fn generate_canyon_entity_tokens(
         return error.into_compile_error();
     }
 
-    // before the struct: it may take `deprecated` out of the struct's `#[expect]`
-    let warnings = legacy_warnings(&mut entity);
     let generated_user_struct = generate_user_struct(&entity);
+    let key_errors = extra_primary_keys(&entity);
 
     if let Some(error) = parsed_attrs.error {
         // no schema: a bad `table_name` would cascade into more errors
         quote! {
             #error
+            #key_errors
             #generated_user_struct
-            #warnings
         }
     } else {
         let schema = entity_schema(&entity, &parsed_attrs);
         quote! {
+            #key_errors
             #generated_user_struct
-            #warnings
             #schema
         }
     }
@@ -141,6 +139,25 @@ fn derive_below_entity_error(entity: &CanyonEntity) -> Option<syn::Error> {
                 )
             })
         })
+}
+
+/// An error at each `#[primary_key]` after the first: CRUD (`find_by_pk`, update,
+/// delete) uses one key field, so no composite keys until it handles them. With or
+/// without `migrations`.
+fn extra_primary_keys(entity: &CanyonEntity) -> TokenStream {
+    entity
+        .fields
+        .iter()
+        .filter_map(|f| f.options.primary_key.as_ref())
+        .skip(1)
+        .map(|pk| {
+            syn::Error::new(
+                pk.span,
+                "Canyon supports one primary key field per entity: remove `#[primary_key]` from all but one field",
+            )
+            .to_compile_error()
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -254,5 +271,26 @@ mod tests {
         let e = error_of(r#"foo = "x", table_name = "a", table_name = "b""#).unwrap();
         assert!(e.contains("Argument `foo` is not allowed"), "{e}");
         assert!(e.contains("declared twice"), "{e}");
+    }
+
+    #[test]
+    fn one_primary_key_field() {
+        let entity: CanyonEntity = syn::parse_str(
+            "struct Pair {
+                #[primary_key(autoincremental = false)] a: i32,
+                #[primary_key(autoincremental = false)] b: i32,
+                #[primary_key] c: i32,
+            }",
+        )
+        .unwrap();
+        let out = extra_primary_keys(&entity).to_string();
+        assert_eq!(
+            out.matches("Canyon supports one primary key field per entity")
+                .count(),
+            2,
+            "{out}"
+        );
+        let one: CanyonEntity = syn::parse_str("struct One { #[primary_key] id: i32 }").unwrap();
+        assert!(extra_primary_keys(&one).is_empty());
     }
 }

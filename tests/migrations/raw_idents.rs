@@ -14,7 +14,7 @@ use canyon_sql::query::querybuilder::QueryBuilderExt;
 #[derive(Debug, Clone, Fields, Crud, CanyonMapper, PartialEq)]
 #[canyon_entity(table_name = "gadget")]
 pub struct Gadget {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
     r#type: String,
     label: Option<String>,

@@ -3,7 +3,7 @@ use canyon_sql::macros::*;
 #[derive(Debug, Fields, Crud, CanyonMapper, Eq, PartialEq)]
 #[canyon_entity(table_name = "league", /* schema = "public"*/)]
 pub struct League {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
     ext_id: i64,
     slug: String,

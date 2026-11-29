@@ -1,23 +1,18 @@
-//! Canyon's field attributes: `#[canyon_column(...)]`, plus the old `#[primary_key]` / `#[foreign_key]`.
+//! Canyon's field attributes: `#[primary_key]`, `#[foreign_key(...)]` and `#[canyon_column(...)]`.
 
-use crate::field_annotation::{EntityFieldAnnotation, parse_foreign_key_reference};
+use crate::field_annotation::EntityFieldAnnotation;
 use proc_macro2::Span;
 use syn::meta::ParseNestedMeta;
-use syn::parse::Parser;
 use syn::spanned::Spanned;
-use syn::{Attribute, Expr, LitBool, LitInt, Token};
+use syn::{Attribute, LitInt, Token};
 
-const KEYS: [&str; 5] = [
-    "primary_key",
-    "foreign_key",
-    "length",
-    "precision",
-    "unique",
-];
+const KEYS: [&str; 3] = ["length", "precision", "unique"];
 
 #[derive(Debug, Clone)]
 pub struct PrimaryKeyOption {
     pub autoincremental: bool,
+    /// The `#[primary_key]` path, for the errors about it.
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -35,17 +30,6 @@ pub struct ColumnOptions {
     pub length: Option<(u32, Span)>,
     pub precision: Option<(u8, Span)>,
     pub unique: Option<Span>,
-    /// Each old-form attribute, for the deprecation warning.
-    pub legacy: Vec<LegacyAttribute>,
-}
-
-/// An old `#[primary_key]` / `#[foreign_key]` attribute and what replaces it.
-#[derive(Debug, Clone)]
-pub struct LegacyAttribute {
-    pub span: Span,
-    /// `#[primary_key]` or `#[foreign_key]`.
-    pub old: &'static str,
-    pub new: &'static str,
 }
 
 impl ColumnOptions {
@@ -57,15 +41,6 @@ impl ColumnOptions {
 
     /// Canyon's attributes of one field; other attributes are left alone.
     pub fn from_attrs(attrs: &[Attribute]) -> syn::Result<Self> {
-        let new_form = attrs.iter().find(|a| a.path().is_ident("canyon_column"));
-        let legacy = attrs.iter().find(|a| is_legacy(a));
-        if let (Some(attr), Some(_)) = (new_form, legacy) {
-            return Err(syn::Error::new_spanned(
-                attr,
-                "this field uses both `#[canyon_column(...)]` and the old `#[primary_key]` / `#[foreign_key]`: keep only `#[canyon_column(...)]`",
-            ));
-        }
-
         let mut out = Self::default();
         for attr in attrs {
             if attr.path().is_ident("canyon_column") {
@@ -74,17 +49,19 @@ impl ColumnOptions {
                 if !has_options {
                     return Err(syn::Error::new_spanned(
                         attr,
-                        "`canyon_column` needs options, e.g. `#[canyon_column(primary_key)]`",
+                        "`canyon_column` needs options, e.g. `#[canyon_column(length = 100)]`",
                     ));
                 }
                 attr.parse_nested_meta(|meta| out.key(&meta))?;
-            } else if is_legacy(attr) {
-                // the legacy attribute parser, unchanged: same accepted shapes, same messages
+            } else if is_key(attr) {
                 match EntityFieldAnnotation::try_from(&attr)? {
                     EntityFieldAnnotation::PrimaryKey(autoincremental) => {
                         if out
                             .primary_key
-                            .replace(PrimaryKeyOption { autoincremental })
+                            .replace(PrimaryKeyOption {
+                                autoincremental,
+                                span: attr.path().span(),
+                            })
                             .is_some()
                         {
                             return Err(syn::Error::new_spanned(
@@ -92,15 +69,6 @@ impl ColumnOptions {
                                 "`primary_key` is declared twice on this field",
                             ));
                         }
-                        out.legacy.push(LegacyAttribute {
-                            span: attr.path().span(),
-                            old: "#[primary_key]",
-                            new: if autoincremental {
-                                "#[canyon_column(primary_key)]"
-                            } else {
-                                "#[canyon_column(primary_key(autoincremental = false))]"
-                            },
-                        });
                     }
                     EntityFieldAnnotation::ForeignKey { entity, field } => {
                         if out
@@ -113,11 +81,6 @@ impl ColumnOptions {
                                 "`foreign_key` is declared twice on this field",
                             ));
                         }
-                        out.legacy.push(LegacyAttribute {
-                            span: attr.path().span(),
-                            old: "#[foreign_key]",
-                            new: "#[canyon_column(foreign_key(references = …))]",
-                        });
                     }
                 }
             }
@@ -135,62 +98,13 @@ impl ColumnOptions {
     fn key(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
         let path = &meta.path;
         if path.is_ident("primary_key") {
-            reject_value(
-                meta,
-                "primary_key",
-                "use `primary_key` or `primary_key(autoincremental = false)`",
-            )?;
-            let mut pk = PrimaryKeyOption {
-                autoincremental: true,
-            };
-            let mut seen = false;
-            if meta.input.peek(syn::token::Paren) {
-                parenthesized_options(meta, |inner| {
-                    if inner.path.is_ident("autoincremental") {
-                        if std::mem::replace(&mut seen, true) {
-                            return Err(inner.error("`autoincremental` is declared twice"));
-                        }
-                        pk.autoincremental = inner.value()?.parse::<LitBool>()?.value;
-                        Ok(())
-                    } else {
-                        Err(inner.error("expected `autoincremental = true|false`"))
-                    }
-                })?;
-            }
-            if self.primary_key.replace(pk).is_some() {
-                return Err(meta.error("`primary_key` is declared twice on this field"));
-            }
+            return Err(meta.error(
+                "keys aren't `canyon_column` options: use `#[primary_key]` (or `#[primary_key(autoincremental = false)]`) on the field",
+            ));
         } else if path.is_ident("foreign_key") {
-            reject_value(
-                meta,
-                "foreign_key",
-                "use `foreign_key(references = Entity::field)`",
-            )?;
-            let mut reference = None;
-            if meta.input.peek(syn::token::Paren) {
-                parenthesized_options(meta, |inner| {
-                    if !inner.path.is_ident("references") {
-                        return Err(inner.error("expected `references = Entity::field`"));
-                    }
-                    let value: Expr = inner.value()?.parse()?;
-                    if reference
-                        .replace(parse_foreign_key_reference(&value)?)
-                        .is_some()
-                    {
-                        return Err(inner.error("`references` is declared twice"));
-                    }
-                    Ok(())
-                })?;
-            }
-            let (entity, field) = reference
-                .ok_or_else(|| meta.error("`foreign_key` needs `references = Entity::field`"))?;
-            if self
-                .foreign_key
-                .replace(ForeignKeyOption { entity, field })
-                .is_some()
-            {
-                return Err(meta.error("`foreign_key` is declared twice on this field"));
-            }
+            return Err(meta.error(
+                "keys aren't `canyon_column` options: use `#[foreign_key(references = Entity::field)]` on the field",
+            ));
         } else if path.is_ident("length") {
             let lit = meta
                 .value()?
@@ -252,29 +166,8 @@ impl ColumnOptions {
     }
 }
 
-fn is_legacy(attr: &Attribute) -> bool {
+fn is_key(attr: &Attribute) -> bool {
     attr.path().is_ident("primary_key") || attr.path().is_ident("foreign_key")
-}
-
-/// The `(...)` after a key; syn's own `parse_nested_meta` rejects empty parentheses.
-fn parenthesized_options(
-    meta: &ParseNestedMeta<'_>,
-    logic: impl FnMut(ParseNestedMeta<'_>) -> syn::Result<()>,
-) -> syn::Result<()> {
-    let content;
-    syn::parenthesized!(content in meta.input);
-    if content.is_empty() {
-        return Ok(());
-    }
-    syn::meta::parser(logic).parse2(content.parse()?)
-}
-
-/// `primary_key = true` would leave `= true` unparsed and syn would report a generic error.
-fn reject_value(meta: &ParseNestedMeta<'_>, key: &str, instead: &str) -> syn::Result<()> {
-    if meta.input.peek(Token![=]) {
-        return Err(meta.error(format!("`{key}` takes no value: {instead}")));
-    }
-    Ok(())
 }
 
 /// The closest known key, when it's one or two edits away.
@@ -327,26 +220,22 @@ mod tests {
     }
 
     #[test]
-    fn new_form() {
-        // A text key needs `primary_key(autoincremental = false)` once migrations validate it
-        let o = opts(parse_quote!(#[canyon_column(primary_key, length = 100)] id: String)).unwrap();
-        assert!(o.primary_key.as_ref().unwrap().autoincremental);
-        assert_eq!(o.length.map(|l| l.0), Some(100));
-        assert!(o.legacy.is_empty());
+    fn keys_and_column_options() {
+        let o = opts(parse_quote!(#[primary_key] id: i32)).unwrap();
+        assert!(o.primary_key.unwrap().autoincremental);
 
-        let o = opts(parse_quote!(#[canyon_column(primary_key(autoincremental = false))] id: i32))
-            .unwrap();
-        assert!(!o.primary_key.unwrap().autoincremental);
+        for f in [
+            parse_quote!(#[primary_key(autoincremental = false)] id: i32),
+            parse_quote!(#[primary_key(autoincremental = "false")] id: i32),
+        ] {
+            assert!(!opts(f).unwrap().primary_key.unwrap().autoincremental);
+        }
 
-        let o =
-            opts(parse_quote!(#[canyon_column(foreign_key(references = League::id))] league: i32))
-                .unwrap();
+        let o = opts(parse_quote!(#[foreign_key(references = League::id)] league: i32)).unwrap();
         assert_eq!(fk(o), ("League".into(), "id".into()));
 
-        let o = opts(
-            parse_quote!(#[canyon_column(foreign_key(references = crate::m::League::id))] league: i32),
-        )
-        .unwrap();
+        let o = opts(parse_quote!(#[foreign_key(references = crate::m::League::id)] league: i32))
+            .unwrap();
         assert_eq!(fk(o), ("crate::m::League".into(), "id".into()));
 
         let o = opts(parse_quote!(#[canyon_column(precision = 3)] at: NaiveDateTime)).unwrap();
@@ -357,24 +246,43 @@ mod tests {
     }
 
     #[test]
-    fn legacy_form_still_works_and_is_flagged() {
-        let o = opts(parse_quote!(#[primary_key] id: i32)).unwrap();
-        assert!(o.primary_key.unwrap().autoincremental);
-        assert_eq!(o.legacy.len(), 1);
-        assert_eq!(o.legacy[0].new, "#[canyon_column(primary_key)]");
-        let o = opts(parse_quote!(#[primary_key(autoincremental = "false")] id: i32)).unwrap();
-        assert_eq!(
-            o.legacy[0].new,
-            "#[canyon_column(primary_key(autoincremental = false))]"
-        );
+    fn a_key_with_column_options_on_one_field() {
+        let o = opts(parse_quote!(
+            #[primary_key(autoincremental = false)] #[canyon_column(length = 100)] id: String
+        ))
+        .unwrap();
         assert!(!o.primary_key.unwrap().autoincremental);
-        let o = opts(parse_quote!(#[foreign_key(references = League::id)] league: i32)).unwrap();
-        assert_eq!(o.legacy[0].old, "#[foreign_key]");
-        assert_eq!(
-            o.legacy[0].new,
-            "#[canyon_column(foreign_key(references = …))]"
-        );
-        assert_eq!(fk(o), ("League".into(), "id".into()));
+        assert_eq!(o.length.map(|l| l.0), Some(100));
+
+        let o = opts(parse_quote!(
+            #[canyon_column(unique)] #[foreign_key(references = League::code)] league: i64
+        ))
+        .unwrap();
+        assert!(o.unique.is_some());
+        assert_eq!(fk(o), ("League".into(), "code".into()));
+    }
+
+    #[test]
+    fn keys_are_not_column_options() {
+        for f in [
+            parse_quote!(#[canyon_column(primary_key)] id: i32),
+            parse_quote!(#[canyon_column(primary_key(autoincremental = false))] id: i32),
+            parse_quote!(#[canyon_column(primary_key = true)] id: i32),
+            parse_quote!(#[canyon_column(length = 5, primary_key)] id: String),
+        ] {
+            let m = err(f);
+            assert!(m.contains("use `#[primary_key]`"), "{m}");
+        }
+        for f in [
+            parse_quote!(#[canyon_column(foreign_key(references = League::id))] x: i32),
+            parse_quote!(#[canyon_column(foreign_key = League::id)] x: i32),
+        ] {
+            let m = err(f);
+            assert!(
+                m.contains("use `#[foreign_key(references = Entity::field)]`"),
+                "{m}"
+            );
+        }
     }
 
     #[test]
@@ -388,18 +296,19 @@ mod tests {
             err(parse_quote!(#[canyon_column(length = 1, length = 2)] s: String)).contains("twice")
         );
         assert!(
-            err(parse_quote!(#[primary_key] #[canyon_column(primary_key)] id: i32))
-                .contains("both")
+            err(parse_quote!(#[primary_key] #[primary_key] id: i32))
+                .contains("`primary_key` is declared twice on this field")
         );
         assert!(
-            err(parse_quote!(#[canyon_column(foreign_key(table = "t"))] x: i32))
-                .contains("expected `references")
+            err(parse_quote!(#[foreign_key(references = A::id)] #[foreign_key(references = B::id)] x: i32))
+                .contains("`foreign_key` is declared twice on this field")
         );
         assert!(
-            err(parse_quote!(#[canyon_column(foreign_key())] x: i32)).contains("needs `references")
+            err(parse_quote!(#[foreign_key(table = "t")] x: i32))
+                .contains("Unknown annotation argument `table`")
         );
         assert!(
-            err(parse_quote!(#[canyon_column(foreign_key(references = "League::id"))] x: i32))
+            err(parse_quote!(#[foreign_key(references = "League::id")] x: i32))
                 .contains("Expected a typed foreign-key reference")
         );
         assert!(
@@ -411,21 +320,21 @@ mod tests {
     #[test]
     fn unknown_key_message() {
         let m = err(parse_quote!(#[canyon_column(foo)] x: i32));
-        assert!(m.contains("option `foo`. Options:"), "{m}");
+        assert!(
+            m.contains("option `foo`. Options: length, precision, unique"),
+            "{m}"
+        );
         assert!(
             err(parse_quote!(#[canyon_column(uniqe)] x: i32)).contains("did you mean `unique`")
         );
     }
 
     #[test]
-    fn flags_take_no_value() {
-        for f in [
-            parse_quote!(#[canyon_column(primary_key = true)] id: i32),
-            parse_quote!(#[canyon_column(foreign_key = League::id)] id: i32),
-            parse_quote!(#[canyon_column(unique = true)] id: i32),
-        ] {
-            assert!(err(f).contains("takes no value"));
-        }
+    fn unique_takes_no_value() {
+        assert!(
+            err(parse_quote!(#[canyon_column(unique = true)] id: i32))
+                .contains("`unique` takes no value")
+        );
         assert!(
             err(parse_quote!(#[canyon_column(unique(x))] id: i32))
                 .contains("`unique` takes no value")
@@ -439,23 +348,17 @@ mod tests {
                 .contains("`unique` is declared twice on this field")
         );
         assert!(
-            err(parse_quote!(#[canyon_column(unique, primary_key)] x: i32))
+            err(parse_quote!(#[canyon_column(unique)] #[primary_key] x: i32))
                 .contains("a primary key is already unique: remove `unique`")
         );
         assert!(
-            err(parse_quote!(#[canyon_column(primary_key, unique)] x: i32))
+            err(parse_quote!(#[primary_key] #[canyon_column(unique)] x: i32))
                 .contains("a primary key is already unique: remove `unique`")
-        );
-        assert!(
-            err(parse_quote!(#[canyon_column(unique)] #[canyon_column(primary_key)] x: i32))
-                .contains("a primary key is already unique")
         );
     }
 
     #[test]
     fn edge_cases() {
-        assert!(err(parse_quote!(#[canyon_column(primary_key(autoincremental = true, autoincremental = false))] id: i32))
-            .contains("`autoincremental` is declared twice"));
         assert!(err(parse_quote!(#[canyon_column(length = 0)] s: String)).contains("at least 1"));
         assert!(
             err(parse_quote!(#[canyon_column(length = 10u8)] s: String))
@@ -473,33 +376,25 @@ mod tests {
             Some(0)
         );
 
-        let o = opts(parse_quote!(#[canyon_column(primary_key())] id: i32)).unwrap();
-        assert!(o.primary_key.unwrap().autoincremental);
-
         let bare = err(parse_quote!(#[canyon_column] id: i32));
         assert!(bare.contains("`canyon_column` needs options"), "{bare}");
         let empty = err(parse_quote!(#[canyon_column()] id: i32));
         assert!(empty.contains("`canyon_column` needs options"), "{empty}");
 
-        let o = opts(
-            parse_quote!(#[canyon_column(primary_key)] #[canyon_column(length = 5)] id: String),
-        )
-        .unwrap();
-        assert!(o.primary_key.is_some() && o.length.is_some());
+        let o =
+            opts(parse_quote!(#[canyon_column(unique)] #[canyon_column(length = 5)] id: String))
+                .unwrap();
+        assert!(o.unique.is_some() && o.length.is_some());
         assert!(
             err(parse_quote!(#[canyon_column(length = 1)] #[canyon_column(length = 2)] s: String))
                 .contains("declared twice")
         );
-        assert!(err(parse_quote!(#[canyon_column(foreign_key(references = A::id, references = B::id))] x: i32))
-            .contains("twice"));
         assert!(
             err(parse_quote!(#[canyon_column(r#type)] x: i32))
                 .contains("unknown `canyon_column` option")
         );
 
-        let o =
-            opts(parse_quote!(#[canyon_column(foreign_key(references = League::r#type))] x: i32))
-                .unwrap();
+        let o = opts(parse_quote!(#[foreign_key(references = League::r#type)] x: i32)).unwrap();
         let field = o.foreign_key.unwrap().field;
         assert_eq!(field.to_string(), "r#type");
         assert_eq!(syn::ext::IdentExt::unraw(&field).to_string(), "type");
@@ -508,6 +403,6 @@ mod tests {
     #[test]
     fn other_attributes_are_ignored() {
         let o = opts(parse_quote!(#[doc = "x"] #[serde(rename = "y")] x: i32)).unwrap();
-        assert!(o.primary_key.is_none() && o.legacy.is_empty());
+        assert!(o.primary_key.is_none() && o.foreign_key.is_none());
     }
 }

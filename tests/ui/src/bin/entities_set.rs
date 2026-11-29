@@ -5,7 +5,7 @@ use canyon_sql::macros::{CanyonMapper, canyon_entity};
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "users")]
 struct User {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i64,
 }
 

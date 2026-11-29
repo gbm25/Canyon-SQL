@@ -6,9 +6,7 @@ use crate::entity_fields::EntityField;
 use proc_macro2::{Literal, Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::ext::IdentExt;
-use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Attribute, Meta, Token};
 
 /// The longest name Canyon creates (PostgreSQL's limit, the smallest of the backends).
 pub const MAX_IDENT_LEN: usize = 63;
@@ -159,30 +157,10 @@ pub fn schema_tokens(
         None => table.to_owned(),
     };
 
-    let keys: Vec<&EntityField> = entity
-        .fields
-        .iter()
-        .filter(|f| f.options.primary_key.is_some())
-        .collect();
-    let composite = keys.len() > 1;
-    if composite
-        && let Some(auto) = keys.iter().find(|f| {
-            f.options
-                .primary_key
-                .as_ref()
-                .is_some_and(|pk| pk.autoincremental)
-        })
-    {
-        checks.push(error(
-            auto.name.span(),
-            "a composite primary key can't be autoincremental: use `primary_key(autoincremental = false)` on each of its fields",
-        ));
-    }
-
     let columns: Vec<TokenStream> = entity
         .fields
         .iter()
-        .map(|field| column_tokens(field, struct_name, composite, limits, &mut checks))
+        .map(|field| column_tokens(field, struct_name, limits, &mut checks))
         .collect();
 
     quote! {
@@ -207,7 +185,6 @@ pub fn schema_tokens(
 fn column_tokens(
     field: &EntityField,
     struct_name: &syn::Ident,
-    composite_key: bool,
     limits: &BackendLimits,
     checks: &mut Vec<TokenStream>,
 ) -> TokenStream {
@@ -296,7 +273,7 @@ fn column_tokens(
     }
 
     if let Some(pk) = &options.primary_key {
-        let identity = pk.autoincremental && !composite_key;
+        let identity = pk.autoincremental;
         let generated = if identity {
             quote! { ::core::option::Option::Some(::canyon_sql::migrations::Generated::Identity) }
         } else {
@@ -307,7 +284,7 @@ fn column_tokens(
             checks.push(quote_spanned! {ty_span=>
                 const _: () = ::core::assert!(
                     #column_type::SQL.is_integer(),
-                    "`primary_key` with autoincrement needs an integer field; use `primary_key(autoincremental = false)`"
+                    "`primary_key` with autoincrement needs an integer field; use `#[primary_key(autoincremental = false)]`"
                 );
             });
         }
@@ -348,88 +325,6 @@ fn self_to_struct(path: &syn::Path, struct_name: &syn::Ident) -> syn::Path {
         first.ident = syn::Ident::new(&struct_name.to_string(), first.ident.span());
     }
     path
-}
-
-/// A deprecation warning at each old `#[primary_key]` / `#[foreign_key]` (a proc macro
-/// can't warn on stable: the use of a deprecated const does). The struct's own
-/// `#[allow(..)]` attributes apply to them too, and `deprecated` moves from the struct's
-/// `#[expect(..)]` to them: the warnings are where the expectation is fulfilled.
-pub fn legacy_warnings(entity: &mut CanyonEntity) -> TokenStream {
-    let count = entity
-        .fields
-        .iter()
-        .map(|f| f.options.legacy.len())
-        .sum::<usize>();
-    if count == 0 {
-        return TokenStream::new();
-    }
-    let mut lint_attrs: Vec<Attribute> = entity
-        .attrs
-        .iter()
-        .filter(|a| a.path().is_ident("allow"))
-        .cloned()
-        .collect();
-    lint_attrs.extend(take_expect_deprecated(&mut entity.attrs));
-    entity
-        .fields
-        .iter()
-        .flat_map(|f| &f.options.legacy)
-        .map(|legacy| {
-            let note = format!("use {}; {} is removed in 0.8.0", legacy.new, legacy.old);
-            let use_it = quote_spanned!(legacy.span=> let () = canyon_legacy_attribute;);
-            quote! {
-                #(#lint_attrs)*
-                const _: () = {
-                    #[deprecated(note = #note)]
-                    #[allow(non_upper_case_globals)]
-                    const canyon_legacy_attribute: () = ();
-                    #use_it
-                };
-            }
-        })
-        .collect()
-}
-
-/// Removes `deprecated` from the `#[expect(..)]` attributes in `attrs` and returns an
-/// `#[expect(deprecated)]` (with the first `reason`) when there was one. An attribute
-/// left with no lint is dropped.
-fn take_expect_deprecated(attrs: &mut Vec<Attribute>) -> Option<Attribute> {
-    let mut found = false;
-    let mut reason = None;
-    let mut kept = Vec::with_capacity(attrs.len());
-    for attr in attrs.drain(..) {
-        if !attr.path().is_ident("expect") {
-            kept.push(attr);
-            continue;
-        }
-        let Ok(items) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-        else {
-            kept.push(attr);
-            continue;
-        };
-        let (deprecated, rest): (Vec<Meta>, Vec<Meta>) = items
-            .into_iter()
-            .partition(|m| m.path().is_ident("deprecated"));
-        if deprecated.is_empty() {
-            kept.push(attr);
-            continue;
-        }
-        found = true;
-        let (reasons, lints): (Vec<Meta>, Vec<Meta>) =
-            rest.into_iter().partition(|m| m.path().is_ident("reason"));
-        if reason.is_none() {
-            reason = reasons.first().cloned();
-        }
-        if !lints.is_empty() {
-            let span = attr.span();
-            kept.push(syn::parse_quote_spanned!(span=> #[expect(#(#lints,)* #(#reasons),*)]));
-        }
-    }
-    *attrs = kept;
-    found.then(|| match reason {
-        Some(reason) => syn::parse_quote!(#[expect(deprecated, #reason)]),
-        None => syn::parse_quote!(#[expect(deprecated)]),
-    })
 }
 
 #[cfg(test)]
@@ -549,9 +444,9 @@ mod tests {
     fn player() -> syn::ItemStruct {
         parse_quote! {
             pub struct Player {
-                #[canyon_column(primary_key)] id: i32,
+                #[primary_key] id: i32,
                 #[canyon_column(length = 100)] name: String,
-                #[canyon_column(foreign_key(references = League::id))] league: Option<i32>,
+                #[foreign_key(references = League::id)] league: Option<i32>,
             }
         }
     }
@@ -563,7 +458,7 @@ mod tests {
         // the checks follow
         let checks = &out[squash(PLAYER_IMPL).len()..];
         for check in [
-            r#"const _: () = ::core::assert!(<i32 as ::canyon_sql::core::ColumnType>::SQL.is_integer(), "`primary_key` with autoincrement needs an integer field; use `primary_key(autoincremental = false)`");"#,
+            r#"const _: () = ::core::assert!(<i32 as ::canyon_sql::core::ColumnType>::SQL.is_integer(), "`primary_key` with autoincrement needs an integer field; use `#[primary_key(autoincremental = false)]`");"#,
             r#"const _: () = ::core::assert!(!<i32 as ::canyon_sql::core::ColumnType>::NULLABLE, "a primary key can't be `Option`");"#,
             r#"const _: ::canyon_sql::core::SqlType = <String as ::canyon_sql::core::ColumnType>::SQL.with_length(100);"#,
             r#"const _: fn(&League) = |e| { let _ = &e.id; };"#,
@@ -598,7 +493,7 @@ mod tests {
             parse_quote! {
                 struct Item {
                     r#type: String,
-                    #[canyon_column(foreign_key(references = Kind::r#type))] kind: String,
+                    #[foreign_key(references = Kind::r#type)] kind: String,
                     order: i32,
                 }
             },
@@ -621,8 +516,8 @@ mod tests {
         let out = render(
             parse_quote! {
                 struct Node {
-                    #[canyon_column(primary_key)] id: i32,
-                    #[canyon_column(foreign_key(references = Self::id))] parent: Option<i32>,
+                    #[primary_key] id: i32,
+                    #[foreign_key(references = Self::id)] parent: Option<i32>,
                 }
             },
             "node",
@@ -652,51 +547,13 @@ mod tests {
     fn manual_key_has_no_identity() {
         let out = render(
             parse_quote! {
-                struct Code { #[canyon_column(primary_key(autoincremental = false), length = 10)] code: String }
+                struct Code { #[primary_key(autoincremental = false)] #[canyon_column(length = 10)] code: String }
             },
             "code",
             None,
         );
         assert!(out.contains(&squash(".primary_key(::core::option::Option::None)")));
         assert!(!out.contains("is_integer"), "{out}");
-    }
-
-    #[test]
-    fn composite_key() {
-        let manual = render(
-            parse_quote! {
-                struct Pair {
-                    #[canyon_column(primary_key(autoincremental = false))] a: i32,
-                    #[canyon_column(primary_key(autoincremental = false))] b: i32,
-                }
-            },
-            "pair",
-            None,
-        );
-        assert_eq!(
-            manual
-                .matches(".primary_key(::core::option::Option::None)")
-                .count(),
-            2
-        );
-        assert!(!manual.contains("compile_error"), "{manual}");
-
-        let auto = render(
-            parse_quote! {
-                struct Pair {
-                    #[canyon_column(primary_key)] a: i32,
-                    #[canyon_column(primary_key(autoincremental = false))] b: i32,
-                }
-            },
-            "pair",
-            None,
-        );
-        assert!(
-            auto.contains(&squash(
-                "a composite primary key can't be autoincremental: use `primary_key(autoincremental = false)` on each of its fields"
-            )),
-            "{auto}"
-        );
     }
 
     #[test]
@@ -713,7 +570,7 @@ mod tests {
                 &limits,
             ))
         };
-        let no_length = out(quote::quote!(#[canyon_column(primary_key(autoincremental = false))]));
+        let no_length = out(quote::quote!(#[primary_key(autoincremental = false)]));
         assert!(
             no_length.contains(&squash(
                 r#"::core::assert!(!::core::matches!(<String as ::canyon_sql::core::ColumnType>::SQL, ::canyon_sql::core::SqlType::Text { max_len: ::core::option::Option::None }), "a text key needs #[canyon_column(length = n)] on SQL Server");"#
@@ -721,7 +578,7 @@ mod tests {
             "{no_length}"
         );
         let long = out(
-            quote::quote!(#[canyon_column(primary_key(autoincremental = false), length = 451)]),
+            quote::quote!(#[primary_key(autoincremental = false)] #[canyon_column(length = 451)]),
         );
         assert!(
             long.contains(&squash(
@@ -730,13 +587,13 @@ mod tests {
             "{long}"
         );
         let fine = out(
-            quote::quote!(#[canyon_column(primary_key(autoincremental = false), length = 450)]),
+            quote::quote!(#[primary_key(autoincremental = false)] #[canyon_column(length = 450)]),
         );
         assert!(
             !fine.contains("compile_error") && !fine.contains("max_len"),
             "{fine}"
         );
-        let fk = out(quote::quote!(#[canyon_column(foreign_key(references = Other::code))]));
+        let fk = out(quote::quote!(#[foreign_key(references = Other::code)]));
         assert!(fk.contains("atextkeyneeds"), "{fk}");
     }
 
@@ -745,9 +602,9 @@ mod tests {
         let out = render(
             parse_quote! {
                 struct Player {
-                    #[canyon_column(primary_key)] id: i32,
+                    #[primary_key] id: i32,
                     #[canyon_column(length = 100, unique)] slug: String,
-                    #[canyon_column(unique, foreign_key(references = League::code))] league: i64,
+                    #[foreign_key(references = League::code)] #[canyon_column(unique)] league: i64,
                 }
             },
             "player",
@@ -853,68 +710,5 @@ mod tests {
         let long = "x".repeat(64);
         let out = render(parse_quote! { struct T { a: i32 } }, &long, None);
         assert!(out.contains("isnotavalidname"), "{out}");
-    }
-
-    #[test]
-    fn legacy_attributes_warn() {
-        let e = entity(parse_quote! {
-            struct T {
-                #[primary_key] id: i32,
-                #[foreign_key(references = L::id)] l: i32,
-                #[canyon_column(primary_key)] other: i32,
-            }
-        });
-        let out = squash(legacy_warnings(&mut e.clone()));
-        assert_eq!(out.matches("#[deprecated").count(), 2, "{out}");
-        assert!(
-            out.contains(&squash(
-                r#"#[deprecated(note = "use #[canyon_column(primary_key)]; #[primary_key] is removed in 0.8.0")]"#
-            )),
-            "{out}"
-        );
-        assert!(
-            out.contains(&squash(
-                r#"#[deprecated(note = "use #[canyon_column(foreign_key(references = …))]; #[foreign_key] is removed in 0.8.0")]"#
-            )),
-            "{out}"
-        );
-        assert!(out.contains("let()=canyon_legacy_attribute;"), "{out}");
-        let none = entity(parse_quote! { struct T { #[canyon_column(primary_key)] id: i32 } });
-        assert!(legacy_warnings(&mut none.clone()).is_empty());
-    }
-
-    #[test]
-    fn struct_allow_attributes_reach_the_warnings() {
-        let e = entity(parse_quote! {
-            #[allow(deprecated)]
-            #[derive(Debug)]
-            struct T { #[primary_key] id: i32 }
-        });
-        let out = squash(legacy_warnings(&mut e.clone()));
-        assert!(out.starts_with("#[allow(deprecated)]const_"), "{out}");
-        assert!(!out.contains("derive"), "{out}");
-    }
-
-    #[test]
-    fn expect_deprecated_moves_to_the_warnings() {
-        let mut e = entity(parse_quote! {
-            #[expect(dead_code, deprecated, reason = "old form")]
-            #[expect(deprecated)]
-            struct T { #[primary_key] id: i32, #[foreign_key(references = L::id)] l: i32 }
-        });
-        let out = squash(legacy_warnings(&mut e));
-        assert_eq!(
-            out.matches(r#"#[expect(deprecated,reason="oldform")]const_"#)
-                .count(),
-            2,
-            "{out}"
-        );
-        let left: Vec<String> = e.attrs.iter().map(|a| squash(quote::quote!(#a))).collect();
-        assert_eq!(left, [r#"#[expect(dead_code,reason="oldform")]"#]);
-
-        // without legacy attributes the struct keeps its expectation (and rustc reports it)
-        let mut e = entity(parse_quote! { #[expect(deprecated)] struct T { id: i32 } });
-        assert!(legacy_warnings(&mut e).is_empty());
-        assert_eq!(e.attrs.len(), 1);
     }
 }

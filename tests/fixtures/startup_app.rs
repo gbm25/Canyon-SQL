@@ -18,7 +18,7 @@ use canyon_sql::macros::{CanyonMapper, canyon_entity};
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "startup_leagues")]
 struct StartupLeague {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
     name: String,
 }
@@ -26,9 +26,9 @@ struct StartupLeague {
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "startup_players")]
 struct StartupPlayer {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
-    #[canyon_column(foreign_key(references = StartupLeague::id))]
+    #[foreign_key(references = StartupLeague::id)]
     league: i32,
 }
 

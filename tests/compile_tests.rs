@@ -248,13 +248,13 @@ fn unknown_column_options_suggest_the_closest() {
 }
 
 #[test]
-fn old_and_new_attributes_cannot_share_a_field() {
+fn keys_are_their_own_attributes() {
     assert_compile_error_with(
-        "both_forms",
+        "key_in_canyon_column",
         COMMON,
         &[
-            "this field uses both `#[canyon_column(...)]` and the old",
-            "src/bin/both_forms.rs:7:",
+            "keys aren't `canyon_column` options: use `#[primary_key]`",
+            "src/bin/key_in_canyon_column.rs:6:",
         ],
     );
 }
@@ -297,13 +297,20 @@ fn primary_keys_cannot_be_optional() {
 }
 
 #[test]
-fn composite_keys_cannot_be_autoincremental() {
+fn one_primary_key_field_per_entity() {
     assert_compile_error_with(
-        "composite_autoincrement",
+        "two_primary_keys",
         COMMON,
         &[
-            "a composite primary key can't be autoincremental",
-            "src/bin/composite_autoincrement.rs:7:",
+            "Canyon supports one primary key field per entity",
+            "src/bin/two_primary_keys.rs:8:",
+        ],
+    );
+    assert_compile_error(
+        "two_primary_keys",
+        &[
+            "Canyon supports one primary key field per entity",
+            "src/bin/two_primary_keys.rs:8:",
         ],
     );
 }
@@ -321,16 +328,9 @@ fn tables_cannot_be_generic() {
 }
 
 #[test]
-fn the_old_attributes_are_deprecated() {
-    assert_compile_error_with(
-        "deprecated_primary_key",
-        "postgres",
-        &[
-            "use #[canyon_column(primary_key)]",
-            "#[primary_key] is removed in 0.8.0",
-            "src/bin/deprecated_primary_key.rs:8:",
-        ],
-    );
+fn key_attributes_mix_with_column_options() {
+    assert_compiles_with("key_attributes", COMMON);
+    assert_compiles("key_attributes");
 }
 
 #[test]
@@ -376,7 +376,7 @@ fn text_key_length_has_the_smallest_limit_of_the_enabled_backends() {
         "postgres,mssql,mysql,migrations",
         &[
             "text keys are limited to 450 characters on SQL Server",
-            "src/bin/key_length_500.rs:6:",
+            "src/bin/key_length_500.rs:7:",
         ],
     );
 }
@@ -449,7 +449,7 @@ fn unique_is_refused_on_a_primary_key() {
         COMMON,
         &[
             "a primary key is already unique: remove `unique`",
-            "src/bin/unique_on_primary_key.rs:6:",
+            "src/bin/unique_on_primary_key.rs:7:",
         ],
     );
 }

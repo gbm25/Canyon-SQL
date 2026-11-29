@@ -3,7 +3,7 @@ use canyon_sql::macros::{CanyonMapper, canyon_entity};
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "a-b")]
 struct T {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
 }
 

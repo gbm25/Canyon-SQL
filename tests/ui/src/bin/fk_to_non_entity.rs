@@ -8,9 +8,9 @@ struct NotAnEntity {
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "t")]
 struct T {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
-    #[canyon_column(foreign_key(references = NotAnEntity::id))]
+    #[foreign_key(references = NotAnEntity::id)]
     other: i32,
 }
 

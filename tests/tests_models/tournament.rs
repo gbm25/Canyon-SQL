@@ -4,12 +4,12 @@ use canyon_sql::{date_time::NaiveDate, macros::*};
 #[derive(Debug, Clone, Fields, Crud, CanyonMapper, Eq, PartialEq)]
 #[canyon_entity]
 pub struct Tournament {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
     ext_id: i64,
     slug: String,
     start_date: NaiveDate,
     end_date: NaiveDate,
-    #[canyon_column(foreign_key(references = League::id))]
+    #[foreign_key(references = League::id)]
     league: i32,
 }

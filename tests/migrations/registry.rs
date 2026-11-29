@@ -218,67 +218,39 @@ fn paths_start_with_the_crate() {
     );
 }
 
-#[allow(dead_code, deprecated)]
-#[canyon_entity(table_name = "old_form")]
-struct OldForm {
-    #[primary_key]
-    id: i32,
-    #[foreign_key(references = League::id)]
-    league: i32,
-}
-
-#[allow(dead_code)]
-#[canyon_entity(table_name = "new_form")]
-struct NewForm {
-    #[canyon_column(primary_key)]
-    id: i32,
-    #[canyon_column(foreign_key(references = League::id))]
-    league: i32,
-}
-
-#[test]
-fn old_and_new_attributes_build_the_same_table() {
-    let mut old = OldForm::table().unwrap();
-    let new = NewForm::table().unwrap();
-    assert_eq!(old.entity.as_deref(), Some("OldForm"));
-    assert_eq!(old.name.to_string(), "old_form");
-    old.entity = new.entity.clone();
-    old.name = new.name.clone();
-    assert_eq!(old, new);
-}
-
 #[derive(CanyonMapper)]
 #[allow(dead_code)]
 #[canyon_entity(schema = "archive", table_name = "archived_rows")]
 struct Archived {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
 }
 
-/// Names that are Rust or SQL keywords, a composite key, and foreign keys to the entity
+/// Names that are Rust or SQL keywords, a hand-set key, and foreign keys to the entity
 /// itself (written both ways).
 #[allow(dead_code)]
 #[canyon_entity]
 struct EdgeNames {
-    #[canyon_column(primary_key(autoincremental = false))]
+    #[primary_key(autoincremental = false)]
     order: i32,
-    #[canyon_column(primary_key(autoincremental = false), length = 20)]
+    #[canyon_column(unique, length = 20)]
     r#type: String,
-    #[canyon_column(foreign_key(references = Self::order))]
+    #[foreign_key(references = Self::order)]
     parent: Option<i32>,
-    #[canyon_column(foreign_key(references = EdgeNames::r#type), length = 20)]
+    #[foreign_key(references = EdgeNames::r#type)]
+    #[canyon_column(length = 20)]
     kind: Option<String>,
     #[canyon_column(precision = 3)]
     at: canyon_sql::date_time::NaiveDateTime,
 }
 
 #[test]
-fn keywords_composite_keys_and_self_references() {
+fn keywords_hand_set_keys_and_self_references() {
     let expected = TableDef::builder("EdgeNames", "edge_names")
         .column("order", SqlType::Int, false)
         .primary_key(None)
         .column("type", SqlType::Text { max_len: Some(20) }, false)
-        .primary_key(None)
+        .unique()
         .column("parent", SqlType::Int, true)
         .foreign_key("edge_names", "order")
         .column("kind", SqlType::Text { max_len: Some(20) }, true)
@@ -288,7 +260,7 @@ fn keywords_composite_keys_and_self_references() {
         .unwrap();
     assert_eq!(EdgeNames::table().unwrap(), expected);
     let pk = expected.primary_key.unwrap();
-    assert_eq!(pk.columns.len(), 2);
+    assert_eq!(pk.columns.len(), 1);
     assert_eq!(pk.generated, None);
 }
 

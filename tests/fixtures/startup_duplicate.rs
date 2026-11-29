@@ -8,7 +8,7 @@ use canyon_sql::macros::{CanyonMapper, canyon_entity};
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "startup_teams")]
 struct Team {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
 }
 
@@ -18,7 +18,7 @@ mod other {
     #[derive(CanyonMapper)]
     #[canyon_entity(table_name = "startup_teams")]
     pub struct Team {
-        #[canyon_column(primary_key)]
+        #[primary_key]
         id: i32,
     }
 }

@@ -11,7 +11,7 @@ struct Team {
 #[canyon_entity(table_name = "players")]
 struct Player {
     id: i64,
-    #[canyon_column(foreign_key(references = crate::Team::external_id))]
+    #[foreign_key(references = crate::Team::external_id)]
     team_id: i64,
 }
 

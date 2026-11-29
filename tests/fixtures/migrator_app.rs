@@ -25,7 +25,7 @@ use canyon_sql::migrations::{self, MigrationError, resolve};
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "app_only")]
 struct AppOnly {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
     note: String,
 }
@@ -36,7 +36,7 @@ const APP: canyon_sql::Entities = canyon_sql::entities![AppOnly];
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "lib_entity")]
 struct AppClash {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
     other: String,
 }

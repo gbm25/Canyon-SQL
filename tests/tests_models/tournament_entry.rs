@@ -8,15 +8,15 @@ use canyon_sql::macros::*;
 #[derive(Debug, Clone, Fields, Crud, CanyonMapper, Eq, PartialEq)]
 #[canyon_entity(table_name = "tournament_entries")]
 pub struct TournamentEntry {
-    #[canyon_column(primary_key)]
+    #[primary_key]
     id: i32,
-    #[canyon_column(foreign_key(
+    #[foreign_key(
         references = crate::tests_models::tournament_details::TournamentDetails::external_id
-    ))]
+    )]
     details_id: i64,
-    #[canyon_column(foreign_key(
+    #[foreign_key(
         references = crate::tests_models::tournament_organizer::TournamentOrganizer::external_id
-    ))]
+    )]
     organizer_id: i64,
     label: String,
 }
