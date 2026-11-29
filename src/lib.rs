@@ -13,7 +13,85 @@ extern crate canyon_macros;
 #[cfg(feature = "migrations")]
 extern crate canyon_migrations;
 
-/// Reexported elements to the root of the public API
+/// Migrations: Canyon keeps the database tables in line with your entities.
+///
+/// They run when the program starts. Before the body of `main`, `#[canyon_sql::main]`
+/// compares the `#[canyon_entity]` structs of its crate with each datasource that has
+/// migrations enabled and `at_startup` (the default), and applies the difference:
+/// tables, columns, types, primary keys, foreign keys, `unique` columns and schemas.
+/// Renamed tables and columns are found without annotations.
+///
+/// - A change that could lose data (unless `allow_destructive = true`), or one Canyon
+///   can't decide on its own, stops the migrations before any change. The program
+///   prints the error and exits with code 1.
+/// - If a statement fails, PostgreSQL and SQL Server roll the whole run back. MySQL
+///   keeps the statements before it, and the next run continues from there.
+/// - Canyon keeps two tables of its own in each migrated database,
+///   `canyon_schema_snapshot` and `canyon_migration_history`. When the database and
+///   that snapshot are up to date, nothing is written.
+/// - Entities of other crates aren't migrated at startup; Canyon prints a warning that
+///   names them. If the crate of `main` has no `#[canyon_entity]` of its own, the
+///   migrations stop with an error and the program exits with code 1: set
+///   `at_startup = false` for that datasource.
+/// - `#[canyon_tokio_test]` doesn't run migrations.
+///
+/// The settings of each datasource are in `canyon.toml`, see
+/// [`MigrationsConfig`](::canyon_core::connection::datasources::MigrationsConfig):
+///
+/// ```toml
+/// [canyon_sql]
+///
+/// [[canyon_sql.datasources]]
+/// name = 'league_db'
+///
+/// [canyon_sql.datasources.auth]
+/// postgresql = { basic = { username = 'postgres', password = 'postgres' } }
+///
+/// [canyon_sql.datasources.properties]
+/// host = 'localhost'
+/// db_name = 'league'
+/// migrations = 'enabled'
+/// ```
+///
+/// With that, this program creates the `teams` and `players` tables, or changes them to
+/// match, when it starts:
+///
+/// ```no_run
+/// use canyon_sql::crud::Read;
+/// use canyon_sql::date_time::NaiveDateTime;
+/// use canyon_sql::macros::{CanyonMapper, Crud, Fields, canyon_entity};
+///
+/// #[derive(Debug, Fields, Crud, CanyonMapper)]
+/// #[canyon_entity(table_name = "teams")]
+/// pub struct Team {
+///     #[primary_key]
+///     id: i32,
+///     #[canyon_column(length = 100, unique)]
+///     name: String,
+///     #[canyon_column(precision = 3)]
+///     founded_at: Option<NaiveDateTime>,
+/// }
+///
+/// #[derive(Debug, Fields, Crud, CanyonMapper)]
+/// #[canyon_entity(table_name = "players")]
+/// pub struct Player {
+///     #[primary_key(autoincremental = false)]
+///     #[canyon_column(length = 20)]
+///     code: String,
+///     #[foreign_key(references = Team::id)]
+///     team_id: i32,
+///     #[canyon_column(precision = 3)]
+///     joined_at: NaiveDateTime,
+/// }
+///
+/// #[canyon_sql::main]
+/// fn main() {
+///     let teams = Team::find_all().await.unwrap();
+///     println!("{} teams", teams.len());
+/// }
+/// ```
+///
+/// The full guide is in the book: [The migrations](https://github.com/gbm25/canyon-book/blob/main/src/the_migrations.md).
 #[cfg(feature = "migrations")]
 pub mod migrations {
     // The new engine, no public API promise yet

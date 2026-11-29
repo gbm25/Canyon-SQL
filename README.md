@@ -114,11 +114,11 @@ Relationships start with the Rust field that stores the foreign key:
 team_id: i64,
 ```
 
-On a child model such as `Player`, this generates `player.find_team()` and `Player::find_all_by_team(&team)`, as well as `_with` variants. The annotation does not create a SQL foreign-key constraint; define that in your database schema. Custom physical table and schema names come from the related entity's metadata rather than another string in the foreign-key annotation.
+On a child model such as `Player`, this generates `player.find_team()` and `Player::find_all_by_team(&team)`, as well as `_with` variants. Without the `migrations` feature the annotation doesn't create a SQL foreign-key constraint; define it in your database schema. With migrations on, Canyon creates it. Custom physical table and schema names come from the related entity's metadata rather than another string in the foreign-key annotation.
+
+Canyon maps tables, and the ordinary CRUD path doesn't create or change them. With the `migrations` feature, `#[canyon_sql::main]` compares your entities with the database at startup and applies the difference (tables, columns, types, primary keys, foreign keys, `unique` columns and schemas) on PostgreSQL, SQL Server and MySQL. Anything that could lose data (unless you allow it with `allow_destructive`), or that Canyon can't decide on its own, stops the run before any change. The [book](https://github.com/gbm25/canyon-book/blob/main/src/the_migrations.md) explains how it works.
 
 ## ⚠️ What is still evolving
-
-Canyon maps tables; the ordinary CRUD path does not create or migrate them. The `migrations` Cargo feature exists but is **experimental and incomplete**. Do not rely on it for production schema changes.
 
 The public API is still evolving. Pin the crate version when stability matters, and consult the [changelog](CHANGELOG.md) when upgrading. The [integration tests](tests/) are also concrete examples of what the current code supports.
 
@@ -129,4 +129,4 @@ cargo fmt --all -- --check
 cargo test --workspace --lib --all-features
 ```
 
-The full integration suite needs PostgreSQL, MySQL, and SQL Server fixtures; its setup is described in the book. Contributions are welcome—start with [CONTRIBUTING.md](CONTRIBUTING.md).
+The full integration suite needs PostgreSQL, MySQL, and SQL Server fixtures; its setup is described in the [book](https://github.com/gbm25/canyon-book/blob/main/src/testing.md). Contributions are welcome—start with [CONTRIBUTING.md](CONTRIBUTING.md).

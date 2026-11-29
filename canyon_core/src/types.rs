@@ -88,6 +88,35 @@ impl SqlType {
 
 /// Maps a Rust type to the [`SqlType`] of its column.
 ///
+/// With the `migrations` feature every field of a `#[canyon_entity]` needs it (not one
+/// with `#[canyon_crud(maps_to = ...)]`). The types Canyon supports, and the column each
+/// backend creates for them:
+///
+/// | Rust | [`SqlType`] | PostgreSQL | SQL Server | MySQL |
+/// |---|---|---|---|---|
+/// | `bool` | `Bool` | `boolean` | `bit` | `tinyint(1)` |
+/// | `i16` | `SmallInt` | `smallint` | `smallint` | `smallint` |
+/// | `i32` | `Int` | `integer` | `int` | `int` |
+/// | `i64` | `BigInt` | `bigint` | `bigint` | `bigint` |
+/// | `String` | `Text` | `text` | `nvarchar(max)` | `longtext` |
+/// | `String` with `length = n` | `Text` | `varchar(n)` | `nvarchar(n)` | `varchar(n)` |
+/// | `NaiveDate` | `Date` | `date` | `date` | `date` |
+/// | `NaiveTime` | `Time` | `time(p)` | `time(p)` | `time(p)` |
+/// | `NaiveDateTime` | `Timestamp` | `timestamp(p)` | `datetime2(p)` | `datetime(p)` |
+///
+/// `Option<T>` is the column of `T` that accepts NULL. For `u8`, `u16` and `u32` use the
+/// next wider signed type; `u64` has no column type.
+///
+/// - Integers only match a column of their exact width: the PostgreSQL driver can't
+///   write and the SQL Server driver can't read an integer of another width. So an
+///   `i16` field needs a `smallint` column, not an `integer` one.
+/// - `p` is `precision`, 6 by default ([`SqlType::DEFAULT_PRECISION`]): PostgreSQL and
+///   MySQL store at most 6 fractional-second digits, SQL Server 7.
+/// - The limits are checked when the crate compiles, with the smallest one of the
+///   enabled backends: `length` up to 10485760 on PostgreSQL, 4000 on SQL Server and
+///   16383 on MySQL. A `String` primary key, foreign key or `unique` field needs
+///   `length` with SQL Server or MySQL, at most 450 on SQL Server and 768 on MySQL.
+///
 /// Not to be confused with [`crate::column::NativeColumnType`], the driver's type of a
 /// column in a result row.
 ///

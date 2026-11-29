@@ -99,6 +99,9 @@ impl EntityFieldAnnotation {
     }
 }
 
+/// The hint for a `#[primary_key]` Canyon can't read.
+const PRIMARY_KEY_FORMS: &str = "use `#[primary_key]` or `#[primary_key(autoincremental = false)]`";
+
 impl TryFrom<&&Attribute> for EntityFieldAnnotation {
     type Error = syn::Error;
 
@@ -112,14 +115,17 @@ impl TryFrom<&&Attribute> for EntityFieldAnnotation {
             attribute.parse_args_with(Punctuated::<MetaNameValue, Token![,]>::parse_terminated);
 
         match ident.to_string().as_str() {
-            "primary_key" => match &attribute.meta {
-                syn::Meta::Path(_) => Ok(Self::PrimaryKey(true)),
-                syn::Meta::List(_) => Self::parse_primary_key(args?),
-                syn::Meta::NameValue(value) => Err(syn::Error::new_spanned(
-                    value,
-                    "use `#[primary_key]` or `#[primary_key(autoincremental = false)]`",
-                )),
-            },
+            "primary_key" => {
+                match &attribute.meta {
+                    syn::Meta::Path(_) => Ok(Self::PrimaryKey(true)),
+                    syn::Meta::List(_) => Self::parse_primary_key(args.map_err(|e| {
+                        syn::Error::new(e.span(), format!("{e}: {PRIMARY_KEY_FORMS}"))
+                    })?),
+                    syn::Meta::NameValue(value) => {
+                        Err(syn::Error::new_spanned(value, PRIMARY_KEY_FORMS))
+                    }
+                }
+            }
             "foreign_key" => Self::parse_foreign_key(ident, args),
             _ => Err(syn::Error::new_spanned(
                 ident,
@@ -335,7 +341,7 @@ mod tests {
         for (field, message) in [
             (
                 parse_quote!(#[primary_key(false)] id: i32),
-                "expected identifier",
+                "expected identifier, found keyword `false`: use `#[primary_key]` or `#[primary_key(autoincremental = false)]`",
             ),
             (
                 parse_quote!(#[primary_key = false] id: i32),
@@ -343,7 +349,7 @@ mod tests {
             ),
             (
                 parse_quote!(#[primary_key(autoincremental)] id: i32),
-                "expected `=`",
+                "expected `=`: use `#[primary_key]` or `#[primary_key(autoincremental = false)]`",
             ),
             (
                 parse_quote!(#[primary_key(autoincremental = false, autoincremental = true)] id: i32),

@@ -1,3 +1,12 @@
+//! The migrations engine of Canyon-SQL.
+//!
+//! Use it through `canyon_sql` with the `migrations` feature: `#[canyon_sql::main]`
+//! migrates the database at startup. How it works for a user is in the docs of
+//! `canyon_sql::migrations` and in the book:
+//! [The migrations](https://github.com/gbm25/canyon-book/blob/main/src/the_migrations.md).
+//!
+//! The modules of this crate are hidden, they have no stable API.
+
 // No public API promise yet: everything is hidden until the API settles
 /// Plan and apply the migrations over every datasource with migrations enabled.
 #[doc(hidden)]

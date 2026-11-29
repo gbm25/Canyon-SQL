@@ -68,6 +68,18 @@ fn derive_operations_tokens(input: CompilerTokenStream, generator: DeriveGenerat
 /// `main` body. With the `migrations` feature, it then migrates the datasources
 /// with `at_startup` to the `#[canyon_entity]` structs of this crate. If either
 /// fails, it prints the error and exits with code 1.
+///
+/// The body can use `.await`:
+///
+/// ```ignore
+/// use canyon_sql::crud::Read;
+///
+/// #[canyon_sql::main]
+/// fn main() {
+///     let teams = Team::find_all().await.unwrap();
+///     println!("{} teams", teams.len());
+/// }
+/// ```
 #[proc_macro_attribute]
 pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerTokenStream {
     let function = parse_macro_input!(input as FunctionParser);
@@ -129,8 +141,77 @@ pub fn canyon_tokio_test(
         .into()
 }
 
-/// Registers the table metadata and runtime field information required by
-/// Canyon.
+/// Maps a struct to a database table.
+///
+/// Arguments, each at most once:
+///
+/// - `table_name = "..."`: the table. Default: the struct name in snake case
+///   (`TeamPlayer` → `team_player`).
+/// - `schema = "..."`: the schema. Default: the database's default schema. On MySQL a
+///   schema is a database: the migrations create it with `CREATE DATABASE`.
+///
+/// Field attributes:
+///
+/// - `#[primary_key]`: the field that identifies a row, one per entity. The database
+///   generates the key (autoincrement) and `insert` writes it back to the struct. If
+///   the application sets the key, use `#[primary_key(autoincremental = false)]`.
+/// - `#[foreign_key(references = Entity::field)]`: the field points to a row of
+///   another entity. For a `Player` with `#[foreign_key(references = Team::id)]`,
+///   `Read` gives `player.find_team()` and `Player::find_all_by_team(&team)`.
+/// - `#[canyon_column(...)]`, for the migrations:
+///   - `length = n`: the maximum length of a `String` column.
+///   - `precision = p`: fractional-second digits of a `NaiveTime` or `NaiveDateTime`
+///     column, 6 by default.
+///   - `unique`: a UNIQUE constraint on this one column. Not on an `Option` field or
+///     the primary key.
+///
+/// A field can have a key attribute and `#[canyon_column]` together. Put the derives
+/// before `#[canyon_entity]`: the other order is an error when a field has one of these
+/// attributes.
+///
+/// With the `migrations` feature:
+///
+/// - Every `#[canyon_entity]` is a table to migrate. A struct without it isn't, and
+///   neither is one with `#[canyon_crud(maps_to = ...)]`.
+///   `#[canyon_sql::main]` migrates the entities of its own crate.
+/// - Each field type needs `ColumnType` (`canyon_sql::core::ColumnType`): `bool`,
+///   `i16`, `i32`, `i64`, `String`, `NaiveDate`, `NaiveTime`, `NaiveDateTime` and
+///   `Option` of them.
+/// - An autoincrement primary key must be an integer, and a primary key can't be
+///   `Option`.
+/// - A foreign key creates the constraint in the database. It must reference the
+///   other entity's primary key, a field with `unique`, or a column with a UNIQUE
+///   constraint in the database. The other struct must be a `#[canyon_entity]`.
+/// - With SQL Server or MySQL enabled, a `String` primary key, foreign key or `unique`
+///   field needs `length`: at most 450 with SQL Server and 768 with MySQL.
+/// - `table_name` and `schema` must be valid identifiers, and a generic struct needs
+///   `#[canyon_crud(maps_to = ...)]`.
+///
+/// ```ignore
+/// use canyon_sql::date_time::NaiveDateTime;
+/// use canyon_sql::macros::{CanyonMapper, Crud, Fields, canyon_entity};
+///
+/// #[derive(Debug, Fields, Crud, CanyonMapper)]
+/// #[canyon_entity(table_name = "teams")]
+/// pub struct Team {
+///     #[primary_key]
+///     id: i32,
+///     #[canyon_column(length = 100, unique)]
+///     name: String,
+/// }
+///
+/// #[derive(Debug, Fields, Crud, CanyonMapper)]
+/// #[canyon_entity(table_name = "players")]
+/// pub struct Player {
+///     #[primary_key(autoincremental = false)]
+///     #[canyon_column(length = 20)]
+///     code: String,
+///     #[foreign_key(references = Team::id)]
+///     team_id: i32,
+///     #[canyon_column(precision = 3)]
+///     joined_at: NaiveDateTime,
+/// }
+/// ```
 #[proc_macro_attribute]
 pub fn canyon_entity(meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerTokenStream {
     let attributes = parse_macro_input!(

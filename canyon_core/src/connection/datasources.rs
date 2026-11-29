@@ -136,7 +136,7 @@ impl DatasourceConfig {
         self.auth.get_db_type()
     }
 
-    /// Reports whether experimental migrations are enabled for this datasource.
+    /// Reports whether migrations are enabled for this datasource.
     pub fn has_migrations_enabled(&self) -> bool {
         self.properties
             .migrations
@@ -269,7 +269,8 @@ pub struct DatasourceProperties {
     pub port: Option<u16>,
     /// Database name used by this datasource.
     pub db_name: String,
-    /// Experimental migration setting for this datasource.
+    /// Migrations for this datasource: `'enabled'`, `'disabled'` or a [`MigrationsConfig`]
+    /// table. Missing means disabled.
     pub migrations: Option<Migrations>,
     /// Connection-pool limits. Missing settings use [`PoolConfig::default`].
     #[serde(default)]
@@ -447,22 +448,40 @@ pub enum MigrationsSwitch {
     Disabled,
 }
 
-/// Migration settings of one datasource.
+/// Migration settings of one datasource, the `migrations` table of its properties in
+/// `canyon.toml`. Only `enabled` is required; an unknown key is an error.
+/// `migrations = 'enabled'` is the same as `enabled = true` with every other key at its
+/// default.
+///
+/// ```toml
+/// [canyon_sql.datasources.properties.migrations]
+/// enabled = true
+/// at_startup = true
+/// allow_destructive = false
+/// rebuild_confirm_rows = 100000
+/// lock_timeout_secs = 60
+/// ```
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct MigrationsConfig {
     /// Whether migrations run for this datasource.
     pub enabled: bool,
-    /// Whether migrations run when the application starts.
+    /// Whether `#[canyon_sql::main]` migrates this datasource when the application
+    /// starts. Default `true`.
     #[serde(default = "default_at_startup")]
     pub at_startup: bool,
-    /// Whether destructive operations apply without asking.
+    /// Whether changes that can lose data (dropping a column or a primary key, a type
+    /// change that can't keep every value) apply. Default `false`: they stop the
+    /// migrations before any change.
     #[serde(default)]
     pub allow_destructive: bool,
-    /// Table rebuilds over this many rows need confirmation.
+    /// SQL Server rebuilds a table to turn autoincrement (identity) on or off on a column.
+    /// Over this many rows the migrations stop before any change; raise it to let the
+    /// rebuild run. Default `100000`.
     #[serde(default = "default_rebuild_confirm_rows")]
     pub rebuild_confirm_rows: u64,
-    /// Seconds to wait for the migrations lock.
+    /// Seconds to wait while another instance holds the migrations lock of the same
+    /// database. Default `60`.
     #[serde(default = "default_lock_timeout_secs")]
     pub lock_timeout_secs: u64,
 }
