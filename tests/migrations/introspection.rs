@@ -2,9 +2,13 @@
 
 use crate::support::per_backend;
 use crate::support::test_db::TestDb;
-use canyon_migrations::dialect::{DdlDialect, LowerError};
+use canyon_migrations::dialect::DdlDialect;
+#[cfg(any(feature = "mssql", feature = "mysql"))]
+use canyon_migrations::dialect::LowerError;
 use canyon_migrations::introspect::{Catalog, introspect};
-use canyon_migrations::model::{ColumnDef, ColumnDefault, Generated, Ident, Logical};
+#[cfg(feature = "mysql")]
+use canyon_migrations::model::ColumnDefault;
+use canyon_migrations::model::{ColumnDef, Generated, Ident, Logical};
 use canyon_migrations::model::{QualifiedName, SchemaModel, TableDef};
 use canyon_migrations::op::{Ctx, Op, Param, Statement};
 use canyon_sql::CanyonResult;
@@ -119,12 +123,12 @@ async fn reads_the_fixture(datasource: &str) -> CanyonResult<()> {
 
     let m = &catalog.model;
     let names: Vec<_> = m.tables.keys().map(ToString::to_string).collect();
-    let mut expected = vec!["child", "comp", "league"];
-    #[cfg(feature = "postgres")]
-    if matches!(db_type, DatabaseType::PostgreSql) {
-        expected.push("part");
-    }
-    let _ = db_type;
+    let expected = match db_type {
+        #[cfg(feature = "postgres")]
+        DatabaseType::PostgreSql => vec!["child", "comp", "league", "part"],
+        #[cfg(any(feature = "mssql", feature = "mysql"))]
+        _ => vec!["child", "comp", "league"],
+    };
     assert_eq!(names, expected, "canyon tables and partitions are left out");
     assert!(catalog.existing_schemas.is_empty());
 
@@ -428,11 +432,14 @@ async fn restating_keeps_column_extras(datasource: &str) -> CanyonResult<()> {
             "a generation expression isn't a default"
         );
 
-        let rewrite_g = Op::SetNotNull {
-            table: t.clone(),
-            column: ident("g"),
-        };
-        let ctx = ctx(&before);
+        #[cfg(any(feature = "mssql", feature = "mysql"))]
+        let (rewrite_g, ctx) = (
+            Op::SetNotNull {
+                table: t.clone(),
+                column: ident("g"),
+            },
+            ctx(&before),
+        );
         #[allow(unused_imports)]
         use canyon_sql::query::querybuilder::syntax::dialect::*;
         match db.db_type() {

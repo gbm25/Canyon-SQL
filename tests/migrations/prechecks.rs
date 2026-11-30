@@ -353,6 +353,7 @@ pub(crate) async fn prechecks_edge_cases(datasource: &str) -> CanyonResult<()> {
         let trimmed = match db.db_type() {
             #[cfg(feature = "mysql")]
             DatabaseType::MySQL => 1,
+            #[cfg(any(feature = "postgres", feature = "mssql"))]
             _ => 0,
         };
         assert_eq!(ask(longer(5)).await?, trimmed, "'abc   ' into 5");

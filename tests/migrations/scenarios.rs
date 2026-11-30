@@ -244,6 +244,7 @@ pub(crate) async fn num(db: &TestDb, expr: &str, from: &str) -> CanyonResult<i64
     let ty = match db.db_type() {
         #[cfg(feature = "mysql")]
         DatabaseType::MySQL => "SIGNED",
+        #[cfg(any(feature = "postgres", feature = "mssql"))]
         _ => "BIGINT",
     };
     db.conn()

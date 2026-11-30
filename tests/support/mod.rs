@@ -31,6 +31,7 @@ pub(crate) use per_backend;
 
 /// A test per backend: `$body(&TestDb)` in its own database (`TestDb::with`), named
 /// `$name` (the test database's tag too).
+#[cfg(feature = "migrations")]
 macro_rules! db_test {
     ($name:ident, $body:expr) => {
         pub(crate) async fn $name(datasource: &str) -> canyon_sql::CanyonResult<()> {
@@ -39,11 +40,13 @@ macro_rules! db_test {
         crate::support::per_backend!($name, super::$name);
     };
 }
+#[cfg(feature = "migrations")]
 #[allow(unused_imports)]
 pub(crate) use db_test;
 
 /// One test on one backend (`$feature`, `$datasource`): `$body(&TestDb)` in its own
 /// database. The test is `<$name>::only`.
+#[cfg(feature = "migrations")]
 macro_rules! db_test_on {
     ($name:ident, $feature:literal, $datasource:path, $body:expr) => {
         #[cfg(feature = $feature)]
@@ -59,6 +62,7 @@ macro_rules! db_test_on {
         }
     };
 }
+#[cfg(feature = "migrations")]
 #[allow(unused_imports)]
 pub(crate) use db_test_on;
 

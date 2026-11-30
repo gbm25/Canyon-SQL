@@ -227,6 +227,7 @@ pub(crate) async fn legacy_rows_are_read_when_the_table_exists(
             // The old engine never made this table there
             #[cfg(feature = "mysql")]
             DatabaseType::MySQL => assert!(legacy.is_empty()),
+            #[cfg(any(feature = "postgres", feature = "mssql"))]
             _ => {
                 let pairs: Vec<_> = legacy
                     .iter()

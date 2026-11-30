@@ -1,6 +1,7 @@
 //! The runner for one datasource on real databases: plan, apply, history, snapshot, lock.
 
 use super::introspection::{apply as run_op, read};
+use super::scenarios::num;
 use crate::support::test_db::TestDb;
 use crate::support::{is_mysql, per_backend};
 use canyon_migrations::dialect::DdlDialect;
@@ -262,13 +263,7 @@ pub(crate) async fn conflicts_write_nothing(datasource: &str) -> CanyonResult<()
             .find(|c| c.name == id("league"))
             .expect("the new column");
         assert!(!league.nullable);
-        let sql = match db.db_type() {
-            #[cfg(feature = "mysql")]
-            DatabaseType::MySQL => "SELECT CAST(league AS SIGNED) FROM player",
-            _ => "SELECT CAST(league AS BIGINT) FROM player",
-        };
-        let filled: i64 = db.conn().query_one_for(sql, &[]).await?;
-        assert_eq!(filled, 7);
+        assert_eq!(num(db, "league", "player").await?, 7);
         Ok(())
     })
     .await
@@ -323,14 +318,8 @@ pub(crate) async fn nulls_filled_under_a_new_key_must_exist(datasource: &str) ->
         let model = read(db, &[]).await.model;
         let player = model.table(&q("player")).expect("player");
         assert_eq!(player.foreign_keys.len(), 1);
-        let cast = match db.db_type() {
-            #[cfg(feature = "mysql")]
-            DatabaseType::MySQL => "SIGNED",
-            _ => "BIGINT",
-        };
         for (row, want) in [(1, 1i64), (2, 7)] {
-            let sql = format!("SELECT CAST(league AS {cast}) FROM player WHERE id = {row}");
-            let got: i64 = db.conn().query_one_for(&sql, &[]).await?;
+            let got = num(db, "league", &format!("player WHERE id = {row}")).await?;
             assert_eq!(got, want, "player {row}");
         }
         Ok(())
