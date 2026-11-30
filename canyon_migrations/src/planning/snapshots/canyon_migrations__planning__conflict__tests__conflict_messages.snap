@@ -45,7 +45,7 @@ Migrations for datasource `postgres_docker` stopped: 46 conflicts, nothing was a
      Write it as `dbo`, or leave `schema` out.
 
   16. table `player` may have been renamed: `gamer` or `athlete` could be its new name.
-     Run `migrate` to choose.
+     Run `migrate` to choose, or do it in two runs.
 
   17. player: column `age` (integer) was removed and `birth_date` (date) was added.
      Is it a rename? Run `migrate` to choose, or do it in two steps.

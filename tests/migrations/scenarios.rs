@@ -72,6 +72,20 @@ impl Scenario {
         f(&mut self.settings);
         self
     }
+
+    /// The user's answer for the table `old`: `Some(new name)`, or `None` ("not a rename").
+    fn answer_table(mut self, old: &str, new: Option<&str>) -> Self {
+        let (destructive, rows) = (
+            self.settings.allow_destructive,
+            self.settings.rebuild_confirm_rows,
+        );
+        (self
+            .decisions
+            .get_or_insert_with(|| Decisions::from_config(destructive, rows)))
+        .table_renames
+        .insert(q(old), new.map(q));
+        self
+    }
 }
 
 fn applies(ops: &[&'static str]) -> Expect {
@@ -663,6 +677,75 @@ scenario!(same_struct_name_in_two_modules, || Scenario::new(
     ),
 )
 .rows("billing_account", two_players()));
+
+// A table loses its struct while a new entity table appears that shares a column besides
+// the key, too few to tell: the migrations stop and ask
+fn wide_player() -> TableDef {
+    player(vec![
+        col("id", INT).pk(),
+        col("name", text(100)),
+        col("a", INT).null(),
+        col("b", INT).null(),
+        col("c", INT).null(),
+    ])
+}
+
+fn gamer() -> TableDef {
+    table("app::Gamer", "gamer", id_name())
+}
+
+scenario!(lost_struct_and_new_table_is_asked, || Scenario::new(
+    vec![wide_player()],
+    vec![gamer()],
+    conflicts(&["AmbiguousTableRename"]),
+)
+.rows("player", two_players()));
+
+scenario!(lost_struct_answered_as_a_rename, || Scenario::new(
+    vec![wide_player()],
+    vec![gamer()],
+    applies_then(
+        &[
+            "rename table player to gamer",
+            "drop column gamer.a",
+            "drop column gamer.b",
+            "drop column gamer.c"
+        ],
+        |db, _| kept_names(db, "gamer", "name")
+    ),
+)
+.rows("player", two_players())
+.settings(|s| s.allow_destructive = true)
+.answer_table("player", Some("gamer")));
+
+scenario!(lost_struct_answered_not_a_rename, || Scenario::new(
+    vec![wide_player()],
+    vec![gamer()],
+    applies_then(&["create table gamer"], |db, _| {
+        Box::pin(async move {
+            assert_eq!(count(db, "gamer").await?, 0);
+            kept_names(db, "player", "name").await
+        })
+    }),
+)
+.rows("player", two_players())
+.answer_table("player", None));
+
+// Removing an entity and adding one that shares no column with it besides the key just works
+scenario!(lost_struct_and_an_unrelated_table_just_works, || {
+    Scenario::new(
+        vec![wide_player()],
+        vec![table(
+            "app::Team",
+            "team",
+            vec![col("id", INT).pk(), col("city", text(100))],
+        )],
+        applies_then(&["create table team"], |db, _| {
+            kept_names(db, "player", "name")
+        }),
+    )
+    .rows("player", two_players())
+});
 
 // ---- 12-17: column types and nullability
 

@@ -395,7 +395,7 @@ impl fmt::Display for Conflict {
                 let list: Vec<String> = candidates.iter().map(|c| format!("`{c}`")).collect();
                 write!(
                     f,
-                    "table `{old}` may have been renamed: {} could be its new name.\n     Run `migrate` to choose.",
+                    "table `{old}` may have been renamed: {} could be its new name.\n     Run `migrate` to choose, or do it in two runs.",
                     list.join(" or ")
                 )
             }

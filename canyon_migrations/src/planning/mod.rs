@@ -110,7 +110,7 @@ pub fn prepare<D: DdlDialect>(
             return stop(vec![Conflict::Internal(detail)], decisions);
         }
     };
-    let (renames, from_renames) = resolve(previous.model(), &desired, &decisions);
+    let (renames, from_renames) = resolve(previous.model(), &desired, actual, &decisions);
     let mut diff = diff(&desired, actual, &previous, &renames, &decisions);
     // Against the tables as this run's moves and renames leave them: a renamed target
     // keeps its UNIQUEs
