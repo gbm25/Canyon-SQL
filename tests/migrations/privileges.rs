@@ -3,9 +3,12 @@
 //! makes its logins (and roles) with [`as_login`], which drops them after, also when
 //! the test fails.
 
+#[cfg(feature = "mysql")]
 use super::engine::texts;
 use super::introspection::read;
 use super::runner::{id, q};
+#[cfg(feature = "mysql")]
+use super::uniques::run_failing_on;
 use super::uniques::{
     Backend, T0, applies_on, backend, canyon_rows, decisions, exec, other_schema, owned, plan_on,
     refused, refuses_on, run_on, shown, t0,
@@ -14,6 +17,8 @@ use crate::support::test_db::{
     TestDb, db_name, is_mysql_test_user, is_safe_name, now_secs, random_suffix,
 };
 use crate::support::{db_test, db_test_on};
+#[cfg(feature = "mysql")]
+use canyon_migrations::error::Restore;
 use canyon_migrations::planning::{Conflict, NotRestorable};
 use canyon_sql::CanyonResult;
 use canyon_sql::connection::{DatabaseConnector, DbConnection};
@@ -341,21 +346,37 @@ db_test!(an_fk_the_login_cant_see_with_a_unique_left, async |db| {
 });
 
 // Without the UNIQUE, the key of `s1.t1` needs t0's primary key. PostgreSQL sees it and
-// the plan stops; SQL Server and MySQL don't, and the run fails on the primary key
+// the plan stops. MySQL hides it from the privilege views, but `INNODB_FOREIGN` shows it
+// to a login with PROCESS: the plan stops too. SQL Server doesn't show it, and the run
+// fails on the primary key and rolls back
 db_test!(an_fk_the_login_cant_see_on_the_key_that_goes, async |db| {
     let s1 = fk_from_s1(db, false).await?;
     let t1 = format!("{s1}.t1");
     let d = decisions(true);
     let before = read(db, &[]).await;
     let rows_before = canyon_rows(db, &before).await?;
-    as_login(db, &Grants::own_database_only(db), async |conn| {
-        if backend(db) == Backend::Pg {
-            let referenced = Conflict::KeyReferenced {
-                table: q("t0"),
-                columns: vec![id("id_old")],
-                referenced_by: q(&t1),
-            };
-            return refuses_on(conn, db, &[t0(true)], &d, &[referenced]).await;
+    let grants = match backend(db) {
+        #[cfg(feature = "mysql")]
+        Backend::Mysql => {
+            Grants::own_database_only(db).and(|u| format!("GRANT PROCESS ON *.* TO '{u}'@'%'"))
+        }
+        _ => Grants::own_database_only(db),
+    };
+    as_login(db, &grants, async |conn| {
+        match backend(db) {
+            Backend::Pg => {
+                let referenced = Conflict::KeyReferenced {
+                    table: q("t0"),
+                    columns: vec![id("id_old")],
+                    referenced_by: q(&t1),
+                };
+                return refuses_on(conn, db, &[t0(true)], &d, &[referenced]).await;
+            }
+            Backend::Mysql => {
+                let hidden = hidden_key(&t1, "t0", "id_old");
+                return refuses_on(conn, db, &[t0(true)], &d, &[hidden]).await;
+            }
+            Backend::Mssql => {}
         }
         let planned = plan_on(conn, db, &[t0(true)], &d).await?;
         let want = [
@@ -380,60 +401,34 @@ db_test!(an_fk_the_login_cant_see_on_the_key_that_goes, async |db| {
         else {
             panic!("not an apply error: {err}");
         };
+        // 3725: the constraint is referenced. Everything is rolled back
         assert_eq!(op, "drop primary key of t0");
-        match backend(db) {
-            // 3725: the constraint is referenced. Everything is rolled back
-            Backend::Mssql => {
-                assert!(has_code(&err, 3725), "{err}");
-                assert!(*transactional && *rolled_back, "{err}");
-            }
-            // 1553: the index is needed in a foreign key
-            Backend::Mysql => {
-                assert!(has_code(&err, 1553), "{err}");
-                assert!(!transactional, "{err}");
-            }
-            Backend::Pg => unreachable!("PostgreSQL stops at the plan"),
-        }
+        assert!(has_code(&err, 3725), "{err}");
+        assert!(*transactional && *rolled_back, "{err}");
         Ok(())
     })
     .await?;
     let after = read(db, &[]).await;
-    if backend(db) == Backend::Mysql {
-        // Today's behaviour, roadmap P17: MySQL can't undo DDL, so what ran before the
-        // failure stays. Here that's `t0.id` and Canyon's own tables; no key was dropped,
-        // since Canyon saw none. A fix for P17 that stops before running changes this
-        let t0_now = after.model.table(&q("t0")).expect("t0");
-        assert!(t0_now.column("id").is_some(), "t0.id stays added");
-        let pk = t0_now.primary_key.as_ref().map(|k| k.columns.clone());
-        assert_eq!(pk, Some(vec![id("id_old")]), "the primary key didn't move");
-        assert_eq!(
-            after.canyon_tables,
-            ["canyon_migration_history", "canyon_schema_snapshot"]
-        );
-        let history = texts(
-            db,
-            "SELECT CONCAT(op, ': ', status) FROM canyon_migration_history ORDER BY id",
-        )
-        .await?;
-        let ran = [
-            "create table canyon_schema_snapshot: ok",
-            "create table canyon_migration_history: ok",
-            "add column t0.id (bigint): ok",
-            "drop primary key of t0: failed",
-        ];
-        let ran: Vec<Option<String>> = ran.iter().map(|r| Some((*r).to_owned())).collect();
-        assert_eq!(history, ran, "the history says what ran");
-    } else {
-        assert_eq!(after.model, before.model, "nothing applied");
-        assert_eq!(
-            after.canyon_tables, before.canyon_tables,
-            "no Canyon tables"
-        );
-        assert_eq!(canyon_rows(db, &after).await?, rows_before, "no rows");
-    }
+    assert_eq!(after.model, before.model, "nothing applied");
+    assert_eq!(
+        after.canyon_tables, before.canyon_tables,
+        "no Canyon tables"
+    );
+    assert_eq!(canyon_rows(db, &after).await?, rows_before, "no rows");
     assert_eq!(fk_names(db, &t1).await, ["t1_r_fkey"], "the key is there");
     key_holds(db, &t1).await
 });
+
+/// The conflict for the key `t1_r_fkey` of `t1` (the login can't see it) on `column` of
+/// `table`.
+fn hidden_key(t1: &str, table: &str, column: &str) -> Conflict {
+    Conflict::HiddenForeignKey {
+        table: q(table),
+        columns: vec![id(column)],
+        name: id("t1_r_fkey"),
+        referenced_by: q(t1),
+    }
+}
 
 // ---- a foreign key on a table the login sees but may not alter
 
@@ -591,6 +586,308 @@ db_test_on!(
                 Ok(())
             })
             .await?;
+        }
+        Ok(())
+    }
+);
+
+// ---- MySQL: a run that breaks a key the login can't see (roadmap P17)
+
+/// `t0 (id_old BIGINT PK, c0)` and `t2 (id PK, r BIGINT → t0 (id_old))`: `id_old` and
+/// `r` change from `INT`, so the plan cycles `t2`'s key around the type change.
+#[cfg(feature = "mysql")]
+fn wider_keys() -> [canyon_migrations::model::TableDef; 2] {
+    use canyon_migrations::model::TableDef;
+    use canyon_sql::core::SqlType::{BigInt, Int};
+    let t0 = TableDef::builder("T0", "t0")
+        .column("id_old", BigInt, false)
+        .primary_key(None)
+        .column("c0", Int, true)
+        .build()
+        .unwrap();
+    let t2 = TableDef::builder("T2", "t2")
+        .column("id", Int, false)
+        .primary_key(None)
+        .column("r", BigInt, true)
+        .foreign_key("t0", "id_old")
+        .build()
+        .unwrap();
+    [t0, t2]
+}
+
+// `s1.t1`'s key to `t0.id_old` is hidden, and `id_old` changes type. A login that can
+// read `INNODB_FOREIGN` (any on 8.0.16, with PROCESS on newer) stops at the plan.
+// Without it, the run fails halfway at the type change (3780) after it dropped `t2`'s
+// key: Canyon adds that key back before it returns the error
+db_test_on!(
+    mysql_a_type_change_under_a_hidden_fk,
+    "mysql",
+    crate::constants::MYSQL_DS,
+    async |db| {
+        let s1 = fk_from_s1(db, false).await?;
+        let t1 = format!("{s1}.t1");
+        exec(
+            db,
+            &["CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, r INT NULL, \
+               CONSTRAINT t2_r_fkey FOREIGN KEY (r) REFERENCES t0 (id_old))"],
+        )
+        .await?;
+        let desired = wider_keys();
+        let d = decisions(true);
+        let version = mysql_version(db).await?;
+        let with =
+            Grants::own_database_only(db).and(|u| format!("GRANT PROCESS ON *.* TO '{u}'@'%'"));
+        as_login(db, &with, async |conn| {
+            let hidden = hidden_key(&t1, "t0", "id_old");
+            refuses_on(conn, db, &desired, &d, &[hidden]).await
+        })
+        .await?;
+        let before = read(db, &[]).await;
+        as_login(db, &Grants::own_database_only(db), async |conn| {
+            if version <= NO_PROCESS_UP_TO {
+                let hidden = hidden_key(&t1, "t0", "id_old");
+                return refuses_on(conn, db, &desired, &d, &[hidden]).await;
+            }
+            let planned = plan_on(conn, db, &desired, &d).await?;
+            let want = [
+                "1 drop foreign key t2_r_fkey of t2",
+                "7 change type of t0.id_old to bigint",
+                "7 change type of t2.r to bigint",
+                "11 add foreign key t2 (r) to t0",
+            ];
+            assert_eq!(
+                planned.map(|ops| shown(&ops)),
+                Ok(owned(&want)),
+                "planned ops"
+            );
+            let err = run_on(conn, &desired, &d)
+                .await
+                .expect_err("the hidden key keeps the type");
+            let MigrationError::Apply {
+                op,
+                transactional,
+                restore,
+                ..
+            } = &err
+            else {
+                panic!("not an apply error: {err}");
+            };
+            assert_eq!(op, "change type of t0.id_old to bigint");
+            assert!(has_code(&err, 3780), "{err}");
+            assert!(!transactional, "{err}");
+            assert_eq!(
+                keys_back(restore),
+                (owned(&["t2.t2_r_fkey"]), vec![]),
+                "{err}"
+            );
+            assert!(err.to_string().contains("Canyon added back"), "{err}");
+            Ok(())
+        })
+        .await?;
+        if version <= NO_PROCESS_UP_TO {
+            return Ok(());
+        }
+        // The key is back, the rest of the plan didn't run
+        let after = read(db, &[]).await;
+        assert_eq!(fk_names(db, "t2").await, ["t2_r_fkey"], "t2's key is back");
+        assert_eq!(after.model, before.model, "the database is as before");
+        let history = texts(
+            db,
+            "SELECT CONCAT(op, ': ', status) FROM canyon_migration_history ORDER BY id",
+        )
+        .await?;
+        let ran = [
+            "create table canyon_schema_snapshot: ok",
+            "create table canyon_migration_history: ok",
+            "drop foreign key t2_r_fkey of t2: ok",
+            "change type of t0.id_old to bigint: failed",
+            "add back foreign key t2_r_fkey of t2 (the run failed): ok",
+        ];
+        let ran: Vec<Option<String>> = ran.iter().map(|r| Some((*r).to_owned())).collect();
+        assert_eq!(history, ran, "the history says what ran");
+        assert_eq!(
+            fk_names(db, &t1).await,
+            ["t1_r_fkey"],
+            "the hidden key is there"
+        );
+        Ok(())
+    }
+);
+
+// Any MySQL: a run that fails (on purpose) after it dropped `t2`'s key adds it back, and
+// the next run plans the same and applies
+db_test_on!(
+    mysql_a_failed_run_adds_back_the_keys_it_dropped,
+    "mysql",
+    crate::constants::MYSQL_DS,
+    async |db| {
+        exec(
+            db,
+            &[
+                T0,
+                "CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, r INT NULL, \
+                 CONSTRAINT t2_r_fkey FOREIGN KEY (r) REFERENCES t0 (id_old))",
+            ],
+        )
+        .await?;
+        let desired = wider_keys();
+        let d = decisions(true);
+        let want = [
+            "1 drop foreign key t2_r_fkey of t2",
+            "7 change type of t0.id_old to bigint",
+            "7 change type of t2.r to bigint",
+            "11 add foreign key t2 (r) to t0",
+        ];
+        let planned = plan_on(db.conn(), db, &desired, &d).await?;
+        assert_eq!(
+            planned.map(|ops| shown(&ops)),
+            Ok(owned(&want)),
+            "planned ops"
+        );
+        let before = read(db, &[]).await;
+        // Canyon's two tables, then the drop
+        let err = run_failing_on(db.conn(), &desired, &d, 3)
+            .await
+            .expect_err("a forced failure");
+        let MigrationError::Apply { restore, .. } = &err else {
+            panic!("not an apply error: {err}");
+        };
+        assert_eq!(
+            keys_back(restore),
+            (owned(&["t2.t2_r_fkey"]), vec![]),
+            "{err}"
+        );
+        assert_eq!(read(db, &[]).await.model, before.model, "as before");
+        let history = texts(
+            db,
+            "SELECT CONCAT(op, ': ', status) FROM canyon_migration_history ORDER BY id",
+        )
+        .await?;
+        let ran = [
+            "create table canyon_schema_snapshot: ok",
+            "create table canyon_migration_history: ok",
+            "drop foreign key t2_r_fkey of t2: ok",
+            "forced failure: failed",
+            "add back foreign key t2_r_fkey of t2 (the run failed): ok",
+        ];
+        let ran: Vec<Option<String>> = ran.iter().map(|r| Some((*r).to_owned())).collect();
+        assert_eq!(history, ran, "the history says what ran");
+        applies_on(db.conn(), db, &desired, &d, &want).await?;
+        assert_eq!(fk_names(db, "t2").await, ["t2_r_fkey"], "same name");
+        Ok(())
+    }
+);
+
+/// `table.name` of the keys a failed run added back, and of the ones it couldn't.
+#[cfg(feature = "mysql")]
+fn keys_back(restore: &Option<Box<Restore>>) -> (Vec<String>, Vec<String>) {
+    let Some(r) = restore else {
+        return (Vec::new(), Vec::new());
+    };
+    let names = |list: &[canyon_migrations::error::ForeignKeyBack]| {
+        (list.iter())
+            .map(|k| format!("{}.{}", k.table, k.name))
+            .collect()
+    };
+    (names(&r.restored), names(&r.not_restored))
+}
+
+// The forced failure comes after `t0.id_old` became BIGINT and before `t2.r` did: `t2`'s
+// key can't come back (3780). It's listed, and since `t2` has an entity, the next run
+// changes `t2.r` and adds the key
+db_test_on!(
+    mysql_a_key_that_cant_come_back_is_listed,
+    "mysql",
+    crate::constants::MYSQL_DS,
+    async |db| {
+        exec(
+            db,
+            &[
+                T0,
+                "CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, r INT NULL, \
+                 CONSTRAINT t2_r_fkey FOREIGN KEY (r) REFERENCES t0 (id_old))",
+            ],
+        )
+        .await?;
+        let desired = wider_keys();
+        let d = decisions(true);
+        // Canyon's two tables, the drop, `t0.id_old`
+        let err = run_failing_on(db.conn(), &desired, &d, 4)
+            .await
+            .expect_err("a forced failure");
+        let MigrationError::Apply { restore, .. } = &err else {
+            panic!("not an apply error: {err}");
+        };
+        assert_eq!(
+            keys_back(restore),
+            (vec![], owned(&["t2.t2_r_fkey"])),
+            "{err}"
+        );
+        let not = &restore.as_ref().expect("keys").not_restored[0];
+        assert!(not.next_run, "{err}");
+        assert!(
+            not.statements[0].contains("ADD CONSTRAINT `t2_r_fkey`"),
+            "{err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("`t2_r_fkey` of `t2`: the next run adds it back"),
+            "{err}"
+        );
+        assert_eq!(
+            fk_names(db, "t2").await,
+            Vec::<String>::new(),
+            "still dropped"
+        );
+        let history = texts(
+            db,
+            "SELECT CONCAT(op, ': ', status) FROM canyon_migration_history ORDER BY id",
+        )
+        .await?;
+        let last = history.last().cloned().flatten();
+        assert_eq!(
+            last.as_deref(),
+            Some("add back foreign key t2_r_fkey of t2 (the run failed): failed")
+        );
+        let want = [
+            "7 change type of t2.r to bigint",
+            "11 add foreign key t2 (r) to t0",
+        ];
+        applies_on(db.conn(), db, &desired, &d, &want).await?;
+        assert_eq!(fk_names(db, "t2").await, ["t2_r_fkey"], "same name");
+        Ok(())
+    }
+);
+
+// MySQL: dropping the primary key a foreign key uses when only a UNIQUE that starts with
+// its columns is left. 8.0.16 takes it (the key moves to that index), 26.7 refuses it
+// (1553), as it refuses a new key to such a prefix (6125). Canyon counts only a whole
+// key (`planning/hidden.rs` `serves`). Only 8.0.16 and 26.7 were checked
+db_test_on!(
+    mysql_a_prefix_unique_doesnt_keep_a_key_on_new_servers,
+    "mysql",
+    crate::constants::MYSQL_DS,
+    async |db| {
+        let version = mysql_version(db).await?;
+        exec(
+            db,
+            &[
+                "CREATE TABLE t0 (id_old INT NOT NULL PRIMARY KEY, x INT NOT NULL, \
+                 UNIQUE KEY t0_u (id_old, x))",
+                "CREATE TABLE t1 (r INT, CONSTRAINT t1_r_fkey FOREIGN KEY (r) REFERENCES t0 (id_old))",
+            ],
+        )
+        .await?;
+        let dropped = db
+            .conn()
+            .execute("ALTER TABLE t0 DROP PRIMARY KEY", &[])
+            .await;
+        match dropped {
+            Ok(_) => assert!(version <= (8, 0, 16), "{version:?} takes it"),
+            Err(e) => {
+                assert!(has_code(&e, 1553), "{e}");
+                assert!(version > (8, 0, 16), "{version:?} refuses it");
+            }
         }
         Ok(())
     }

@@ -1,11 +1,13 @@
 //! MySQL catalog: `information_schema`. A schema is a database; the default one is the
 //! connection's.
 
-use super::{IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
+use super::{InnodbForeignKey, IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
 use super::{bind_list, bind_rows, schema_filter, version};
 use crate::dialect::DdlWriter;
 use crate::dialect::mysql::is_bit_value;
-use crate::model::{CatalogSql, ColumnDefault, ColumnExtra, Length, NativeType};
+use crate::model::{
+    CatalogSql, ColumnDefault, ColumnExtra, Ident, Length, NativeType, QualifiedName,
+};
 use canyon_core::query::querybuilder::syntax::dialect::MySql;
 use canyon_core::rows::CanyonRows;
 use mysql_async::Row;
@@ -66,6 +68,105 @@ const KEYS_TAIL: &str = " AND tc.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'FOREIGN KEY
       AND s.INDEX_NAME = k.CONSTRAINT_NAME \
       AND (s.SUB_PART IS NOT NULL OR s.EXPRESSION IS NOT NULL))) \
     ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
+
+// InnoDB's own list of foreign keys, every one on the server whatever the login's rights
+// (newer servers ask for PROCESS). Names are `db/name`, with InnoDB's escapes (`@002d`)
+const HIDDEN_KEYS: &str = "SELECT f.ID, f.FOR_NAME, f.REF_NAME, c.FOR_COL_NAME, c.REF_COL_NAME \
+    FROM information_schema.INNODB_FOREIGN f \
+    JOIN information_schema.INNODB_FOREIGN_COLS c ON c.ID = f.ID \
+    WHERE f.REF_NAME IN ";
+const HIDDEN_KEYS_TAIL: &str = " ORDER BY f.ID, c.POS";
+
+/// `db/table` as InnoDB names it, for a name it writes as it is (ASCII letters, digits,
+/// `_`). `None` for any other: InnoDB escapes it, and the check skips that table.
+pub(super) fn innodb_name(schema: &str, table: &str) -> Option<String> {
+    let plain =
+        |s: &str| !s.is_empty() && (s.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    (plain(schema) && plain(table)).then(|| format!("{schema}/{table}"))
+}
+
+/// The foreign keys `INNODB_FOREIGN` has into the tables named `names` (from
+/// [`innodb_name`]).
+pub(super) fn hidden_keys_query(w: &mut DdlWriter<MySql>, names: &[String]) {
+    w.raw(HIDDEN_KEYS);
+    bind_list(w, names);
+    w.raw(HIDDEN_KEYS_TAIL);
+}
+
+/// `db/name` split, the default schema as `None`. `None` for a name with an escape.
+fn split_innodb(value: &str, default_schema: &str) -> Option<(Option<Ident>, Ident)> {
+    let (db, name) = value.split_once('/')?;
+    if value.contains('@') || name.is_empty() {
+        return None;
+    }
+    let schema = (db != default_schema).then(|| Ident::from_catalog(db));
+    Some((schema, Ident::from_catalog(name)))
+}
+
+/// One key per `ID`, its columns in order. A key whose names have an escape is left out.
+pub(super) fn hidden_keys(
+    result: &CanyonRows,
+    default_schema: &str,
+) -> Result<Vec<InnodbForeignKey>, IntrospectError> {
+    const H: &str = "foreign keys in INNODB_FOREIGN";
+    let rows = (rows(result, H)?.iter())
+        .map(|row| {
+            Ok([
+                required(row, H, 0)?,
+                required(row, H, 1)?,
+                required(row, H, 2)?,
+                required(row, H, 3)?,
+                required(row, H, 4)?,
+            ])
+        })
+        .collect::<Result<Vec<[String; 5]>, IntrospectError>>()?;
+    Ok(group_hidden(rows, default_schema))
+}
+
+/// Rows of `ID, FOR_NAME, REF_NAME, FOR_COL_NAME, REF_COL_NAME`, a key's rows together.
+fn group_hidden(rows: Vec<[String; 5]>, default_schema: &str) -> Vec<InnodbForeignKey> {
+    let mut keys: Vec<InnodbForeignKey> = Vec::new();
+    let mut last: Option<(String, bool)> = None;
+    for [fk_id, for_name, ref_name, column, ref_column] in rows {
+        let (column, ref_column) = (
+            Ident::from_catalog(&column),
+            Ident::from_catalog(&ref_column),
+        );
+        if let Some((id, kept)) = &last
+            && *id == fk_id
+        {
+            if let (Some(key), true) = (keys.last_mut(), *kept) {
+                key.columns.push(column);
+                key.ref_columns.push(ref_column);
+            }
+            continue;
+        }
+        let parts = (
+            split_innodb(&fk_id, default_schema),
+            split_innodb(&for_name, default_schema),
+            split_innodb(&ref_name, default_schema),
+        );
+        let (Some((_, name)), Some((schema, table)), Some((ref_schema, ref_table))) = parts else {
+            last = Some((fk_id, false));
+            continue;
+        };
+        last = Some((fk_id, true));
+        keys.push(InnodbForeignKey {
+            table: QualifiedName {
+                schema,
+                name: table,
+            },
+            name,
+            columns: vec![column],
+            ref_table: QualifiedName {
+                schema: ref_schema,
+                name: ref_table,
+            },
+            ref_columns: vec![ref_column],
+        });
+    }
+    keys
+}
 
 fn rows<'a>(rows: &'a CanyonRows, stage: &'static str) -> Result<&'a [Row], IntrospectError> {
     rows.get_mysql_rows()
@@ -497,5 +598,79 @@ mod tests {
             st.sql
         );
         assert_eq!(st.params.len(), 3);
+    }
+
+    #[test]
+    fn innodb_names_only_for_plain_identifiers() {
+        assert_eq!(innodb_name("app", "t_0").as_deref(), Some("app/t_0"));
+        assert_eq!(innodb_name("app", "a-b"), None);
+        assert_eq!(innodb_name("my db", "t"), None);
+        assert_eq!(innodb_name("app", "tête"), None);
+
+        let mut w = DdlWriter::<MySql>::new();
+        hidden_keys_query(&mut w, &["app/t0".into(), "s1/u".into()]);
+        let st = w.finish();
+        assert!(
+            st.sql.contains(
+                "FROM information_schema.INNODB_FOREIGN f \
+                 JOIN information_schema.INNODB_FOREIGN_COLS c ON c.ID = f.ID \
+                 WHERE f.REF_NAME IN (?, ?) ORDER BY f.ID, c.POS"
+            ),
+            "{}",
+            st.sql
+        );
+        assert_eq!(st.params.len(), 2);
+    }
+
+    #[test]
+    fn hidden_keys_one_per_id_with_their_columns() {
+        let row = |fk: &str, from: &str, to: &str, c: &str, r: &str| {
+            [fk, from, to, c, r].map(str::to_owned)
+        };
+        let rows = vec![
+            row("s1/t1_r_fkey", "s1/t1", "app/t0", "a", "x"),
+            row("s1/t1_r_fkey", "s1/t1", "app/t0", "b", "y"),
+            // An escaped name: left out, its second row too
+            row("s1/t@002d2_fkey", "s1/t@002d2", "app/t0", "a", "x"),
+            row("s1/t@002d2_fkey", "s1/t@002d2", "app/t0", "b", "y"),
+            row("app/t3_fkey", "app/t3", "app/t0", "r", "x"),
+        ];
+        let keys = group_hidden(rows, "app");
+        let ids = |list: &[&str]| {
+            list.iter()
+                .map(|c| Ident::from_catalog(c))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys,
+            [
+                InnodbForeignKey {
+                    table: QualifiedName {
+                        schema: Some(Ident::from_catalog("s1")),
+                        name: Ident::from_catalog("t1"),
+                    },
+                    name: Ident::from_catalog("t1_r_fkey"),
+                    columns: ids(&["a", "b"]),
+                    ref_table: QualifiedName {
+                        schema: None,
+                        name: Ident::from_catalog("t0"),
+                    },
+                    ref_columns: ids(&["x", "y"]),
+                },
+                InnodbForeignKey {
+                    table: QualifiedName {
+                        schema: None,
+                        name: Ident::from_catalog("t3"),
+                    },
+                    name: Ident::from_catalog("t3_fkey"),
+                    columns: ids(&["r"]),
+                    ref_table: QualifiedName {
+                        schema: None,
+                        name: Ident::from_catalog("t0"),
+                    },
+                    ref_columns: ids(&["x"]),
+                },
+            ]
+        );
     }
 }

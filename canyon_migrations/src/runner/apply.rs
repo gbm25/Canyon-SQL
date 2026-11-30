@@ -3,11 +3,14 @@
 //! and the snapshot last.
 
 use super::render::render_ops;
+use super::restore::{ToRestore, to_restore};
 use super::{Staged, quiet_release};
-use crate::dialect::DdlDialect;
-use crate::error::{MigrationError, chain, history_error};
+use crate::dialect::{DdlDialect, fk_name};
+use crate::error::{ForeignKeyBack, MigrationError, Restore, chain, history_error, is_lock_wait};
 use crate::memory::{HISTORY_TABLE, HistoryRow, SnapshotDoc, insert_history, insert_snapshot};
-use crate::op::{Op, Statement};
+use crate::model::QualifiedName;
+use crate::op::{Ctx, Op, Statement};
+use crate::planning::PlannedOp;
 use crate::report::DatasourceReport;
 use canyon_core::connection::contracts::DbConnection;
 use canyon_core::error::CanyonError;
@@ -35,7 +38,9 @@ impl Staged {
     /// # Errors
     /// The plan has conflicts, can't be written, or a statement fails. On PostgreSQL and
     /// SQL Server everything is rolled back; on MySQL the statements before the failing
-    /// one stay, with their history rows, and the next run continues from there.
+    /// one stay, with their history rows, and the next run continues from there. The
+    /// foreign keys the run dropped to make a change are added back first (best effort,
+    /// each with a history row); the error says which came back and which didn't.
     pub async fn apply<D: DdlDialect>(
         self,
         run_id: &str,
@@ -85,6 +90,8 @@ impl Staged {
 
         let mut run = Run {
             staged: self,
+            ops,
+            done: 0,
             run_id,
             transactional: self.session.transactional_ddl(),
             history_ready: self.has_history_table(),
@@ -97,8 +104,8 @@ impl Staged {
                 .map_err(|source| self.database("starting the transaction", source))?;
         }
         let mut count = 0;
-        for (op, rendered) in ops.iter().zip(&rendered) {
-            for st in &rendered.statements {
+        for (i, (op, rendered)) in ops.iter().zip(&rendered).enumerate() {
+            for (j, st) in rendered.statements.iter().enumerate() {
                 if options.fail_after == Some(count) {
                     run.forced_failure::<D>().await?;
                 }
@@ -108,19 +115,26 @@ impl Staged {
                 );
                 run.execute::<D>(&rendered.description, st).await?;
                 count += 1;
+                // The op ran all its statements: a failed history write below still
+                // counts it as done
+                if j + 1 == rendered.statements.len() {
+                    run.done = i + 1;
+                }
                 // A history row right after its statement, once the table exists
-                run.flush().await?;
+                run.flush::<D>().await?;
             }
+            // Also an op with no statements
+            run.done = i + 1;
             if matches!(&op.op, Op::CreateTable(t) if t.name.schema.is_none() && t.name.name.as_str() == HISTORY_TABLE)
             {
                 run.history_ready = true;
             }
-            run.flush().await?;
+            run.flush::<D>().await?;
         }
         if options.fail_after == Some(count) {
             run.forced_failure::<D>().await?;
         }
-        run.write(
+        run.write::<D>(
             "save the schema snapshot",
             &snapshot,
             "saving the schema snapshot",
@@ -171,6 +185,9 @@ impl Staged {
 /// One plan being applied.
 struct Run<'a> {
     staged: &'a Staged,
+    ops: &'a [PlannedOp],
+    /// How many ops of `ops` ran all their statements.
+    done: usize,
     run_id: &'a str,
     transactional: bool,
     /// The history table exists (before the run, or created by it so far).
@@ -225,12 +242,12 @@ impl Run<'_> {
     }
 
     /// Writes the queued history rows, once their table exists.
-    async fn flush(&mut self) -> Result<(), MigrationError> {
+    async fn flush<D: DdlDialect>(&mut self) -> Result<(), MigrationError> {
         if !self.history_ready {
             return Ok(());
         }
         for row in std::mem::take(&mut self.pending) {
-            self.write(
+            self.write::<D>(
                 "record the migration history",
                 &row,
                 "writing the migration history",
@@ -242,7 +259,7 @@ impl Run<'_> {
 
     /// Runs a statement of Canyon's own (history, snapshot). A failure is reported like
     /// a failing statement of the plan: on MySQL what ran before it stays.
-    async fn write(
+    async fn write<D: DdlDialect>(
         &self,
         op: &str,
         st: &Statement,
@@ -255,14 +272,154 @@ impl Run<'_> {
         let rolled_back = self.transactional && session.rollback().await.is_ok();
         tracing::error!(datasource = %self.staged.datasource, run_id = self.run_id, op, stage, "migration write failed");
         tracing::debug!(datasource = %self.staged.datasource, run_id = self.run_id, op, error = %source, "migration write failed with");
-        Err(MigrationError::Apply {
+        Err(self
+            .apply_error::<D>(op, st, source, rolled_back, false)
+            .await)
+    }
+
+    /// The error of a failed statement. Without a transaction, the foreign keys the run
+    /// dropped and hadn't added back yet are added back first. `own`: the statement was
+    /// `ops[done]`'s (not Canyon's own write, not the forced failure).
+    async fn apply_error<D: DdlDialect>(
+        &self,
+        op: &str,
+        st: &Statement,
+        source: CanyonError,
+        rolled_back: bool,
+        own: bool,
+    ) -> MigrationError {
+        let restore = if self.transactional {
+            None
+        } else {
+            // A lock wait (1205) may pass: then the same add is worth one more try
+            let failed_add = own && !is_lock_wait(&source);
+            self.restore_foreign_keys::<D>(failed_add)
+                .await
+                .map(Box::new)
+        };
+        MigrationError::Apply {
             datasource: self.staged.datasource.clone(),
             op: op.to_owned(),
             statement: st.sql.clone(),
             source: Box::new(source),
             transactional: self.transactional,
             rolled_back,
-        })
+            restore,
+        }
+    }
+
+    /// Writes a history row; a failure is only logged. `false` when it failed.
+    async fn record_quietly(&self, row: &Statement) -> bool {
+        let staged = self.staged;
+        match staged.session.execute(&row.sql, &row.query_params()).await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(datasource = %staged.datasource, run_id = self.run_id, "recording the migration history failed");
+                tracing::debug!(datasource = %staged.datasource, run_id = self.run_id, error = %e, "recording the migration history failed with");
+                false
+            }
+        }
+    }
+
+    /// Adds back the foreign keys the ops that ran dropped and a later op was going to
+    /// add back, each with a history row (when the table is there). Best effort: a key
+    /// that fails is listed, and the rest go on. `None` when there's no such key.
+    async fn restore_foreign_keys<D: DdlDialect>(&self, failed_add: bool) -> Option<Restore> {
+        let staged = self.staged;
+        let catalog = &staged.catalog;
+        let managed =
+            |t: &QualifiedName| (staged.desired.table(t)).is_some_and(|t| t.entity.is_some());
+        let (keys, state) = match to_restore(&catalog.model, self.ops, self.done, failed_add) {
+            Ok(found) => found,
+            Err(detail) => {
+                tracing::warn!(datasource = %staged.datasource, run_id = self.run_id, %detail, "can't tell which foreign keys to add back");
+                // Every key the run dropped, as it named them
+                let dropped: Vec<ForeignKeyBack> = (self.ops[..self.done.min(self.ops.len())]
+                    .iter())
+                .filter_map(|p| match &p.op {
+                    Op::DropForeignKey { table, name } => Some(ForeignKeyBack::new(
+                        table.clone(),
+                        name.clone(),
+                        Vec::new(),
+                        false,
+                    )),
+                    _ => None,
+                })
+                .collect();
+                return (!dropped.is_empty()).then(|| Restore {
+                    restored: Vec::new(),
+                    not_restored: dropped,
+                });
+            }
+        };
+        if keys.is_empty() {
+            return None;
+        }
+        let ctx = Ctx {
+            server: catalog.server,
+            default_schema: &catalog.default_schema,
+            no_backslash_escapes: catalog.no_backslash_escapes,
+            actual: &state,
+        };
+        let mut restore = Restore {
+            restored: Vec::new(),
+            not_restored: Vec::new(),
+        };
+        for ToRestore {
+            table,
+            key,
+            final_table,
+            add_failed,
+        } in keys
+        {
+            let name = (key.name.clone()).unwrap_or_else(|| fk_name(&table, &key.columns));
+            let next_run = managed(&final_table);
+            let op = format!("add back foreign key {name} of {table} (the run failed)");
+            let add = Op::AddForeignKey {
+                table: table.clone(),
+                key,
+            };
+            let statements = match D::lower(&add, &ctx) {
+                Ok(statements) => statements,
+                Err(e) => {
+                    tracing::warn!(datasource = %staged.datasource, run_id = self.run_id, op, error = %e, "can't write a foreign key to add back");
+                    let back = ForeignKeyBack::new(table, name, Vec::new(), next_run);
+                    restore.not_restored.push(back);
+                    continue;
+                }
+            };
+            let sql: Vec<String> = statements.iter().map(|st| st.sql.clone()).collect();
+            let back = ForeignKeyBack::new(table, name, sql, next_run);
+            // Its own add is what failed: running it again would fail the same way
+            if add_failed {
+                restore.not_restored.push(back);
+                continue;
+            }
+            let mut failed = false;
+            for st in &statements {
+                let started_at = chrono::Utc::now().naive_utc();
+                let clock = Instant::now();
+                let outcome = staged.session.execute(&st.sql, &st.query_params()).await;
+                let error = outcome.as_ref().err().map(|e| history_error(e));
+                if self.history_ready {
+                    let row = self.history::<D>(&op, st, started_at, clock, error.as_deref());
+                    self.record_quietly(&row).await;
+                }
+                if let Err(e) = outcome {
+                    tracing::warn!(datasource = %staged.datasource, run_id = self.run_id, op, "adding back a foreign key failed");
+                    tracing::debug!(datasource = %staged.datasource, run_id = self.run_id, op, error = %chain(&e), "adding back a foreign key failed with");
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
+                restore.not_restored.push(back);
+            } else {
+                tracing::info!(datasource = %staged.datasource, run_id = self.run_id, op, "foreign key added back");
+                restore.restored.push(back);
+            }
+        }
+        Some(restore)
     }
 
     async fn forced_failure<D: DdlDialect>(&mut self) -> Result<(), MigrationError> {
@@ -317,20 +474,13 @@ impl Run<'_> {
             let code = history_error(&source);
             let failed = self.history::<D>(op, st, started_at, clock, Some(&code));
             for row in std::mem::take(&mut self.pending).iter().chain([&failed]) {
-                if let Err(e) = session.execute(&row.sql, &row.query_params()).await {
-                    tracing::warn!(datasource = %self.staged.datasource, run_id = self.run_id, "recording the migration history failed");
-                    tracing::debug!(datasource = %self.staged.datasource, run_id = self.run_id, error = %e, "recording the migration history failed with");
+                if !self.record_quietly(row).await {
                     break;
                 }
             }
         }
-        MigrationError::Apply {
-            datasource: self.staged.datasource.clone(),
-            op: op.to_owned(),
-            statement: st.sql.clone(),
-            source: Box::new(source),
-            transactional: self.transactional,
-            rolled_back,
-        }
+        let own = st.sql != FORCED_FAILURE;
+        self.apply_error::<D>(op, st, source, rolled_back, own)
+            .await
     }
 }

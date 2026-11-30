@@ -3,11 +3,84 @@
 use crate::dialect::LowerError;
 use crate::introspect::IntrospectError;
 use crate::memory::SnapshotError;
-use crate::model::ModelError;
+use crate::model::{Ident, ModelError, QualifiedName};
 use crate::planning::{Conflict, ConflictReport};
 use crate::report::DatasourceReport;
 use canyon_core::error::CanyonError;
 use std::fmt;
+
+/// What a failed MySQL run did with the foreign keys it had dropped to make a change and
+/// not added back yet: MySQL can't roll back DDL, so Canyon adds them back itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Restore {
+    pub restored: Vec<ForeignKeyBack>,
+    pub not_restored: Vec<ForeignKeyBack>,
+}
+
+/// One of those keys, with the names the ops that ran left it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ForeignKeyBack {
+    pub table: QualifiedName,
+    pub name: Ident,
+    /// The SQL that adds it back. Empty when Canyon can't write it, or (a bug) can't
+    /// tell whether the plan meant to add it back: then check it by hand.
+    pub statements: Vec<String>,
+    /// Its table has an entity: the next run adds it back.
+    pub next_run: bool,
+}
+
+impl ForeignKeyBack {
+    pub(crate) fn new(
+        table: QualifiedName,
+        name: Ident,
+        statements: Vec<String>,
+        next_run: bool,
+    ) -> Self {
+        Self {
+            table,
+            name,
+            statements,
+            next_run,
+        }
+    }
+}
+
+impl fmt::Display for Restore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let named = |k: &ForeignKeyBack| format!("`{}` of `{}`", k.name, k.table);
+        if !self.restored.is_empty() {
+            let keys: Vec<String> = self.restored.iter().map(named).collect();
+            write!(
+                f,
+                "\n  Canyon added back the foreign keys it had dropped: {}.",
+                keys.join(", ")
+            )?;
+        }
+        if !self.not_restored.is_empty() {
+            write!(
+                f,
+                "\n  Canyon couldn't add back these foreign keys it had dropped:"
+            )?;
+            for k in &self.not_restored {
+                let what = named(k);
+                if k.next_run {
+                    write!(f, "\n    - {what}: the next run adds it back")?;
+                } else if k.statements.is_empty() {
+                    write!(f, "\n    - {what}: Canyon can't write it, add it by hand")?;
+                } else {
+                    write!(
+                        f,
+                        "\n    - {what}: add it by hand: {}",
+                        k.statements.join("; ")
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -41,6 +114,9 @@ pub enum MigrationError {
         transactional: bool,
         /// The transaction was rolled back. Only meaningful when `transactional`.
         rolled_back: bool,
+        /// Without a transaction (MySQL): what Canyon did with the foreign keys the run
+        /// had dropped to make a change. `None` when there were none.
+        restore: Option<Box<Restore>>,
     },
     Lower {
         datasource: String,
@@ -141,18 +217,25 @@ impl fmt::Display for MigrationError {
                 source,
                 transactional,
                 rolled_back,
-            } => write!(
-                f,
-                "Migrations for datasource `{datasource}` failed at \"{op}\": {}.\n  Statement: {statement}\n  {}",
-                chain(&**source),
-                match (*transactional, *rolled_back) {
-                    (true, true) => format!("`{datasource}` was rolled back."),
-                    (true, false) =>
-                        "The rollback failed too: check the database before the next run.".to_owned(),
-                    (false, _) =>
-                        "Statements before this one stay applied (MySQL can't roll back schema changes); the next run continues from here.".to_owned(),
+                restore,
+            } => {
+                write!(
+                    f,
+                    "Migrations for datasource `{datasource}` failed at \"{op}\": {}.\n  Statement: {statement}\n  {}",
+                    chain(&**source),
+                    match (*transactional, *rolled_back) {
+                        (true, true) => format!("`{datasource}` was rolled back."),
+                        (true, false) =>
+                            "The rollback failed too: check the database before the next run.".to_owned(),
+                        (false, _) =>
+                            "Statements before this one stay applied (MySQL can't roll back schema changes); the next run continues from here.".to_owned(),
+                    }
+                )?;
+                match restore {
+                    Some(restore) => write!(f, "{restore}"),
+                    None => Ok(()),
                 }
-            ),
+            }
             Self::Commit { datasource, source } => write!(
                 f,
                 "Migrations for datasource `{datasource}` ran, but committing them failed: {}. The outcome is unknown: check the database and `canyon_migration_history` before the next run.",
@@ -287,6 +370,12 @@ pub(crate) fn history_error(error: &(dyn std::error::Error + 'static)) -> String
     }
 }
 
+/// MySQL's lock wait timeout (1205) is the first server error down the chain: the same
+/// statement may work on a second try.
+pub(crate) fn is_lock_wait(error: &(dyn std::error::Error + 'static)) -> bool {
+    server_code(error).as_deref() == Some("MySQL error 1205")
+}
+
 /// The code of the first server error down the chain.
 fn server_code(error: &(dyn std::error::Error + 'static)) -> Option<String> {
     let mut next = Some(error);
@@ -318,7 +407,7 @@ impl From<MigrationError> for CanyonError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::planning::test_support::q;
+    use crate::planning::test_support::{id, q};
     use canyon_core::error::{ConfigurationError, QueryError};
     use std::error::Error;
 
@@ -384,6 +473,7 @@ mod tests {
                 source: Box::new(driver_error()),
                 transactional: true,
                 rolled_back: true,
+                restore: None,
             },
             MigrationError::Apply {
                 datasource: ds(),
@@ -392,6 +482,7 @@ mod tests {
                 source: Box::new(driver_error()),
                 transactional: true,
                 rolled_back: false,
+                restore: None,
             },
             MigrationError::Apply {
                 datasource: "mysql_docker".into(),
@@ -400,6 +491,28 @@ mod tests {
                 source: Box::new(driver_error()),
                 transactional: false,
                 rolled_back: false,
+                restore: None,
+            },
+            MigrationError::Apply {
+                datasource: "mysql_docker".into(),
+                op: "drop primary key of league".into(),
+                statement: "ALTER TABLE `league` DROP PRIMARY KEY".into(),
+                source: Box::new(driver_error()),
+                transactional: false,
+                rolled_back: false,
+                restore: Some(Box::new(Restore {
+                    restored: vec![ForeignKeyBack::new(q("player"), id("player_league_fkey"), Vec::new(), true)],
+                    not_restored: vec![
+                        ForeignKeyBack::new(
+                            q("reports.summary"),
+                            id("summary_league_fkey"),
+                            vec!["ALTER TABLE `reports`.`summary` ADD CONSTRAINT `summary_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)".into()],
+                            false,
+                        ),
+                        ForeignKeyBack::new(q("player"), id("player_team_fkey"), Vec::new(), true),
+                        ForeignKeyBack::new(q("reports.daily"), id("daily_league_fkey"), Vec::new(), false),
+                    ],
+                })),
             },
             MigrationError::Commit {
                 datasource: ds(),
@@ -431,6 +544,7 @@ mod tests {
                     source: Box::new(driver_error()),
                     transactional: false,
                     rolled_back: false,
+                    restore: None,
                 }),
             },
             MigrationError::NoEntities { datasource: ds() },

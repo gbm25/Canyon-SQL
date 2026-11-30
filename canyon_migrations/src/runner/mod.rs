@@ -8,13 +8,14 @@
 
 mod apply;
 mod render;
+mod restore;
 
 pub use apply::ApplyOptions;
 pub use canyon_core::connection::datasources::MigrationsConfig;
 
 use crate::dialect::{DdlDialect, SNAPSHOT_TABLE};
 use crate::error::MigrationError;
-use crate::introspect::{Catalog, introspect};
+use crate::introspect::{Catalog, hidden_foreign_keys, introspect};
 use crate::memory::{
     Declined, LEGACY_TABLE, SnapshotDoc, canyon_tables, read_legacy, read_snapshot,
 };
@@ -22,7 +23,7 @@ use crate::model::{Ident, Logical, SchemaModel, TableDef};
 use crate::op::{Op, Statement};
 use crate::planning::{
     Conflict, Decisions, Info, ModelIssue, PlannedOp, Precheck, PrecheckResults, Previous, Risk,
-    Warning, finalize, phase, prepare, previous_from_database,
+    Warning, finalize, hidden, phase, prepare, previous_from_database,
 };
 use canyon_core::connection::contracts::DbConnection;
 use canyon_core::connection::database_type::DatabaseType;
@@ -247,9 +248,14 @@ async fn plan<D: DdlDialect>(
         prepared.conflicts,
     ) {
         Ok(plan) => {
-            let mut ops = plan.ops;
-            let outcome = add_canyon_tables(&mut ops, &catalog.canyon_tables).map(|()| ops);
-            (outcome, plan.infos, plan.warnings)
+            let hidden = hidden_key_conflicts(session, datasource, &catalog, &plan.ops).await?;
+            if hidden.is_empty() {
+                let mut ops = plan.ops;
+                let outcome = add_canyon_tables(&mut ops, &catalog.canyon_tables).map(|()| ops);
+                (outcome, plan.infos, plan.warnings)
+            } else {
+                (Err(hidden), diff_infos, diff_warnings)
+            }
         }
         Err(conflicts) => (Err(conflicts), diff_infos, diff_warnings),
     };
@@ -262,6 +268,29 @@ async fn plan<D: DdlDialect>(
         infos,
         warnings,
     })
+}
+
+/// MySQL: the foreign keys `INNODB_FOREIGN` shows into the tables the plan changes, that
+/// the catalog didn't (the login has no right on their table), and that the plan breaks.
+/// Only read when an op could break one.
+async fn hidden_key_conflicts(
+    session: &Session,
+    datasource: &str,
+    catalog: &Catalog,
+    ops: &[PlannedOp],
+) -> Result<Vec<Conflict>, MigrationError> {
+    let ops = || ops.iter().map(|p| &p.op);
+    let tables = hidden::at_risk(&catalog.model, ops());
+    if tables.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys = hidden_foreign_keys(session, session.db_type(), catalog, &tables)
+        .await
+        .map_err(|source| MigrationError::Introspection {
+            datasource: datasource.to_owned(),
+            source: Box::new(source),
+        })?;
+    Ok(hidden::conflicts(&catalog.model, ops(), &keys))
 }
 
 async fn read(

@@ -138,6 +138,7 @@ pub fn questions(
             | Conflict::UniqueNameTaken { .. }
             | Conflict::UniqueReferenced { .. }
             | Conflict::ForeignKeyNotRestorable { .. }
+            | Conflict::HiddenForeignKey { .. }
             | Conflict::RebuildLosesKey { .. }
             | Conflict::OrphanRows { .. }
             | Conflict::GeneratedColumn { .. }
@@ -641,6 +642,12 @@ mod tests {
                 table: q("a"),
                 columns: vec![id("x")],
                 referenced_by: q("b"),
+            },
+            Conflict::HiddenForeignKey {
+                table: q("a"),
+                columns: vec![id("x")],
+                name: id("b_x_fkey"),
+                referenced_by: q("s1.b"),
             },
             Conflict::RebuildLosesKey {
                 table: q("a"),

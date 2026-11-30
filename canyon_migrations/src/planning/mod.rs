@@ -3,6 +3,7 @@
 pub mod conflict;
 pub mod decisions;
 pub mod diff;
+pub(crate) mod hidden;
 pub mod plan;
 pub mod rename;
 pub mod simulate;

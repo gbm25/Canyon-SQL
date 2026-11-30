@@ -66,6 +66,18 @@ pub(crate) struct RawKey {
     pub alterable: bool,
 }
 
+/// MySQL: a foreign key `INNODB_FOREIGN` lists, with its names in the database (the
+/// default schema as `None`). The ones the catalog views didn't show are on tables the
+/// login has no right on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InnodbForeignKey {
+    pub table: QualifiedName,
+    pub name: Ident,
+    pub columns: Vec<Ident>,
+    pub ref_table: QualifiedName,
+    pub ref_columns: Vec<Ident>,
+}
+
 /// What the database has.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -155,6 +167,96 @@ pub async fn introspect(
         #[cfg(feature = "mysql")]
         DatabaseType::MySQL => read::<mysql::MysqlReader>(conn, schemas).await,
     }
+}
+
+/// MySQL: the foreign keys into `tables` (database names) that the database has and
+/// `catalog` doesn't show, the ones on tables the login has no right on, read from
+/// `INNODB_FOREIGN`. Empty on the other backends, which show those keys or roll back,
+/// and when the login may not read it (newer servers ask for PROCESS): then the plan
+/// runs as it would without this check.
+///
+/// # Errors
+/// The query fails for another reason, or returns something that can't be read: the run
+/// stops rather than go on unchecked.
+#[cfg_attr(not(feature = "mysql"), allow(unused_variables))]
+pub(crate) async fn hidden_foreign_keys(
+    conn: &impl DbConnection,
+    db_type: DatabaseType,
+    catalog: &Catalog,
+    tables: &[QualifiedName],
+) -> Result<Vec<InnodbForeignKey>, IntrospectError> {
+    match db_type {
+        #[cfg(feature = "mysql")]
+        DatabaseType::MySQL => hidden_mysql_keys(conn, catalog, tables).await,
+        #[allow(unreachable_patterns)]
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(feature = "mysql")]
+async fn hidden_mysql_keys(
+    conn: &impl DbConnection,
+    catalog: &Catalog,
+    tables: &[QualifiedName],
+) -> Result<Vec<InnodbForeignKey>, IntrospectError> {
+    const STAGE: &str = "foreign keys in INNODB_FOREIGN";
+    let default = catalog.default_schema.as_str();
+    let names: Vec<String> = (tables.iter())
+        .filter_map(|t| {
+            let schema = t.schema.as_ref().map_or(default, Ident::as_str);
+            mysql::innodb_name(schema, t.name.as_str())
+        })
+        .collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut w = DdlWriter::<<mysql::MysqlReader as Reader>::Dialect>::new();
+    mysql::hidden_keys_query(&mut w, &names);
+    let st = w.finish();
+    let rows = match conn.query_rows(&st.sql, &st.query_params()).await {
+        Ok(rows) => rows,
+        Err(source) if can_not_read(&source) => {
+            tracing::info!(
+                "can't read INNODB_FOREIGN (MySQL asks for PROCESS): foreign keys on tables the login has no right on aren't checked"
+            );
+            return Ok(Vec::new());
+        }
+        Err(source) => {
+            return Err(IntrospectError::Query {
+                stage: STAGE,
+                source,
+            });
+        }
+    };
+    let found = mysql::hidden_keys(&rows, default)?;
+    Ok(not_seen(&catalog.model, found))
+}
+
+/// The login may not read `INNODB_FOREIGN` (1227: no PROCESS; 1142, 1044: no right; 1109:
+/// a server without it).
+#[cfg(feature = "mysql")]
+fn can_not_read(error: &CanyonError) -> bool {
+    const CODES: [u16; 4] = [1227, 1142, 1044, 1109];
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(e) = next {
+        if let Some(mysql_async::Error::Server(m)) = e.downcast_ref() {
+            return CODES.contains(&m.code);
+        }
+        next = e.source();
+    }
+    false
+}
+
+/// The keys of `found` that `model` doesn't have (same table, same name).
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+fn not_seen(model: &SchemaModel, found: Vec<InnodbForeignKey>) -> Vec<InnodbForeignKey> {
+    (found.into_iter())
+        .filter(|k| {
+            !model.table(&k.table).is_some_and(|t| {
+                (t.foreign_keys.iter()).any(|fk| fk.name.as_ref() == Some(&k.name))
+            })
+        })
+        .collect()
 }
 
 /// The first catalog query's answers.
@@ -782,5 +884,58 @@ mod tests {
             }
         );
         assert!(table(&m, "league").foreign_keys.is_empty());
+    }
+
+    #[test]
+    fn hidden_keys_leave_out_what_the_catalog_shows() {
+        let q = |s: &str| QualifiedName::parse(s).unwrap();
+        let id = Ident::from_catalog;
+        let mut t1 = TableDef::builder("E1", "t1")
+            .schema("s1")
+            .column("r", SqlType::Int, true)
+            .build()
+            .unwrap();
+        t1.foreign_keys.push(ForeignKey {
+            name: Some(id("seen_fkey")),
+            ..ForeignKey::new(vec![id("r")], q("t0"), vec![id("id")])
+        });
+        let model = SchemaModel::from_tables(vec![t1]).unwrap();
+        let key = |table: &str, name: &str| InnodbForeignKey {
+            table: q(table),
+            name: id(name),
+            columns: vec![id("r")],
+            ref_table: q("t0"),
+            ref_columns: vec![id("id")],
+        };
+        let found = vec![
+            key("s1.t1", "seen_fkey"),
+            key("s1.t1", "other_fkey"),
+            key("s2.t1", "seen_fkey"),
+        ];
+        assert_eq!(
+            not_seen(&model, found),
+            [key("s1.t1", "other_fkey"), key("s2.t1", "seen_fkey")]
+        );
+    }
+
+    /// No right to read `INNODB_FOREIGN`, or no such table: today's behaviour. Anything
+    /// else (a lost connection) stops the run.
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn only_a_missing_right_skips_the_innodb_check() {
+        use canyon_core::error::QueryError;
+        let server = |code: u16| -> CanyonError {
+            QueryError::mysql(mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: "x".into(),
+                state: "HY000".into(),
+            }))
+            .into()
+        };
+        for code in [1227, 1142, 1044, 1109] {
+            assert!(can_not_read(&server(code)), "{code}");
+        }
+        assert!(!can_not_read(&server(2013)));
+        assert!(!can_not_read(&server(1205)));
     }
 }

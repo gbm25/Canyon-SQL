@@ -329,6 +329,15 @@ pub enum Conflict {
         name: Ident,
         reason: NotRestorable,
     },
+    /// MySQL: the plan changes what the foreign key `name` of `referenced_by` points at
+    /// (`columns` of `table`), and the privilege views hid that key: the login has no
+    /// right on `referenced_by`. Found in `INNODB_FOREIGN`; the run would fail halfway.
+    HiddenForeignKey {
+        table: QualifiedName,
+        columns: Vec<Ident>,
+        name: Ident,
+        referenced_by: QualifiedName,
+    },
     /// SQL Server rebuilds `table`, and a foreign key of `referenced_by` points at
     /// columns that are neither its primary key nor one of its UNIQUE constraints (a
     /// unique index): the rebuild loses the index and the key can't be added back.
@@ -529,6 +538,17 @@ impl fmt::Display for Conflict {
                     ),
                 }
             }
+            Self::HiddenForeignKey {
+                table,
+                columns,
+                name,
+                referenced_by,
+            } => write!(
+                f,
+                "{table}: the plan changes ({}), and the foreign key `{name}` of `{referenced_by}` points at {}. Canyon's login has no right on `{referenced_by}`, so MySQL hides that key from it, and the run would stop halfway.\n     Drop that foreign key by hand before the run and add it back after, or grant the login `SELECT` and `ALTER` on `{referenced_by}` so Canyon can see the key and drop and add it back itself (when the change allows it).",
+                names(columns),
+                if columns.len() == 1 { "it" } else { "them" }
+            ),
             Self::RebuildLosesKey {
                 table,
                 columns,
@@ -873,6 +893,12 @@ mod tests {
                 table: q("league"),
                 columns: vec![id("slug")],
                 referenced_by: q("player"),
+            },
+            Conflict::HiddenForeignKey {
+                table: q("league"),
+                columns: vec![id("id")],
+                name: id("summary_league_fkey"),
+                referenced_by: q("reports.summary"),
             },
             Conflict::RebuildLosesKey {
                 table: q("league"),

@@ -188,6 +188,22 @@ pub(super) async fn run_on(
         .map(|_| ())
 }
 
+/// [`run_on`], failing on purpose once `fail_after` statements ran.
+#[cfg(feature = "mysql")]
+pub(super) async fn run_failing_on(
+    conn: &DatabaseConnector,
+    desired: &[TableDef],
+    d: &Decisions,
+    fail_after: usize,
+) -> Result<(), MigrationError> {
+    let options = ApplyOptions {
+        fail_after: Some(fail_after),
+    };
+    run_models_with(&target(conn, d), desired, Some(d), &options)
+        .await
+        .map(|_| ())
+}
+
 /// Plans `want` (`"<phase> <description>"`), runs it, and plans nothing after. Returns the
 /// rendered ops, for checks on their SQL.
 async fn applies(
