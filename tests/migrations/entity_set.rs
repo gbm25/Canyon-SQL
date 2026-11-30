@@ -10,7 +10,7 @@ use super::introspection::read;
 use super::runner::{id, q};
 use super::startup::{AppDir, ENABLED, assert_untouched, startup_toml, tables};
 use crate::support::per_backend;
-use crate::support::test_db::{TestDb, drop_database};
+use crate::support::test_db::{TestDb, with_fixed_schema};
 use canyon_sql::CanyonResult;
 use canyon_sql::runtime::tokio::sync::Mutex;
 
@@ -40,22 +40,12 @@ async fn with_lib_db(
         true => Some(MYSQL_LIB_SCHEMA.lock().await),
         false => None,
     };
-    TestDb::with(datasource, tag, async |db| {
-        if mysql {
-            drop_database(datasource, LIB_SCHEMA).await?;
-        }
+    with_fixed_schema(datasource, tag, LIB_SCHEMA, async |db| {
         let dir = AppDir::new(
             db.name(),
             &startup_toml(datasource, db.name(), ENABLED, None),
         );
-        let result = body(db, &dir).await;
-        // The body's error wins over the cleanup's
-        let cleaned = match mysql {
-            true => drop_database(datasource, LIB_SCHEMA).await,
-            false => Ok(()),
-        };
-        result?;
-        cleaned
+        body(db, &dir).await
     })
     .await
 }

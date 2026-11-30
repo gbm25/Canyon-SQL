@@ -107,11 +107,40 @@ fn get_mssql_arm_tokens_if_enabled(is_with_input: bool) -> TokenStream {
 
 fn get_schema_tokens(schema_name: Option<Cow<'_, str>>) -> TokenStream {
     match schema_name {
-        Some(schema_name) => quote! { Some(#schema_name) },
+        Some(schema_name) => quote! { Some(std::borrow::Cow::Borrowed(#schema_name)) },
         None => quote! { None },
     }
 }
 
 fn create_cow_borrowed_table_name(table_name: &str) -> TokenStream {
     quote! { std::borrow::Cow::Borrowed(#table_name) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_count_operations_tokens;
+
+    fn generated_tokens(table_schema_data: &str) -> String {
+        generate_count_operations_tokens(table_schema_data)
+            .to_string()
+            .replace(' ', "")
+    }
+
+    #[test]
+    fn the_schema_is_a_borrowed_cow() {
+        let tokens = generated_tokens("league.players");
+        assert!(
+            tokens.contains(r#"Some(std::borrow::Cow::Borrowed("league")),std::borrow::Cow::Borrowed("players")"#),
+            "{tokens}"
+        );
+    }
+
+    #[test]
+    fn no_schema_is_none() {
+        let tokens = generated_tokens("players");
+        assert!(
+            tokens.contains(r#"None,std::borrow::Cow::Borrowed("players")"#),
+            "{tokens}"
+        );
+    }
 }

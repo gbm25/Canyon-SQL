@@ -252,6 +252,44 @@ impl TestDb {
     }
 }
 
+/// `body` on a new database ([`TestDb::with`]), for entities whose `schema` is fixed at
+/// compile time. On MySQL `schema` is a database of the server, outside the test
+/// database: it's dropped before and after, also when `body` panics; `body`'s error wins.
+/// Callers that share `schema` hold their own lock around the call.
+///
+/// # Panics
+/// If `schema` doesn't pass [`is_safe_name`] (MySQL only).
+#[cfg(feature = "migrations")]
+pub async fn with_fixed_schema<T>(
+    datasource: &str,
+    tag: &str,
+    schema: &str,
+    body: impl AsyncFnOnce(&TestDb) -> CanyonResult<T>,
+) -> CanyonResult<T> {
+    TestDb::with(datasource, tag, async |db| {
+        let mysql = super::is_mysql(db.db_type());
+        if mysql {
+            drop_database(datasource, schema).await?;
+        }
+        let outcome = AssertUnwindSafe(body(db)).catch_unwind().await;
+        let cleaned = match mysql {
+            true => drop_database(datasource, schema).await,
+            false => Ok(()),
+        };
+        if let (Err(error), false) = (&cleaned, matches!(outcome, Ok(Ok(_)))) {
+            eprintln!("dropping `{schema}` on `{datasource}` failed: {error}");
+        }
+        match outcome {
+            Ok(result) => {
+                let value = result?;
+                cleaned.map(|()| value)
+            }
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+    .await
+}
+
 // On MySQL `schema` makes databases named `<name>_<suffix>`; elsewhere schemas live
 // inside the test database and go with it
 #[cfg_attr(not(feature = "mysql"), allow(unused_variables))]

@@ -480,3 +480,17 @@ fn unique_cannot_be_optional() {
         );
     }
 }
+
+#[test]
+fn crud_derives_on_entities_with_a_schema() {
+    assert_compiles("crud_with_schema");
+    for features in [
+        COMMON,
+        "mssql",
+        "mysql",
+        "mssql,migrations",
+        "mysql,migrations",
+    ] {
+        assert_compiles_with("crud_with_schema", features);
+    }
+}

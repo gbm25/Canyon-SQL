@@ -66,6 +66,7 @@ Year format is defined as: `YYYY-m-d`
 - Doc comments on the fields of an entity compile, and they stay on the generated struct. The variants of the generated `Field`, `FieldValue` and `<Entity>Table` enums get a short doc, so `#![deny(missing_docs)]` passes
 - `cargo test` on a library with public entities no longer fails on the example in the docs of the generated `<Entity>Table` enum
 - A field with a raw name (`r#type`) is the column `type` everywhere: in the migrations, the CRUD queries, the field enums and the row mapping
+- `count` and `count_with` from `#[derive(Crud)]` compile on an entity with `schema = "..."` again (broken since the CRUD refactor, never released)
 
 ## [0.5.0 - 2023 - 12 - 10]
 
