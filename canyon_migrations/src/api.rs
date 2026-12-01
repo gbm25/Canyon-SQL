@@ -23,6 +23,7 @@ use crate::interactive::{Flow, apply_answer, questions, still_open};
 use crate::memory::{DATASOURCE_MAX_LEN, Declined, new_run_id};
 use crate::model::TableDef;
 use crate::planning::Conflict;
+use crate::planning::conflict::ANSWER_FLAG;
 use crate::registry::{Entities, resolve};
 use crate::runner::{Staged, prepare_one};
 use canyon_core::canyon::Canyon;
@@ -146,6 +147,105 @@ pub async fn __startup(own_crate: &'static str) -> Result<(), MigrationError> {
     Ok(())
 }
 
+/// The step a `#[canyon_sql::main]` flag asks for, done instead of the app's body.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDemand {
+    /// `--canyon-plan`: [`plan`], printed.
+    Plan,
+    /// `--canyon-run`: [`run`].
+    Run,
+    /// `--canyon-interactive`: [`interactive`].
+    Interactive,
+}
+
+/// The flags of `#[canyon_sql::main]`, and the step each one runs.
+const FLAGS: [(&str, OnDemand); 3] = [
+    ("--canyon-plan", OnDemand::Plan),
+    ("--canyon-run", OnDemand::Run),
+    (ANSWER_FLAG, OnDemand::Interactive),
+];
+
+/// Every argument starting with this is Canyon's: a typo is an error, not the app's.
+const FLAG_PREFIX: &str = "--canyon-";
+
+/// The step asked for in `args` (the program's arguments without its name). Arguments
+/// after `--` are the app's. Repeating a flag is fine.
+///
+/// # Errors
+/// The message to print: an unknown `--canyon-` argument, or two different flags.
+#[doc(hidden)]
+pub fn __on_demand_flag<I>(args: I) -> Result<Option<OnDemand>, String>
+where
+    I: IntoIterator,
+    I::Item: AsRef<std::ffi::OsStr>,
+{
+    let mut found: Option<(&str, OnDemand)> = None;
+    for arg in args {
+        let raw = arg.as_ref();
+        if raw == "--" {
+            break;
+        }
+        if !raw.as_encoded_bytes().starts_with(FLAG_PREFIX.as_bytes()) {
+            continue;
+        }
+        // Not UTF-8 can't be a flag, but it has Canyon's prefix: an error, like a typo
+        let known = (raw.to_str()).and_then(|arg| FLAGS.iter().find(|(flag, _)| *flag == arg));
+        let Some(&(flag, step)) = known else {
+            let names: Vec<String> = FLAGS.iter().map(|(f, _)| format!("`{f}`")).collect();
+            let (last, rest) = names.split_last().expect("FLAGS isn't empty");
+            return Err(format!(
+                "Unknown flag `{}`. Canyon takes {} or {last}.",
+                raw.to_string_lossy(),
+                rest.join(", ")
+            ));
+        };
+        match found {
+            Some((first, other)) if other != step => {
+                return Err(format!(
+                    "`{first}` and `{flag}` can't be used together: pass one of them."
+                ));
+            }
+            _ => found = Some((flag, step)),
+        }
+    }
+    Ok(found.map(|(_, step)| step))
+}
+
+/// Called by `#[canyon_sql::main]` instead of [`__startup`] and the body when a flag
+/// asks for a step: stores `own_crate` like [`__startup`], then runs `step` on every
+/// datasource with migrations enabled, `at_startup` or not. Returns what to print.
+///
+/// `--canyon-plan` returns its report also when there are conflicts: it only shows them.
+///
+/// # Errors
+/// As [`plan`], [`run`] and [`interactive`].
+#[doc(hidden)]
+pub async fn __on_demand(
+    own_crate: &'static str,
+    step: OnDemand,
+) -> Result<String, MigrationError> {
+    let own_crate = Some(*OWN_CRATE.get_or_init(|| own_crate));
+    let (datasources, text) = match step {
+        OnDemand::Plan => {
+            let report = plan_set(own_crate, &[]).await?;
+            (report.datasources.len(), report.to_string())
+        }
+        OnDemand::Run => {
+            let report = run_set(own_crate, &[]).await?;
+            (report.datasources.len(), report.to_string())
+        }
+        OnDemand::Interactive => {
+            let report = interactive_set(own_crate, &[]).await?;
+            (report.datasources.len(), report.to_string())
+        }
+    };
+    if datasources == 0 {
+        return Ok("No datasource has migrations enabled: nothing to do.\n".to_owned());
+    }
+    Ok(text)
+}
+
 /// [`run_models`], with a plan made without the lock first: when every datasource is up
 /// to date, nothing is locked or written, so instances that start at once don't queue on
 /// the lock. Otherwise the lock is taken and the plan made again, as in [`run_models`].
@@ -221,9 +321,7 @@ async fn entry(
     };
     let resolved = resolve(own_crate, lists).map_err(MigrationError::InvalidEntities)?;
     for path in &resolved.unlisted {
-        warn(&format!(
-            "`{path}` has `#[canyon_entity]` but isn't migrated: list it in `run_with`"
-        ));
+        warn(&unlisted_warning(path, own_crate.is_some()));
     }
     if resolved.tables.is_empty() {
         return Err(MigrationError::NoEntities {
@@ -231,6 +329,18 @@ async fn entry(
         });
     }
     Ok(Some((targets, resolved.tables)))
+}
+
+/// The warning for an entity of another crate nobody listed. With `own_crate` (startup,
+/// the flags, `run()`) there is no list to add it to.
+fn unlisted_warning(path: &str, own_crate: bool) -> String {
+    if own_crate {
+        format!(
+            "`{path}` has `#[canyon_entity]` but isn't migrated: only the entities of the crate with `#[canyon_sql::main]` are"
+        )
+    } else {
+        format!("`{path}` has `#[canyon_entity]` but isn't migrated: list it in `run_with`")
+    }
 }
 
 fn init_failed(source: CanyonError) -> MigrationError {
@@ -1120,5 +1230,100 @@ mod tests {
         d.tighten.insert((q("player"), id("age")));
         assert!(already_tightened(&tighten(), &d));
         assert!(!already_tightened(&rename(), &d));
+    }
+
+    fn flag(args: &[&str]) -> Result<Option<OnDemand>, String> {
+        __on_demand_flag(args)
+    }
+
+    #[test]
+    fn each_flag_picks_its_step() {
+        assert_eq!(flag(&[]), Ok(None));
+        assert_eq!(flag(&["--canyon-plan"]), Ok(Some(OnDemand::Plan)));
+        assert_eq!(flag(&["--canyon-run"]), Ok(Some(OnDemand::Run)));
+        assert_eq!(
+            flag(&["--canyon-interactive"]),
+            Ok(Some(OnDemand::Interactive))
+        );
+    }
+
+    #[test]
+    fn the_flag_can_sit_among_the_app_arguments() {
+        assert_eq!(
+            flag(&["-v", "--canyon-run", "serve", "--port=80"]),
+            Ok(Some(OnDemand::Run))
+        );
+        assert_eq!(
+            flag(&["--canyon-plan", "--canyon-plan"]),
+            Ok(Some(OnDemand::Plan))
+        );
+        assert_eq!(flag(&["--canyon", "-canyon-run", "canyon-plan"]), Ok(None));
+    }
+
+    #[test]
+    fn arguments_after_a_double_dash_are_the_app_ones() {
+        assert_eq!(flag(&["--", "--canyon-run"]), Ok(None));
+        assert_eq!(flag(&["--", "--canyon-typo"]), Ok(None));
+        assert_eq!(
+            flag(&["--canyon-plan", "--", "--canyon-run"]),
+            Ok(Some(OnDemand::Plan))
+        );
+    }
+
+    #[test]
+    fn a_misspelled_flag_is_an_error() {
+        for typo in [
+            "--canyon-paln",
+            "--canyon-plan=yes",
+            "--canyon-",
+            "--canyon-RUN",
+        ] {
+            let error = flag(&[typo]).expect_err(typo);
+            assert_eq!(
+                error,
+                format!(
+                    "Unknown flag `{typo}`. Canyon takes `--canyon-plan`, `--canyon-run` or `--canyon-interactive`."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn two_different_flags_are_an_error() {
+        assert_eq!(
+            flag(&["--canyon-plan", "--canyon-run"]),
+            Err(
+                "`--canyon-plan` and `--canyon-run` can't be used together: pass one of them."
+                    .to_owned()
+            )
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_canyon_argument_is_an_error() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let args = [
+            OsStr::from_bytes(b"--canyon-\xff"),
+            OsStr::new("--canyon-run"),
+        ];
+        let error = __on_demand_flag(args).expect_err("a non-UTF-8 `--canyon-` argument");
+        assert!(
+            error.starts_with("Unknown flag `--canyon-\u{fffd}`."),
+            "{error}"
+        );
+        // Without the prefix it's the app's
+        let args = [OsStr::from_bytes(b"\xff"), OsStr::new("--canyon-run")];
+        assert_eq!(__on_demand_flag(args), Ok(Some(OnDemand::Run)));
+    }
+
+    #[test]
+    fn the_unlisted_warning_names_what_the_user_can_do() {
+        assert!(unlisted_warning("lib::A", false).ends_with("list it in `run_with`"));
+        assert!(
+            unlisted_warning("lib::A", true)
+                .ends_with("only the entities of the crate with `#[canyon_sql::main]` are")
+        );
     }
 }

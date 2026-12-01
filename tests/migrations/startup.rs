@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::Duration;
 
-const APP: &str = env!("CARGO_BIN_EXE_startup_app");
-const EMPTY: &str = env!("CARGO_BIN_EXE_startup_empty");
+pub(crate) const APP: &str = env!("CARGO_BIN_EXE_startup_app");
+pub(crate) const EMPTY: &str = env!("CARGO_BIN_EXE_startup_empty");
 const DUPLICATE: &str = env!("CARGO_BIN_EXE_startup_duplicate");
 const HISTORY: &str = "canyon_migration_history";
 pub(crate) const ENABLED: &str = "'enabled'";
-const NOT_AT_STARTUP: &str = "{ enabled = true, at_startup = false }";
+pub(crate) const NOT_AT_STARTUP: &str = "{ enabled = true, at_startup = false }";
 
 /// The `[[canyon_sql.datasources]]` block of `datasource` in `tests/canyon.toml` (the
 /// file `test.sh` points at the local servers), without its header.
@@ -93,8 +93,36 @@ impl AppDir {
         self.output(command).await
     }
 
+    /// Runs `bin` here with `args`, writing `input` to its stdin and then closing it.
+    pub(crate) async fn run_with_input(&self, bin: &str, args: &[&str], input: &str) -> App {
+        use canyon_sql::runtime::tokio::io::AsyncWriteExt;
+        use std::process::Stdio;
+        let mut command = Command::new(bin);
+        command
+            .args(args)
+            .current_dir(&self.0)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("the app starts");
+        let mut stdin = child.stdin.take().expect("a piped stdin");
+        // An app that stopped before reading closes the pipe: its output tells why
+        let _ = stdin.write_all(input.as_bytes()).await;
+        drop(stdin);
+        let output = timeout(Duration::from_secs(120), child.wait_with_output())
+            .await
+            .expect("the app ends within 2 minutes")
+            .expect("the app runs");
+        App(output)
+    }
+
     async fn output(&self, mut command: Command) -> App {
-        command.current_dir(&self.0).kill_on_drop(true);
+        // tokio's `output` inherits stdin: no app may wait on the test's input
+        command
+            .current_dir(&self.0)
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null());
         let output = timeout(Duration::from_secs(120), command.output())
             .await
             .expect("the app ends within 2 minutes")

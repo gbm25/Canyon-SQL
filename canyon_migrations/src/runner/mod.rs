@@ -259,6 +259,7 @@ async fn plan<D: DdlDialect>(
         }
         Err(conflicts) => (Err(conflicts), diff_infos, diff_warnings),
     };
+    let infos = without_declined_tighten(infos, &declined);
     Ok(Planned {
         catalog,
         desired: prepared.desired,
@@ -334,6 +335,23 @@ fn carried_declines(previous: Option<&SnapshotDoc>, desired: &SchemaModel) -> Ve
             })
         })
         .cloned()
+        .collect()
+}
+
+/// `infos` without the tighten offers the user said no to before: the note would send
+/// them to `--canyon-interactive`, which doesn't ask again.
+fn without_declined_tighten(infos: Vec<Info>, declined: &[Declined]) -> Vec<Info> {
+    (infos.into_iter())
+        .filter(|info| match info {
+            Info::Tightenable {
+                table,
+                column,
+                canonical,
+                ..
+            } => !(declined.iter())
+                .any(|d| &d.table == table && &d.column == column && d.column_type == *canonical),
+            _ => true,
+        })
         .collect()
 }
 
@@ -452,6 +470,34 @@ mod tests {
     use crate::dialect::fixtures::{id, q};
     use crate::model::Generated;
     use canyon_core::types::SqlType;
+
+    #[test]
+    fn a_declined_tighten_is_not_offered_again() {
+        let tighten = |column: &str| Info::Tightenable {
+            table: q("league"),
+            column: id(column),
+            column_type: Logical::Known(SqlType::Text { max_len: None }),
+            canonical: SqlType::Text { max_len: Some(50) },
+        };
+        let unmanaged = Info::Unmanaged { table: q("old") };
+        let declined = [Declined {
+            table: q("league"),
+            column: id("region"),
+            column_type: SqlType::Text { max_len: Some(50) },
+        }];
+        let infos = vec![tighten("region"), tighten("name"), unmanaged.clone()];
+        let kept = without_declined_tighten(infos, &declined);
+        assert_eq!(kept, [tighten("name"), unmanaged]);
+        // Another target type than the declined one is offered
+        let other = Declined {
+            column_type: SqlType::Text { max_len: Some(20) },
+            ..declined[0].clone()
+        };
+        assert_eq!(
+            without_declined_tighten(vec![tighten("region")], &[other]),
+            [tighten("region")]
+        );
+    }
 
     #[test]
     fn canyon_tables_go_first() {

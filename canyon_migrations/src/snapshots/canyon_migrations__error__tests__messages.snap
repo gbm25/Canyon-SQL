@@ -5,7 +5,7 @@ expression: "text.join(\"\\n---\\n\")"
 Migrations for datasource `postgres_docker` stopped: 1 conflict, nothing was applied.
 
   1. table `gamer` should be renamed to `player`, but `player` already exists in the database.
-     Drop or rename `player` by hand first, or run `migrate` to choose.
+     Drop or rename `player` by hand first.
 
 Migrations for datasource `mysql_docker` stopped: 1 conflict, nothing was applied.
 
@@ -50,7 +50,7 @@ Migrations for datasource `postgres_docker` can't write the SQL: column `total` 
 ---
 Migrations for datasource `postgres_docker` can't start: the datasource has no connection. Check the datasource in `canyon.toml`.
 ---
-Migrations stopped before anything ran: nothing was applied. Run `migrate` again to answer the questions.
+Migrations stopped before anything ran: nothing was applied. Run the app with `--canyon-interactive` again to answer the questions.
 ---
 Migrations for datasource `mysql_docker` failed at "add column player.age": failed to read Canyon configuration at "canyon.toml": permission denied.
   Statement: ALTER TABLE `player` ADD COLUMN `age` int
@@ -59,7 +59,7 @@ Migrations for datasource `mysql_docker` failed at "add column player.age": fail
   `sqlserver_docker` was not attempted.
   The next run continues with the rest.
 ---
-Migrations for datasource `postgres_docker` stopped: no entities to migrate. Add `#[canyon_entity]` structs to the crate with `#[canyon_sql::main]`, or set `at_startup = false` and call `run_with(&[..])` with the entity lists. Nothing was read or written.
+Migrations for datasource `postgres_docker` stopped: no entities to migrate. Add `#[canyon_entity]` structs to the crate with `#[canyon_sql::main]` (entities of other crates aren't migrated), or set `migrations = 'disabled'` for this datasource. Nothing was read or written.
 ---
 The entities have 2 problems, nothing was applied:
   1. table `player` is declared by more than one entity: app::Player, app::models::Player. Give each its own `table_name`.

@@ -32,8 +32,26 @@ extern crate canyon_migrations;
 /// - Entities of other crates aren't migrated at startup; Canyon prints a warning that
 ///   names them. If the crate of `main` has no `#[canyon_entity]` of its own, the
 ///   migrations stop with an error and the program exits with code 1: set
-///   `at_startup = false` for that datasource.
+///   `migrations = 'disabled'` for that datasource (with `at_startup = false` the
+///   `--canyon-*` flags still stop on it).
 /// - `#[canyon_tokio_test]` doesn't run migrations.
+///
+/// To run them on demand, start the program with one of these flags. Canyon does that
+/// step on every datasource with migrations enabled (`at_startup` or not) and exits
+/// before the body of `main`, so the program's own arguments never see the flag:
+///
+/// | Flag | What it does | Exit code |
+/// |---|---|---|
+/// | `--canyon-plan` | prints what would change, changes nothing | 0, also with conflicts; 1 when Canyon can't start, the entities are wrong or a database can't be read |
+/// | `--canyon-run` | applies the changes | 0, or 1 when the migrations stop |
+/// | `--canyon-interactive` | asks the open questions on the terminal, then applies | 0, or 1 when the migrations stop |
+///
+/// Any other argument starting with `--canyon-` exits with code 2.
+///
+/// ```text
+/// cargo run -- --canyon-plan
+/// ./my_app --canyon-interactive
+/// ```
 ///
 /// The settings of each datasource are in `canyon.toml`, see
 /// [`MigrationsConfig`](::canyon_core::connection::datasources::MigrationsConfig):
@@ -166,6 +184,32 @@ pub fn __init_failed(error: &CanyonError) -> ! {
 pub fn __migrations_failed(error: &canyon_migrations::error::MigrationError) -> ! {
     eprintln!("{error}");
     std::process::exit(1)
+}
+
+/// Used by `#[canyon_sql::main]` after a `--canyon-*` flag: prints what the step did to
+/// stdout and exits with code 0, or the error to stderr and code 1.
+#[cfg(feature = "migrations")]
+#[doc(hidden)]
+pub fn __on_demand_done(outcome: Result<String, canyon_migrations::error::MigrationError>) -> ! {
+    match outcome {
+        Ok(text) => {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(text.as_bytes());
+            let _ = out.flush();
+            std::process::exit(0)
+        }
+        Err(error) => __migrations_failed(&error),
+    }
+}
+
+/// Used by `#[canyon_sql::main]` when a `--canyon-*` argument is wrong: prints `text` to
+/// stderr and exits with code 2, before Canyon starts.
+#[cfg(feature = "migrations")]
+#[doc(hidden)]
+pub fn __bad_flag(text: &str) -> ! {
+    eprintln!("{text}");
+    std::process::exit(2)
 }
 
 /// The top level reexport. Here we define the path to some really important

@@ -8,7 +8,7 @@ Plan for datasource `postgres_docker` (nothing is applied):
            CREATE TABLE "player" ("id" integer GENERATED ALWAYS AS IDENTITY NOT NULL)
   phase 11 add foreign key player (league) to league
            ALTER TABLE "player" ADD CONSTRAINT "fk" FOREIGN KEY ("league") REFERENCES "league" ("id")
-  info: league.region is text, the field needs text(50). It works; `migrate` can tighten it.
+  info: league.region is text, the field needs text(50). It works; run the app with `--canyon-interactive` to tighten it.
 
 Plan for datasource `mysql_docker`: nothing to change.
 

@@ -4,6 +4,7 @@ use crate::dialect::LowerError;
 use crate::introspect::IntrospectError;
 use crate::memory::SnapshotError;
 use crate::model::{Ident, ModelError, QualifiedName};
+use crate::planning::conflict::ANSWER_FLAG;
 use crate::planning::{Conflict, ConflictReport};
 use crate::report::DatasourceReport;
 use canyon_core::error::CanyonError;
@@ -139,7 +140,7 @@ pub enum MigrationError {
         stage: &'static str,
         source: Box<CanyonError>,
     },
-    /// `migrate` was stopped before anything ran.
+    /// `--canyon-interactive` was stopped before anything ran.
     Aborted,
     /// A datasource failed after others were applied: those stay applied, there is no
     /// transaction across databases. The ones after the failed one were not attempted.
@@ -253,7 +254,7 @@ impl fmt::Display for MigrationError {
             ),
             Self::NoEntities { datasource } => write!(
                 f,
-                "Migrations for datasource `{datasource}` stopped: no entities to migrate. Add `#[canyon_entity]` structs to the crate with `#[canyon_sql::main]`, or set `at_startup = false` and call `run_with(&[..])` with the entity lists. Nothing was read or written."
+                "Migrations for datasource `{datasource}` stopped: no entities to migrate. Add `#[canyon_entity]` structs to the crate with `#[canyon_sql::main]` (entities of other crates aren't migrated), or set `migrations = 'disabled'` for this datasource. Nothing was read or written."
             ),
             Self::InvalidEntities(errors) => {
                 write!(
@@ -274,7 +275,7 @@ impl fmt::Display for MigrationError {
             ),
             Self::Aborted => write!(
                 f,
-                "Migrations stopped before anything ran: nothing was applied. Run `migrate` again to answer the questions."
+                "Migrations stopped before anything ran: nothing was applied. Run the app with `{ANSWER_FLAG}` again to answer the questions."
             ),
             Self::PartlyApplied {
                 applied,

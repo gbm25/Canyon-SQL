@@ -12,8 +12,8 @@ mod query_operations;
 mod utils;
 
 use proc_macro::TokenStream as CompilerTokenStream;
-use proc_macro2::TokenStream;
-use quote::quote;
+use proc_macro2::{Span, TokenStream};
+use quote::{quote, quote_spanned};
 use syn::{DeriveInput, Error, parse_macro_input};
 
 use crate::{
@@ -69,6 +69,27 @@ fn derive_operations_tokens(input: CompilerTokenStream, generator: DeriveGenerat
 /// with `at_startup` to the `#[canyon_entity]` structs of this crate. If either
 /// fails, it prints the error and exits with code 1.
 ///
+/// With `migrations`, a flag on the command line runs the migrations on demand instead
+/// of the body: Canyon does the step on every datasource with migrations enabled
+/// (`at_startup` or not), prints what it did and exits. The body never runs, so the
+/// program's own argument parsing never sees the flag.
+///
+/// - `--canyon-plan`: prints the plan, changes nothing. Exit code 0, also with
+///   conflicts; 1 when Canyon can't start, the entities are wrong or a database can't
+///   be read.
+/// - `--canyon-run`: applies the changes. Exit code 0, or 1 when the migrations stop.
+/// - `--canyon-interactive`: asks the open questions (renames, changes that lose data)
+///   on the terminal, then applies. Exit code 0, or 1 when the migrations stop. Answers
+///   can come from a pipe; a closed input stops it.
+///
+/// Any other argument starting with `--canyon-`, or two different flags, exits with code
+/// 2 before Canyon starts. Arguments after `--` are left to the program.
+///
+/// ```text
+/// cargo run -- --canyon-plan
+/// ./my_app --canyon-interactive
+/// ```
+///
 /// The body can use `.await`:
 ///
 /// ```ignore
@@ -98,30 +119,56 @@ pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerT
     let attributes = function.attrs;
     let body = function.block.stmts;
 
-    let migrations_tokens = if cfg!(feature = "migrations") {
-        quote! {
-            if let ::core::result::Result::Err(error) =
-                ::canyon_sql::migrations::__startup(::core::env!("CARGO_CRATE_NAME")).await
-            {
-                ::canyon_sql::__migrations_failed(&error);
+    // A `--canyon-*` flag runs its step and exits: the body never sees the flag
+    let (flag_tokens, migrations_tokens) = if cfg!(feature = "migrations") {
+        let flag = quote_spanned! { Span::mixed_site() =>
+            let __canyon_on_demand =
+                match ::canyon_sql::migrations::__on_demand_flag(::std::env::args_os().skip(1)) {
+                    ::core::result::Result::Ok(__canyon_step) => __canyon_step,
+                    ::core::result::Result::Err(__canyon_text) => ::canyon_sql::__bad_flag(&__canyon_text),
+                };
+        };
+        // Same span as `flag`: it reads `__canyon_on_demand`
+        let migrations = quote_spanned! { Span::mixed_site() =>
+            match __canyon_on_demand {
+                ::core::option::Option::Some(__canyon_step) => ::canyon_sql::__on_demand_done(
+                    ::canyon_sql::migrations::__on_demand(::core::env!("CARGO_CRATE_NAME"), __canyon_step)
+                        .await,
+                ),
+                ::core::option::Option::None => {
+                    if let ::core::result::Result::Err(__canyon_error) =
+                        ::canyon_sql::migrations::__startup(::core::env!("CARGO_CRATE_NAME"))
+                            .await
+                    {
+                        ::canyon_sql::__migrations_failed(&__canyon_error);
+                    }
+                }
             }
-        }
+        };
+        (flag, migrations)
     } else {
-        quote! {}
+        (quote! {}, quote! {})
     };
 
+    // Mixed-site: the body can't see these locals. Binding names are prefixed, because
+    // hygiene doesn't stop a `const` of the same name from turning them into patterns
+    let init_tokens = quote_spanned! { Span::mixed_site() =>
+        if let ::core::result::Result::Err(__canyon_error) =
+            ::canyon_sql::core::Canyon::init().await
+        {
+            ::canyon_sql::__init_failed(&__canyon_error);
+        }
+    };
+
+    // The flag is read before the runtime starts: a bad one exits 2 before Canyon does
     quote! {
         #(#attributes)*
         #visibility #signature {
+            #flag_tokens
             canyon_sql::runtime::get_canyon_tokio_runtime()
                 .handle()
                 .block_on(async {
-                    if let ::core::result::Result::Err(error) =
-                        ::canyon_sql::core::Canyon::init().await
-                    {
-                        ::canyon_sql::__init_failed(&error);
-                    }
-
+                    #init_tokens
                     #migrations_tokens
                     #(#body)*
                 })

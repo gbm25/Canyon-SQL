@@ -45,10 +45,10 @@ Migrations for datasource `postgres_docker` stopped: 46 conflicts, nothing was a
      Write it as `dbo`, or leave `schema` out.
 
   16. table `player` may have been renamed: `gamer` or `athlete` could be its new name.
-     Run `migrate` to choose, or do it in two runs.
+     Run the app with `--canyon-interactive` to choose, or do it in two runs.
 
   17. player: column `age` (integer) was removed and `birth_date` (date) was added.
-     Is it a rename? Run `migrate` to choose, or do it in two steps.
+     Is it a rename? Run the app with `--canyon-interactive` to choose, or do it in two steps.
 
   18. tables `gamer`, `player` swap names. Canyon can't do that in one run.
      Rename one of them to a temporary name first.
@@ -57,13 +57,13 @@ Migrations for datasource `postgres_docker` stopped: 46 conflicts, nothing was a
      Rename one of them to a temporary name first.
 
   20. table `player` should be renamed to `gamer`, but `gamer` already exists in the database.
-     Drop or rename `gamer` by hand first, or run `migrate` to choose.
+     Drop or rename `gamer` by hand first.
 
   21. player: column `nick` should be renamed to `name`, but `name` already exists in the database.
-     Drop or rename `name` by hand first, or run `migrate` to choose.
+     Drop or rename `name` by hand first.
 
   22. Drop column player.nick would lose data.
-     Run `migrate` to confirm it, or set `allow_destructive = true` for this datasource.
+     Run the app with `--canyon-interactive` to confirm it, or set `allow_destructive = true` for this datasource.
 
   23. league: new column `region` is NOT NULL and the table has rows.
      Make the field an `Option`, or add the column as nullable, fill the rows by hand, then make it NOT NULL.
@@ -105,7 +105,7 @@ Migrations for datasource `postgres_docker` stopped: 46 conflicts, nothing was a
      Fix or delete those rows first.
 
   36. league: SQL Server has to rebuild the table (about 2500000 rows) to change its identity column.
-     Run `migrate` to confirm it, or raise `rebuild_confirm_rows`.
+     Run the app with `--canyon-interactive` to confirm it, or raise `rebuild_confirm_rows`.
 
   37. league: `total` is computed from other columns, and "rebuild table league" would rewrite it.
      Canyon doesn't change generated columns: change it by hand, or make the field match the database.

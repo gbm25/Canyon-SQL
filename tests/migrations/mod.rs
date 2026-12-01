@@ -5,6 +5,7 @@ mod crud_schema;
 mod engine;
 mod entity_set;
 mod introspection;
+mod on_demand;
 mod prechecks;
 mod privileges;
 mod raw_idents;

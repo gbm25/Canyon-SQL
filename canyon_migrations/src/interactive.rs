@@ -1,4 +1,4 @@
-//! Conflicts turned into questions for `migrate`, and the answers into decisions.
+//! Conflicts turned into questions for `--canyon-interactive`, and the answers into decisions.
 
 use crate::memory::Declined;
 use crate::model::{ColumnDef, Ident, Logical, QualifiedName};
@@ -380,14 +380,25 @@ fn option_count(question: &Question) -> usize {
     }
 }
 
-/// Asks on `input` and `output`; a closed input aborts.
+/// Asks on `input` and `output`; a closed input aborts, and says so.
 pub fn ask_on(input: &mut impl BufRead, output: &mut impl Write, question: &Question) -> Answer {
     let _ = write!(output, "\n{}", render(question));
     let _ = output.flush();
     loop {
         let mut line = String::new();
         match input.read_line(&mut line) {
-            Ok(0) | Err(_) => return Answer::Abort,
+            Ok(0) => {
+                // `/dev/null`, a closed pipe: never wait for an answer that can't come
+                let _ = writeln!(output, "\n  no answer: the input is closed, stopping.");
+                return Answer::Abort;
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    output,
+                    "\n  no answer: the input can't be read ({error}), stopping."
+                );
+                return Answer::Abort;
+            }
             Ok(_) => {}
         }
         let line = line.trim();
@@ -984,7 +995,12 @@ mod tests {
         assert_eq!(on("YES\n", &qs[4]).0, Answer::Yes);
         // A closed input aborts instead of looping
         for q in &qs {
-            assert_eq!(on("", q).0, Answer::Abort);
+            let (answer, shown) = on("", q);
+            assert_eq!(answer, Answer::Abort);
+            assert!(
+                shown.ends_with("no answer: the input is closed, stopping.\n"),
+                "{shown}"
+            );
         }
         assert_eq!(on("9\n", &qs[0]).0, Answer::Abort);
     }

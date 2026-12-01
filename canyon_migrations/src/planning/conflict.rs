@@ -7,6 +7,9 @@ use crate::op::Op;
 use canyon_core::types::SqlType;
 use std::fmt;
 
+/// The `#[canyon_sql::main]` flag that asks the open questions, named by the messages.
+pub(crate) const ANSWER_FLAG: &str = "--canyon-interactive";
+
 fn names(list: &[Ident]) -> String {
     list.iter()
         .map(|i| format!("`{i}`"))
@@ -395,7 +398,7 @@ impl fmt::Display for Conflict {
                 let list: Vec<String> = candidates.iter().map(|c| format!("`{c}`")).collect();
                 write!(
                     f,
-                    "table `{old}` may have been renamed: {} could be its new name.\n     Run `migrate` to choose, or do it in two runs.",
+                    "table `{old}` may have been renamed: {} could be its new name.\n     Run the app with `{ANSWER_FLAG}` to choose, or do it in two runs.",
                     list.join(" or ")
                 )
             }
@@ -412,7 +415,7 @@ impl fmt::Display for Conflict {
                 };
                 write!(
                     f,
-                    "{table}: column {} was removed and {} was added.\n     Is it a rename? Run `migrate` to choose, or do it in two steps.",
+                    "{table}: column {} was removed and {} was added.\n     Is it a rename? Run the app with `{ANSWER_FLAG}` to choose, or do it in two steps.",
                     fmt_cols(removed),
                     fmt_cols(added)
                 )
@@ -432,15 +435,15 @@ impl fmt::Display for Conflict {
             }
             Self::RenameTargetTaken { old, new } => write!(
                 f,
-                "table `{old}` should be renamed to `{new}`, but `{new}` already exists in the database.\n     Drop or rename `{new}` by hand first, or run `migrate` to choose."
+                "table `{old}` should be renamed to `{new}`, but `{new}` already exists in the database.\n     Drop or rename `{new}` by hand first."
             ),
             Self::ColumnRenameTargetTaken { table, old, new } => write!(
                 f,
-                "{table}: column `{old}` should be renamed to `{new}`, but `{new}` already exists in the database.\n     Drop or rename `{new}` by hand first, or run `migrate` to choose."
+                "{table}: column `{old}` should be renamed to `{new}`, but `{new}` already exists in the database.\n     Drop or rename `{new}` by hand first."
             ),
             Self::Destructive { op } => write!(
                 f,
-                "{} would lose data.\n     Run `migrate` to confirm it, or set `allow_destructive = true` for this datasource.",
+                "{} would lose data.\n     Run the app with `{ANSWER_FLAG}` to confirm it, or set `allow_destructive = true` for this datasource.",
                 capitalize(&op.describe())
             ),
             Self::NotNullOnTableWithRows { table, column } => write!(
@@ -572,7 +575,7 @@ impl fmt::Display for Conflict {
                 estimated_rows,
             } => write!(
                 f,
-                "{table}: SQL Server has to rebuild the table (about {estimated_rows} rows) to change its identity column.\n     Run `migrate` to confirm it, or raise `rebuild_confirm_rows`."
+                "{table}: SQL Server has to rebuild the table (about {estimated_rows} rows) to change its identity column.\n     Run the app with `{ANSWER_FLAG}` to confirm it, or raise `rebuild_confirm_rows`."
             ),
             Self::GeneratedColumn { table, column, op } => write!(
                 f,
@@ -679,13 +682,13 @@ impl fmt::Display for Info {
                 canonical,
             } => write!(
                 f,
-                "info: {table}.{column} is {}, the field needs {}. It works; `migrate` can tighten it.",
+                "info: {table}.{column} is {}, the field needs {}. It works; run the app with `{ANSWER_FLAG}` to tighten it.",
                 type_words(column_type),
                 sql_type_words(*canonical)
             ),
             Self::Unmanaged { table } => write!(
                 f,
-                "info: table `{table}` has no entity anymore. Canyon left it as it is; `migrate` can drop it."
+                "info: table `{table}` has no entity anymore. Canyon left it as it is; drop it by hand if it's not needed."
             ),
         }
     }
