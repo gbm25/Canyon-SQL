@@ -171,9 +171,9 @@ pub async fn introspect(
 
 /// MySQL: the foreign keys into `tables` (database names) that the database has and
 /// `catalog` doesn't show, the ones on tables the login has no right on, read from
-/// `INNODB_FOREIGN`. Empty on the other backends, which show those keys or roll back,
-/// and when the login may not read it (newer servers ask for PROCESS): then the plan
-/// runs as it would without this check.
+/// `INNODB_FOREIGN`. Empty on the other backends, which show those keys or roll back.
+/// `Err` when it can't be read (newer servers ask for PROCESS): the plan runs as it would
+/// without this check, with a warning.
 ///
 /// # Errors
 /// The query fails for another reason, or returns something that can't be read: the run
@@ -184,12 +184,12 @@ pub(crate) async fn hidden_foreign_keys(
     db_type: DatabaseType,
     catalog: &Catalog,
     tables: &[QualifiedName],
-) -> Result<Vec<InnodbForeignKey>, IntrospectError> {
+) -> Result<Result<Vec<InnodbForeignKey>, Unreadable>, IntrospectError> {
     match db_type {
         #[cfg(feature = "mysql")]
         DatabaseType::MySQL => hidden_mysql_keys(conn, catalog, tables).await,
         #[allow(unreachable_patterns)]
-        _ => Ok(Vec::new()),
+        _ => Ok(Ok(Vec::new())),
     }
 }
 
@@ -198,63 +198,82 @@ async fn hidden_mysql_keys(
     conn: &impl DbConnection,
     catalog: &Catalog,
     tables: &[QualifiedName],
-) -> Result<Vec<InnodbForeignKey>, IntrospectError> {
+) -> Result<Result<Vec<InnodbForeignKey>, Unreadable>, IntrospectError> {
     const STAGE: &str = "foreign keys in INNODB_FOREIGN";
     let default = catalog.default_schema.as_str();
-    let names: Vec<String> = (tables.iter())
-        .filter_map(|t| {
+    let asked: Vec<(String, QualifiedName)> = (tables.iter())
+        .map(|t| {
             let schema = t.schema.as_ref().map_or(default, Ident::as_str);
-            mysql::innodb_name(schema, t.name.as_str())
+            (mysql::innodb_name(schema, t.name.as_str()), t.clone())
         })
         .collect();
-    if names.is_empty() {
-        return Ok(Vec::new());
+    if asked.is_empty() {
+        return Ok(Ok(Vec::new()));
     }
+    let names: Vec<String> = asked.iter().map(|(n, _)| n.clone()).collect();
     let mut w = DdlWriter::<<mysql::MysqlReader as Reader>::Dialect>::new();
     mysql::hidden_keys_query(&mut w, &names);
     let st = w.finish();
     let rows = match conn.query_rows(&st.sql, &st.query_params()).await {
         Ok(rows) => rows,
-        Err(source) if can_not_read(&source) => {
-            tracing::info!(
-                "can't read INNODB_FOREIGN (MySQL asks for PROCESS): foreign keys on tables the login has no right on aren't checked"
-            );
-            return Ok(Vec::new());
-        }
-        Err(source) => {
-            return Err(IntrospectError::Query {
-                stage: STAGE,
-                source,
-            });
-        }
+        Err(source) => match unreadable(&source) {
+            Some(why) => {
+                tracing::debug!(error = %source, "can't read INNODB_FOREIGN");
+                return Ok(Err(why));
+            }
+            None => {
+                return Err(IntrospectError::Query {
+                    stage: STAGE,
+                    source,
+                });
+            }
+        },
     };
-    let found = mysql::hidden_keys(&rows, default)?;
-    Ok(not_seen(&catalog.model, found))
+    let seen = seen_keys(&catalog.model, default);
+    let lookup = mysql::HiddenLookup {
+        default_schema: default,
+        asked: &asked,
+        seen: &seen,
+    };
+    mysql::hidden_keys(&rows, &lookup).map(Ok)
 }
 
-/// The login may not read `INNODB_FOREIGN` (1227: no PROCESS; 1142, 1044: no right; 1109:
-/// a server without it).
+/// Why `INNODB_FOREIGN` couldn't be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+pub(crate) enum Unreadable {
+    /// The login may not (1227: no PROCESS; 1142, 1044: no right).
+    NoRight,
+    /// The server has no such table (1109).
+    NoView,
+}
+
+/// `Some` when `error` says `INNODB_FOREIGN` can't be read; any other error is `None`.
 #[cfg(feature = "mysql")]
-fn can_not_read(error: &CanyonError) -> bool {
-    const CODES: [u16; 4] = [1227, 1142, 1044, 1109];
+fn unreadable(error: &CanyonError) -> Option<Unreadable> {
     let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(e) = next {
         if let Some(mysql_async::Error::Server(m)) = e.downcast_ref() {
-            return CODES.contains(&m.code);
+            return match m.code {
+                1227 | 1142 | 1044 => Some(Unreadable::NoRight),
+                1109 => Some(Unreadable::NoView),
+                _ => None,
+            };
         }
         next = e.source();
     }
-    false
+    None
 }
 
-/// The keys of `found` that `model` doesn't have (same table, same name).
+/// `db/name` of every named foreign key `model` has, as `INNODB_FOREIGN` writes its `ID`
+/// (key names are unique per database on MySQL).
 #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
-fn not_seen(model: &SchemaModel, found: Vec<InnodbForeignKey>) -> Vec<InnodbForeignKey> {
-    (found.into_iter())
-        .filter(|k| {
-            !model.table(&k.table).is_some_and(|t| {
-                (t.foreign_keys.iter()).any(|fk| fk.name.as_ref() == Some(&k.name))
-            })
+fn seen_keys(model: &SchemaModel, default_schema: &str) -> Vec<String> {
+    (model.tables.iter())
+        .flat_map(|(name, t)| {
+            let db = name.schema.as_ref().map_or(default_schema, Ident::as_str);
+            (t.foreign_keys.iter())
+                .filter_map(move |fk| fk.name.as_ref().map(|n| format!("{db}/{n}")))
         })
         .collect()
 }
@@ -887,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_keys_leave_out_what_the_catalog_shows() {
+    fn seen_keys_are_written_like_innodb_ids() {
         let q = |s: &str| QualifiedName::parse(s).unwrap();
         let id = Ident::from_catalog;
         let mut t1 = TableDef::builder("E1", "t1")
@@ -899,23 +918,21 @@ mod tests {
             name: Some(id("seen_fkey")),
             ..ForeignKey::new(vec![id("r")], q("t0"), vec![id("id")])
         });
-        let model = SchemaModel::from_tables(vec![t1]).unwrap();
-        let key = |table: &str, name: &str| InnodbForeignKey {
-            table: q(table),
-            name: id(name),
-            columns: vec![id("r")],
-            ref_table: q("t0"),
-            ref_columns: vec![id("id")],
-        };
-        let found = vec![
-            key("s1.t1", "seen_fkey"),
-            key("s1.t1", "other_fkey"),
-            key("s2.t1", "seen_fkey"),
-        ];
-        assert_eq!(
-            not_seen(&model, found),
-            [key("s1.t1", "other_fkey"), key("s2.t1", "seen_fkey")]
-        );
+        let mut t2 = TableDef::builder("E2", "t2")
+            .column("r", SqlType::Int, true)
+            .build()
+            .unwrap();
+        t2.foreign_keys.push(ForeignKey {
+            name: Some(id("t2_fkey")),
+            ..ForeignKey::new(vec![id("r")], q("t0"), vec![id("id")])
+        });
+        // No name: nothing to compare
+        t2.foreign_keys
+            .push(ForeignKey::new(vec![id("r")], q("t0"), vec![id("id")]));
+        let model = SchemaModel::from_tables(vec![t1, t2]).unwrap();
+        let mut seen = seen_keys(&model, "shop-prod");
+        seen.sort();
+        assert_eq!(seen, ["s1/seen_fkey", "shop-prod/t2_fkey"]);
     }
 
     /// No right to read `INNODB_FOREIGN`, or no such table: today's behaviour. Anything
@@ -932,10 +949,15 @@ mod tests {
             }))
             .into()
         };
-        for code in [1227, 1142, 1044, 1109] {
-            assert!(can_not_read(&server(code)), "{code}");
+        for code in [1227, 1142, 1044] {
+            assert_eq!(
+                unreadable(&server(code)),
+                Some(Unreadable::NoRight),
+                "{code}"
+            );
         }
-        assert!(!can_not_read(&server(2013)));
-        assert!(!can_not_read(&server(1205)));
+        assert_eq!(unreadable(&server(1109)), Some(Unreadable::NoView));
+        assert_eq!(unreadable(&server(2013)), None);
+        assert_eq!(unreadable(&server(1205)), None);
     }
 }

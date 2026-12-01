@@ -3,10 +3,12 @@
 //! and the snapshot last.
 
 use super::render::render_ops;
-use super::restore::{ToRestore, to_restore};
+use super::restore::{Kind, ToRestore, to_restore};
 use super::{Staged, quiet_release};
 use crate::dialect::{DdlDialect, fk_name};
-use crate::error::{ForeignKeyBack, MigrationError, Restore, chain, history_error, is_lock_wait};
+use crate::error::{
+    ForeignKeyBack, KeyPlan, MigrationError, Restore, chain, history_error, is_lock_wait,
+};
 use crate::memory::{HISTORY_TABLE, HistoryRow, SnapshotDoc, insert_history, insert_snapshot};
 use crate::model::QualifiedName;
 use crate::op::{Ctx, Op, Statement};
@@ -321,9 +323,10 @@ impl Run<'_> {
         }
     }
 
-    /// Adds back the foreign keys the ops that ran dropped and a later op was going to
-    /// add back, each with a history row (when the table is there). Best effort: a key
-    /// that fails is listed, and the rest go on. `None` when there's no such key.
+    /// Adds back every foreign key the ops that ran dropped (also the ones the plan drops
+    /// for good, unless they have options Canyon doesn't write), each with a history row
+    /// (when the table is there). Best effort: a key that fails or can't come back is
+    /// listed, and the rest go on. `None` when there's no such key.
     async fn restore_foreign_keys<D: DdlDialect>(&self, failed_add: bool) -> Option<Restore> {
         let staged = self.staged;
         let catalog = &staged.catalog;
@@ -341,7 +344,7 @@ impl Run<'_> {
                         table.clone(),
                         name.clone(),
                         Vec::new(),
-                        false,
+                        KeyPlan::Unknown,
                     )),
                     _ => None,
                 })
@@ -369,11 +372,28 @@ impl Run<'_> {
             table,
             key,
             final_table,
-            add_failed,
+            kind,
         } in keys
         {
             let name = (key.name.clone()).unwrap_or_else(|| fk_name(&table, &key.columns));
-            let next_run = managed(&final_table);
+            let (plan, add_failed) = match kind {
+                Kind::Planned { add_failed } if managed(&final_table) => {
+                    (KeyPlan::NextRun, add_failed)
+                }
+                Kind::Planned { add_failed } => (KeyPlan::NoEntity, add_failed),
+                Kind::ForGood => (KeyPlan::ForGood, false),
+                Kind::ForGoodWithOptions(options) => {
+                    let plan = KeyPlan::ForGoodWithOptions(options);
+                    let back = ForeignKeyBack::new(table, name, Vec::new(), plan);
+                    restore.not_restored.push(back);
+                    continue;
+                }
+                Kind::Gone => {
+                    let back = ForeignKeyBack::new(table, name, Vec::new(), KeyPlan::Gone);
+                    restore.not_restored.push(back);
+                    continue;
+                }
+            };
             let op = format!("add back foreign key {name} of {table} (the run failed)");
             let add = Op::AddForeignKey {
                 table: table.clone(),
@@ -383,13 +403,13 @@ impl Run<'_> {
                 Ok(statements) => statements,
                 Err(e) => {
                     tracing::warn!(datasource = %staged.datasource, run_id = self.run_id, op, error = %e, "can't write a foreign key to add back");
-                    let back = ForeignKeyBack::new(table, name, Vec::new(), next_run);
+                    let back = ForeignKeyBack::new(table, name, Vec::new(), plan);
                     restore.not_restored.push(back);
                     continue;
                 }
             };
             let sql: Vec<String> = statements.iter().map(|st| st.sql.clone()).collect();
-            let back = ForeignKeyBack::new(table, name, sql, next_run);
+            let back = ForeignKeyBack::new(table, name, sql, plan);
             // Its own add is what failed: running it again would fail the same way
             if add_failed {
                 restore.not_restored.push(back);

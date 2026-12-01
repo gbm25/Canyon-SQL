@@ -703,6 +703,13 @@ pub enum Warning {
         column_type: Logical,
         field: SqlType,
     },
+    /// MySQL: the plan changes `tables` in a way a foreign key into them could block, and
+    /// the login can't read `INNODB_FOREIGN` (no `PROCESS`, or, with `no_view`, the server
+    /// has no such table), so the keys of tables it has no right on weren't checked.
+    HiddenKeysUnchecked {
+        tables: Vec<QualifiedName>,
+        no_view: bool,
+    },
 }
 
 impl fmt::Display for Warning {
@@ -719,6 +726,24 @@ impl fmt::Display for Warning {
                 type_words(column_type),
                 sql_type_words(*field)
             ),
+            Self::HiddenKeysUnchecked { tables, no_view } => {
+                let tables: Vec<String> = tables.iter().map(|t| format!("`{t}`")).collect();
+                let tables = tables.join(", ");
+                let keys = "for foreign keys the login can't see";
+                let fails = "If one blocks a change, the run fails halfway.";
+                let select = "grant this login `SELECT` on the tables that have such keys";
+                if *no_view {
+                    write!(
+                        f,
+                        "warning: Canyon couldn't check {tables} {keys}: this server has no `information_schema.INNODB_FOREIGN`. {fails} To let Canyon see them, {select}."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "warning: Canyon couldn't check {tables} {keys}: reading `information_schema.INNODB_FOREIGN` needs the `PROCESS` privilege. {fails} To check them before anything runs, run the migrations with a login that has `PROCESS` (better a separate one: `PROCESS` also lets it see every session's statements on the server), or {select}."
+                    )
+                }
+            }
         }
     }
 }
@@ -1002,8 +1027,16 @@ mod tests {
             column_type: Logical::Known(SqlType::Text { max_len: Some(100) }),
             field: SqlType::Text { max_len: None },
         };
+        let unchecked = Warning::HiddenKeysUnchecked {
+            tables: vec![q("t0"), q("reports.daily")],
+            no_view: false,
+        };
+        let no_view = Warning::HiddenKeysUnchecked {
+            tables: vec![q("t0")],
+            no_view: true,
+        };
         insta::assert_snapshot!(format!(
-            "{i}\n{w}\n{}",
+            "{i}\n{w}\n{}\n{unchecked}\n{no_view}",
             Info::Unmanaged { table: q("old_t") }
         ));
     }

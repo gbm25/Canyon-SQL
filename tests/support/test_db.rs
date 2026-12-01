@@ -28,12 +28,16 @@ const MAX_DB_NAME_LEN: usize = PREFIX.len() + 10 + 1 + 8 + 1 + MAX_TAG_LEN;
 pub const MAX_SCHEMA_SUFFIX_LEN: usize = MAX_NAME_LEN - MAX_DB_NAME_LEN - 1;
 
 /// `canyon_test_<created_at as 10 digits>_<suffix as 8 hex>_<tag>`, tag reduced to
-/// `[a-z0-9_]` (`db` if empty), so [`created_at`] always reads it back.
+/// `[a-z0-9_-]` (`db` if empty), so [`created_at`] always reads it back. The `-` is there
+/// for tests on database names with characters other than `[a-z0-9_]`.
 pub fn db_name(tag: &str, created_at: u64, suffix: u32) -> String {
     let mut tag: String = tag
         .chars()
         .map(|c| c.to_ascii_lowercase())
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .map(|c| match c {
+            'a'..='z' | '0'..='9' | '-' => c,
+            _ => '_',
+        })
         .take(MAX_TAG_LEN)
         .collect();
     if tag.is_empty() {
@@ -62,7 +66,7 @@ pub fn is_stale(name: &str, now: u64) -> bool {
     created_at(name).is_some_and(|t| now.saturating_sub(t) > STALE_AFTER_SECS)
 }
 
-/// `true` if `name` starts with [`PREFIX`], is at most 63 bytes and only has `[a-z0-9_]`.
+/// `true` if `name` starts with [`PREFIX`], is at most 63 bytes and only has `[a-z0-9_-]`.
 /// Only such names are ever written into SQL here.
 pub fn is_safe_name(name: &str) -> bool {
     name.starts_with(PREFIX) && name.len() <= MAX_NAME_LEN && name.bytes().all(is_name_byte)
@@ -71,11 +75,13 @@ pub fn is_safe_name(name: &str) -> bool {
 /// `true` if `suffix` is 1 to [`MAX_SCHEMA_SUFFIX_LEN`] characters of `[a-z0-9_]`,
 /// the suffixes [`TestDb::schema`] takes.
 pub fn is_valid_schema_suffix(suffix: &str) -> bool {
-    !suffix.is_empty() && suffix.len() <= MAX_SCHEMA_SUFFIX_LEN && suffix.bytes().all(is_name_byte)
+    !suffix.is_empty()
+        && suffix.len() <= MAX_SCHEMA_SUFFIX_LEN
+        && suffix.bytes().all(|b| b != b'-' && is_name_byte(b))
 }
 
 fn is_name_byte(b: u8) -> bool {
-    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
+    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
 }
 
 pub(crate) fn now_secs() -> u64 {

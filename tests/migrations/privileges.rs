@@ -18,7 +18,7 @@ use crate::support::test_db::{
 };
 use crate::support::{db_test, db_test_on};
 #[cfg(feature = "mysql")]
-use canyon_migrations::error::Restore;
+use canyon_migrations::error::{KeyPlan, Restore};
 use canyon_migrations::planning::{Conflict, NotRestorable};
 use canyon_sql::CanyonResult;
 use canyon_sql::connection::{DatabaseConnector, DbConnection};
@@ -824,7 +824,7 @@ db_test_on!(
             "{err}"
         );
         let not = &restore.as_ref().expect("keys").not_restored[0];
-        assert!(not.next_run, "{err}");
+        assert_eq!(not.plan, KeyPlan::NextRun, "{err}");
         assert!(
             not.statements[0].contains("ADD CONSTRAINT `t2_r_fkey`"),
             "{err}"
@@ -889,6 +889,203 @@ db_test_on!(
                 assert!(version > (8, 0, 16), "{version:?} refuses it");
             }
         }
+        Ok(())
+    }
+);
+
+// ---- MySQL: names with other characters, warnings, keys dropped for good
+
+/// The plan's warnings for `desired`, as `conn` sees the database (MySQL).
+#[cfg(feature = "mysql")]
+async fn mysql_warnings(
+    conn: &DatabaseConnector,
+    desired: &[canyon_migrations::model::TableDef],
+    d: &canyon_migrations::planning::Decisions,
+) -> CanyonResult<Vec<canyon_migrations::planning::Warning>> {
+    use canyon_sql::query::querybuilder::syntax::dialect::MySql;
+    let mut s = super::runner::settings(5);
+    s.allow_destructive = d.allow_destructive;
+    let staged =
+        canyon_migrations::runner::prepare_one::<MySql>(conn, "uniques", desired, &s, d, false)
+            .await?;
+    Ok(staged.warnings().to_vec())
+}
+
+/// `t0 (id_old, c0)` as `T0` makes it, plus `c1` when `c1`, or with `id_old` a
+/// `BIGINT` when `wider`.
+#[cfg(feature = "mysql")]
+fn t0_as(wider: bool, c1: bool) -> canyon_migrations::model::TableDef {
+    use canyon_migrations::model::TableDef;
+    use canyon_sql::core::SqlType::{BigInt, Int};
+    let t = TableDef::builder("T0", "t0")
+        .column("id_old", if wider { BigInt } else { Int }, false)
+        .primary_key(None)
+        .column("c0", Int, true);
+    let t = if c1 { t.column("c1", Int, true) } else { t };
+    t.build().unwrap()
+}
+
+// The database's name has a `-` (the test's tag), and so has the hidden table's.
+// `INNODB_FOREIGN` writes them as they are (no `@002d`, also for `résumé`): both hidden
+// keys stop the plan
+#[cfg(feature = "mysql")]
+#[canyon_sql::macros::canyon_tokio_test]
+fn mysql_hidden_keys_with_other_characters() {
+    use canyon_migrations::model::Ident;
+    TestDb::with(crate::constants::MYSQL_DS, "hidden-dash", async |db| {
+        assert!(db.name().ends_with("_hidden-dash"), "{}", db.name());
+        let s1 = db.schema("s1");
+        let main = db.name();
+        exec(db, &[T0]).await?;
+        for (table, key) in [("monthly-summary", "k_summary"), ("résumé", "k_resume")] {
+            let sql = format!(
+                "CREATE TABLE `{s1}`.`{table}` (id INT NOT NULL PRIMARY KEY, r INT NULL, \
+                 CONSTRAINT `{key}` FOREIGN KEY (r) REFERENCES `{main}`.t0 (id_old))"
+            );
+            let create_schema = format!("CREATE DATABASE IF NOT EXISTS `{s1}`");
+            exec(db, &[&create_schema, &sql]).await?;
+        }
+        let desired = [t0_as(true, false)];
+        let d = decisions(true);
+        let hidden = |table: &str, key: &str| Conflict::HiddenForeignKey {
+            table: q("t0"),
+            columns: vec![id("id_old")],
+            name: id(key),
+            // Names Canyon's entities can't have: as the catalog gives them
+            referenced_by: canyon_migrations::model::QualifiedName {
+                schema: Some(Ident::from_catalog(&s1)),
+                name: Ident::from_catalog(table),
+            },
+        };
+        let want = [
+            hidden("résumé", "k_resume"),
+            hidden("monthly-summary", "k_summary"),
+        ];
+        let with =
+            Grants::own_database_only(db).and(|u| format!("GRANT PROCESS ON *.* TO '{u}'@'%'"));
+        as_login(db, &with, async |conn| {
+            refuses_on(conn, db, &desired, &d, &want).await
+        })
+        .await
+    })
+    .await?;
+}
+
+// A login without PROCESS on a server that asks for it: a change that could break a key
+// into `t0` gets a warning that the hidden keys weren't checked; a change that can't
+// doesn't. On 8.0.16 any login reads `INNODB_FOREIGN`: the conflict instead
+db_test_on!(
+    mysql_no_process_warns_when_a_key_could_break,
+    "mysql",
+    crate::constants::MYSQL_DS,
+    async |db| {
+        use canyon_migrations::planning::Warning;
+        let s1 = fk_from_s1(db, false).await?;
+        let version = mysql_version(db).await?;
+        let d = decisions(true);
+        as_login(db, &Grants::own_database_only(db), async |conn| {
+            let added = [t0_as(false, true)];
+            assert_eq!(
+                mysql_warnings(conn, &added, &d).await?,
+                [],
+                "no key at risk"
+            );
+            let wider = [t0_as(true, false)];
+            if version <= NO_PROCESS_UP_TO {
+                let hidden = hidden_key(&format!("{s1}.t1"), "t0", "id_old");
+                return refuses_on(conn, db, &wider, &d, &[hidden]).await;
+            }
+            let warnings = mysql_warnings(conn, &wider, &d).await?;
+            assert_eq!(
+                warnings,
+                [Warning::HiddenKeysUnchecked {
+                    tables: vec![q("t0")],
+                    no_view: false,
+                }]
+            );
+            let text = warnings[0].to_string();
+            assert!(
+                text.contains("couldn't check `t0` for foreign keys the login can't see")
+                    && text.contains("a login that has `PROCESS` (better a separate one")
+                    && text.contains("`SELECT` on the tables"),
+                "{text}"
+            );
+            Ok(())
+        })
+        .await
+    }
+);
+
+// `t2`'s entity no longer has its foreign key: the plan drops it for good. A run that
+// fails (on purpose) after the drop adds it back too, and the next run drops it again
+db_test_on!(
+    mysql_a_failed_run_adds_back_a_key_the_plan_drops,
+    "mysql",
+    crate::constants::MYSQL_DS,
+    async |db| {
+        use canyon_migrations::model::TableDef;
+        use canyon_sql::core::SqlType::Int;
+        exec(
+            db,
+            &[
+                T0,
+                "CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, r INT NULL, \
+                 CONSTRAINT t2_r_fkey FOREIGN KEY (r) REFERENCES t0 (id_old))",
+            ],
+        )
+        .await?;
+        let t2 = TableDef::builder("T2", "t2")
+            .column("id", Int, false)
+            .primary_key(None)
+            .column("r", Int, true)
+            .build()
+            .unwrap();
+        let desired = [t0_as(false, true), t2];
+        let d = decisions(true);
+        let want = [
+            "1 drop foreign key t2_r_fkey of t2",
+            "4 add column t0.c1 (integer)",
+        ];
+        let planned = plan_on(db.conn(), db, &desired, &d).await?;
+        assert_eq!(
+            planned.map(|ops| shown(&ops)),
+            Ok(owned(&want)),
+            "planned ops"
+        );
+        let before = read(db, &[]).await;
+        // Canyon's two tables, then the drop
+        let err = run_failing_on(db.conn(), &desired, &d, 3)
+            .await
+            .expect_err("a forced failure");
+        let MigrationError::Apply { restore, .. } = &err else {
+            panic!("not an apply error: {err}");
+        };
+        assert_eq!(
+            keys_back(restore),
+            (owned(&["t2.t2_r_fkey"]), vec![]),
+            "{err}"
+        );
+        let back = &restore.as_ref().expect("keys").restored[0];
+        assert!(back.plan == KeyPlan::ForGood, "{err}");
+        assert!(
+            err.to_string().contains(
+                "Canyon added back the foreign keys it had dropped: `t2_r_fkey` of `t2` (the plan drops it)."
+            ),
+            "{err}"
+        );
+        assert_eq!(read(db, &[]).await.model, before.model, "as before");
+        let history = texts(
+            db,
+            "SELECT CONCAT(op, ': ', status) FROM canyon_migration_history ORDER BY id",
+        )
+        .await?;
+        let last = history.last().cloned().flatten();
+        assert_eq!(
+            last.as_deref(),
+            Some("add back foreign key t2_r_fkey of t2 (the run failed): ok")
+        );
+        applies_on(db.conn(), db, &desired, &d, &want).await?;
+        assert_eq!(fk_names(db, "t2").await, Vec::<String>::new(), "dropped");
         Ok(())
     }
 );

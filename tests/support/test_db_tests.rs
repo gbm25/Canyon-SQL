@@ -29,6 +29,14 @@ fn db_name_sanitizes_and_truncates_the_tag() {
 }
 
 #[test]
+fn db_name_keeps_dashes() {
+    let name = db_name("hidden-dash", 1_760_000_000, 1);
+    assert_eq!(name, "canyon_test_1760000000_00000001_hidden-dash");
+    assert!(is_safe_name(&name), "{name}");
+    assert_eq!(created_at(&name), Some(1_760_000_000));
+}
+
+#[test]
 fn longest_db_name_leaves_room_for_a_schema_suffix() {
     let name = db_name(&"t".repeat(100), u64::from(u32::MAX), u32::MAX);
     let companion = format!("{name}_{}", "s".repeat(MAX_SCHEMA_SUFFIX_LEN));

@@ -1,8 +1,10 @@
-//! After a failed run on MySQL, the foreign keys the run dropped to make a change and
-//! hadn't added back yet. MySQL can't roll back DDL, and a key on a table without an
-//! entity is never planned again once it's gone: the run adds them back before it
-//! returns the error.
+//! After a failed run on MySQL, the foreign keys the run dropped and hadn't added back
+//! yet. MySQL can't roll back DDL, and a key on a table without an entity is never
+//! planned again once it's gone: the run adds them all back before it returns the error,
+//! also the ones the plan drops for good (the run didn't finish, so the database stays as
+//! close to how it was as it can).
 
+use crate::dialect::fk_name;
 use crate::model::{ForeignKey, QualifiedName, SchemaModel, same_columns};
 use crate::op::Op;
 use crate::planning::{PlannedOp, apply_in_memory};
@@ -14,8 +16,23 @@ pub(super) struct ToRestore {
     pub key: ForeignKey,
     /// Its table once the whole plan ran (the name an entity has).
     pub final_table: QualifiedName,
-    /// The op that failed was this key's own add: not run again.
-    pub add_failed: bool,
+    pub kind: Kind,
+}
+
+/// What the plan does with a key the run dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// A later op adds it back. `add_failed`: that op is the one that failed, so it
+    /// isn't run again.
+    Planned { add_failed: bool },
+    /// No op adds it back.
+    ForGood,
+    /// No op adds it back, and it has options Canyon doesn't write: it would come back
+    /// without them, so it isn't added back.
+    ForGoodWithOptions(String),
+    /// An op that ran dropped its table or one of its columns (or what it points at): it
+    /// can't come back. `table` and `key` are as they were when it was dropped.
+    Gone,
 }
 
 /// `fk` of `table` once `op` ran: renames followed, `None` once its table or one of its
@@ -83,6 +100,29 @@ fn follow(table: &mut QualifiedName, fk: &mut ForeignKey, op: &Op) -> Option<()>
     Some(())
 }
 
+/// What the ops that ran after its drop did to a key.
+enum Ran {
+    /// Still dropped, with the names they left it.
+    Dropped(QualifiedName, ForeignKey),
+    /// One of them added it back already.
+    AddedBack,
+    /// One of them dropped its table or a column.
+    Gone,
+}
+
+/// `fk` of `table` through `ran`, the ops that ran after its drop.
+fn follow_ran(mut table: QualifiedName, mut fk: ForeignKey, ran: &[PlannedOp]) -> Ran {
+    for p in ran {
+        if adds(&p.op, &table, &fk) {
+            return Ran::AddedBack;
+        }
+        if follow(&mut table, &mut fk, &p.op).is_none() {
+            return Ran::Gone;
+        }
+    }
+    Ran::Dropped(table, fk)
+}
+
 /// `fk` of `table` through `ops`, in order.
 fn follow_all<'a>(
     mut table: QualifiedName,
@@ -95,11 +135,12 @@ fn follow_all<'a>(
     Some((table, fk))
 }
 
-/// The keys that the first `done` ops of `ops` dropped (each as the database had it then)
-/// and that a later op, not run, was going to add back, plus the database as the `done`
-/// ops left it (what to write them against). A key the plan drops for good stays
-/// dropped: that's part of what the run was for. `failed_add`: the statement that failed
-/// was `ops[done]`'s own; when that op is a key's add, the key is marked `add_failed`.
+/// Every key that the first `done` ops of `ops` dropped (each as the database had it
+/// then, with the names the ops that ran left it), plus the database as the `done` ops
+/// left it (what to write them against). Also a key the plan drops for good, since the
+/// run didn't finish; not when every op ran (only Canyon's own write after them failed),
+/// nor when an op that ran made a key with its name. `failed_add`: the statement that
+/// failed was `ops[done]`'s own; when that op is a key's add, the key is marked.
 ///
 /// # Errors
 /// An op can't be applied to the model (a bug: the plan was checked the same way).
@@ -120,24 +161,57 @@ pub(super) fn to_restore(
                     .iter()
                     .find(|fk| fk.name.as_ref() == Some(name))
             })
-            && let Some((now_table, now_key)) = follow_all(table.clone(), fk.clone(), &ran[k + 1..])
-            && let Some((last_table, last_key)) =
-                follow_all(now_table.clone(), now_key.clone(), left)
-            && left.iter().any(|p| adds(&p.op, &last_table, &last_key))
         {
-            let add_failed = failed_add
-                && left
-                    .first()
-                    .is_some_and(|p| adds(&p.op, &last_table, &last_key));
-            found.push(ToRestore {
-                table: now_table,
-                key: now_key,
-                final_table: last_table,
-                add_failed,
-            });
+            let entry = match follow_ran(table.clone(), fk.clone(), &ran[k + 1..]) {
+                Ran::AddedBack => None,
+                Ran::Dropped(now_table, now_key) => {
+                    let last = follow_all(now_table.clone(), now_key.clone(), left);
+                    let added =
+                        |p: &PlannedOp| (last.as_ref()).is_some_and(|(t, key)| adds(&p.op, t, key));
+                    let kind = if left.iter().any(added) {
+                        Kind::Planned {
+                            add_failed: failed_add && left.first().is_some_and(added),
+                        }
+                    } else {
+                        match &now_key.extra.options {
+                            Some(options) => Kind::ForGoodWithOptions(options.clone()),
+                            None => Kind::ForGood,
+                        }
+                    };
+                    Some(ToRestore {
+                        final_table: last.map_or_else(|| now_table.clone(), |(t, _)| t),
+                        table: now_table,
+                        key: now_key,
+                        kind,
+                    })
+                }
+                Ran::Gone => Some(ToRestore {
+                    table: table.clone(),
+                    key: fk.clone(),
+                    final_table: table.clone(),
+                    kind: Kind::Gone,
+                }),
+            };
+            found.extend(entry);
         }
         state = apply_in_memory(&state, std::slice::from_ref(&planned.op))?;
     }
+    found.retain(|r| match r.kind {
+        Kind::Planned { .. } => true,
+        // Every op ran: the plan is done, its drops stay
+        _ if left.is_empty() => false,
+        Kind::Gone => true,
+        // An op that ran made a key with this name (pointed elsewhere): adding this one
+        // back would clash
+        Kind::ForGood | Kind::ForGoodWithOptions(_) => {
+            let named = |fk: &ForeignKey| {
+                (fk.name.clone()).unwrap_or_else(|| fk_name(&r.table, &fk.columns))
+            };
+            let name = named(&r.key);
+            !(state.table(&r.table))
+                .is_some_and(|t| t.foreign_keys.iter().any(|fk| named(fk) == name))
+        }
+    });
     Ok((found, state))
 }
 
@@ -177,6 +251,11 @@ mod tests {
 
     /// `t0 (id PK, n)` and `s1.t1 (id, r → t0 (id))`, the key named `t1_r_fkey`.
     fn actual() -> SchemaModel {
+        actual_with(None)
+    }
+
+    /// [`actual`], the key with `options`.
+    fn actual_with(options: Option<&str>) -> SchemaModel {
         let t0 = TableDef::builder("E0", "t0")
             .column("id", Int, false)
             .primary_key(None)
@@ -189,7 +268,9 @@ mod tests {
             .column("r", Int, true)
             .build()
             .unwrap();
-        t1.foreign_keys.push(fk("r", "t0", "id"));
+        let mut key = fk("r", "t0", "id");
+        key.extra.options = options.map(str::to_owned);
+        t1.foreign_keys.push(key);
         SchemaModel::from_tables(vec![introspected(t0), introspected(t1)]).unwrap()
     }
 
@@ -229,26 +310,80 @@ mod tests {
             table: q("s1.t1"),
             key: fk("r", "t0", "id"),
             final_table: q("s1.t1"),
-            add_failed: false,
+            kind: Kind::Planned { add_failed: false },
         };
         // Failed at the type change, or (a forced failure) just before the add
         assert_eq!(restored(&ops, 1), std::slice::from_ref(&want));
         assert_eq!(restored(&ops, 2), std::slice::from_ref(&want));
         // The add itself failed: marked, so it isn't run again
         let (found, _) = to_restore(&actual(), &ops, 2, true).unwrap();
-        assert!(found[0].add_failed);
+        assert_eq!(found[0].kind, Kind::Planned { add_failed: true });
         // A failure at the type change isn't the add's
         let (found, _) = to_restore(&actual(), &ops, 1, true).unwrap();
-        assert!(!found[0].add_failed);
+        assert_eq!(found[0].kind, Kind::Planned { add_failed: false });
         // Not dropped yet, or added back already
         assert_eq!(restored(&ops, 0), []);
         assert_eq!(restored(&ops, 3), []);
     }
 
     #[test]
-    fn a_key_dropped_for_good_stays_dropped() {
+    fn a_key_dropped_for_good_comes_back_too() {
         let ops = [drop_key(), alter_n()];
-        assert_eq!(restored(&ops, 1), []);
+        let want = ToRestore {
+            table: q("s1.t1"),
+            key: fk("r", "t0", "id"),
+            final_table: q("s1.t1"),
+            kind: Kind::ForGood,
+        };
+        assert_eq!(restored(&ops, 1), [want]);
+        // Not dropped yet
+        assert_eq!(restored(&ops, 0), []);
+        // Every op ran (only Canyon's own write after them failed): the plan is done
+        assert_eq!(restored(&ops, 2), []);
+    }
+
+    #[test]
+    fn a_key_dropped_for_good_with_options_is_not_added_back() {
+        let ops = [drop_key(), alter_n()];
+        let found = to_restore(&actual_with(Some("ON DELETE CASCADE")), &ops, 1, false)
+            .unwrap()
+            .0;
+        assert_eq!(
+            found[0].kind,
+            Kind::ForGoodWithOptions("ON DELETE CASCADE".into())
+        );
+        // A key the plan adds back: as the plan would
+        let ops = [drop_key(), alter_n(), add_back("t0", "id")];
+        let found = to_restore(&actual_with(Some("ON DELETE CASCADE")), &ops, 1, false)
+            .unwrap()
+            .0;
+        assert_eq!(found[0].kind, Kind::Planned { add_failed: false });
+    }
+
+    #[test]
+    fn a_key_whose_target_a_later_op_drops_keeps_its_table() {
+        let drop_t0 = planned(Op::DropTable(q("t0")));
+        let ops = [drop_key(), alter_n(), drop_t0];
+        let found = restored(&ops, 1);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].kind, Kind::ForGood);
+        assert_eq!(found[0].final_table, q("s1.t1"));
+    }
+
+    #[test]
+    fn a_key_whose_name_an_op_that_ran_reused_is_left_alone() {
+        // Re-pointed under the same name: the new key to `t0 (n)` is `t1_r_fkey` too
+        let unique_n = planned(Op::AddUnique {
+            table: q("t0"),
+            key: crate::model::UniqueKey {
+                name: None,
+                columns: vec![id("n")],
+            },
+        });
+        let ops = [drop_key(), unique_n, add_back("t0", "n"), alter_n()];
+        assert_eq!(restored(&ops, 3), []);
+        // Before the new key: the old one comes back
+        assert_eq!(restored(&ops, 2)[0].kind, Kind::ForGood);
     }
 
     #[test]
@@ -281,12 +416,23 @@ mod tests {
     }
 
     #[test]
-    fn a_key_whose_column_is_gone_is_not_added_back() {
+    fn a_key_whose_column_is_gone_is_listed_as_gone() {
         let drop_r = planned(Op::DropColumn {
             table: q("s1.t1"),
             column: id("r"),
         });
-        let ops = [drop_key(), drop_r, add_back("t0", "id")];
+        let ops = [drop_key(), drop_r, alter_n()];
+        let found = restored(&ops, 2);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].kind, Kind::Gone);
+        assert_eq!(found[0].key, fk("r", "t0", "id"), "as it was dropped");
+        // Failed before the column went: it comes back
+        assert_eq!(restored(&ops, 1)[0].kind, Kind::ForGood);
+    }
+
+    #[test]
+    fn a_key_added_back_by_a_later_op_that_ran_is_left_alone() {
+        let ops = [drop_key(), add_back("t0", "id"), alter_n()];
         assert_eq!(restored(&ops, 2), []);
     }
 }

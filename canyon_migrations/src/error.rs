@@ -10,8 +10,12 @@ use crate::report::DatasourceReport;
 use canyon_core::error::CanyonError;
 use std::fmt;
 
-/// What a failed MySQL run did with the foreign keys it had dropped to make a change and
-/// not added back yet: MySQL can't roll back DDL, so Canyon adds them back itself.
+/// What a failed MySQL run did with the foreign keys it had dropped and not added back
+/// yet: MySQL can't roll back DDL, so Canyon adds them back itself. Every key the run
+/// dropped, also the ones the plan drops for good (unless every op ran and only Canyon's
+/// own write after them failed): the run didn't finish, so the database stays as close
+/// to how it was as it can. Each add back copies the table that has the
+/// key (MySQL checks its rows), so it can take a while on a big table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Restore {
@@ -26,10 +30,30 @@ pub struct ForeignKeyBack {
     pub table: QualifiedName,
     pub name: Ident,
     /// The SQL that adds it back. Empty when Canyon can't write it, or (a bug) can't
-    /// tell whether the plan meant to add it back: then check it by hand.
+    /// follow the ops that ran: then check it by hand.
     pub statements: Vec<String>,
-    /// Its table has an entity: the next run adds it back.
-    pub next_run: bool,
+    /// What the plan does with it.
+    pub plan: KeyPlan,
+}
+
+/// What the plan of a failed run does with a key the run dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyPlan {
+    /// The plan adds it back and its table has an entity: the next run adds it back.
+    NextRun,
+    /// The plan adds it back, but its table has no entity: only this run would have.
+    NoEntity,
+    /// The plan drops it for good: the next run drops it again.
+    ForGood,
+    /// The plan drops it for good, and it has options Canyon doesn't write (`ON DELETE
+    /// CASCADE`): not added back, since it would come back without them.
+    ForGoodWithOptions(String),
+    /// The run dropped its table or one of its columns (or what it points at) before it
+    /// failed: it can't come back. Its names are the ones it had when it was dropped.
+    Gone,
+    /// Canyon couldn't follow the ops that ran (a bug): check it by hand.
+    Unknown,
 }
 
 impl ForeignKeyBack {
@@ -37,13 +61,13 @@ impl ForeignKeyBack {
         table: QualifiedName,
         name: Ident,
         statements: Vec<String>,
-        next_run: bool,
+        plan: KeyPlan,
     ) -> Self {
         Self {
             table,
             name,
             statements,
-            next_run,
+            plan,
         }
     }
 }
@@ -52,7 +76,12 @@ impl fmt::Display for Restore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let named = |k: &ForeignKeyBack| format!("`{}` of `{}`", k.name, k.table);
         if !self.restored.is_empty() {
-            let keys: Vec<String> = self.restored.iter().map(named).collect();
+            let keys: Vec<String> = (self.restored.iter())
+                .map(|k| match k.plan {
+                    KeyPlan::ForGood => format!("{} (the plan drops it)", named(k)),
+                    _ => named(k),
+                })
+                .collect();
             write!(
                 f,
                 "\n  Canyon added back the foreign keys it had dropped: {}.",
@@ -65,17 +94,30 @@ impl fmt::Display for Restore {
                 "\n  Canyon couldn't add back these foreign keys it had dropped:"
             )?;
             for k in &self.not_restored {
-                let what = named(k);
-                if k.next_run {
-                    write!(f, "\n    - {what}: the next run adds it back")?;
-                } else if k.statements.is_empty() {
-                    write!(f, "\n    - {what}: Canyon can't write it, add it by hand")?;
-                } else {
-                    write!(
+                write!(f, "\n    - {}: ", named(k))?;
+                let sql = k.statements.join("; ");
+                match (&k.plan, sql.is_empty()) {
+                    (KeyPlan::Gone, _) => write!(f, "its table or a column is gone")?,
+                    (KeyPlan::Unknown, _) => write!(
                         f,
-                        "\n    - {what}: add it by hand: {}",
-                        k.statements.join("; ")
-                    )?;
+                        "Canyon can't tell what the plan does with it, check it by hand"
+                    )?,
+                    (KeyPlan::NextRun, _) => write!(f, "the next run adds it back")?,
+                    (KeyPlan::ForGood, true) => {
+                        write!(f, "the plan drops it (the next run drops it again)")?;
+                    }
+                    (KeyPlan::ForGood, false) => write!(
+                        f,
+                        "the plan drops it (the next run drops it again). Its SQL: {sql}"
+                    )?,
+                    (KeyPlan::ForGoodWithOptions(options), _) => write!(
+                        f,
+                        "the plan drops it (the next run drops it again), and Canyon can't write it with `{options}`"
+                    )?,
+                    (KeyPlan::NoEntity, true) => {
+                        write!(f, "Canyon can't write it, add it by hand")?
+                    }
+                    (KeyPlan::NoEntity, false) => write!(f, "add it by hand: {sql}")?,
                 }
             }
         }
@@ -502,16 +544,34 @@ mod tests {
                 transactional: false,
                 rolled_back: false,
                 restore: Some(Box::new(Restore {
-                    restored: vec![ForeignKeyBack::new(q("player"), id("player_league_fkey"), Vec::new(), true)],
+                    restored: vec![
+                        ForeignKeyBack::new(q("player"), id("player_league_fkey"), Vec::new(), KeyPlan::NextRun),
+                        ForeignKeyBack::new(q("player"), id("player_old_fkey"), Vec::new(), KeyPlan::ForGood),
+                    ],
                     not_restored: vec![
                         ForeignKeyBack::new(
                             q("reports.summary"),
                             id("summary_league_fkey"),
                             vec!["ALTER TABLE `reports`.`summary` ADD CONSTRAINT `summary_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)".into()],
-                            false,
+                            KeyPlan::NoEntity,
                         ),
-                        ForeignKeyBack::new(q("player"), id("player_team_fkey"), Vec::new(), true),
-                        ForeignKeyBack::new(q("reports.daily"), id("daily_league_fkey"), Vec::new(), false),
+                        ForeignKeyBack::new(q("player"), id("player_team_fkey"), Vec::new(), KeyPlan::NextRun),
+                        ForeignKeyBack::new(q("reports.daily"), id("daily_league_fkey"), Vec::new(), KeyPlan::NoEntity),
+                        ForeignKeyBack::new(
+                            q("reports.weekly"),
+                            id("weekly_league_fkey"),
+                            vec!["ALTER TABLE `reports`.`weekly` ADD CONSTRAINT `weekly_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)".into()],
+                            KeyPlan::ForGood,
+                        ),
+                        ForeignKeyBack::new(q("reports.monthly"), id("monthly_league_fkey"), Vec::new(), KeyPlan::ForGood),
+                        ForeignKeyBack::new(
+                            q("reports.yearly"),
+                            id("yearly_league_fkey"),
+                            Vec::new(),
+                            KeyPlan::ForGoodWithOptions("ON DELETE CASCADE".into()),
+                        ),
+                        ForeignKeyBack::new(q("stats"), id("stats_league_fkey"), Vec::new(), KeyPlan::Gone),
+                        ForeignKeyBack::new(q("odds"), id("odds_league_fkey"), Vec::new(), KeyPlan::Unknown),
                     ],
                 })),
             },

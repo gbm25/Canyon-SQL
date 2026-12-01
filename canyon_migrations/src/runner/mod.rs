@@ -15,7 +15,7 @@ pub use canyon_core::connection::datasources::MigrationsConfig;
 
 use crate::dialect::{DdlDialect, SNAPSHOT_TABLE};
 use crate::error::MigrationError;
-use crate::introspect::{Catalog, hidden_foreign_keys, introspect};
+use crate::introspect::{Catalog, Unreadable, hidden_foreign_keys, introspect};
 use crate::memory::{
     Declined, LEGACY_TABLE, SnapshotDoc, canyon_tables, read_legacy, read_snapshot,
 };
@@ -248,11 +248,14 @@ async fn plan<D: DdlDialect>(
         prepared.conflicts,
     ) {
         Ok(plan) => {
-            let hidden = hidden_key_conflicts(session, datasource, &catalog, &plan.ops).await?;
+            let (hidden, unchecked) =
+                hidden_key_conflicts(session, datasource, &catalog, &plan.ops).await?;
             if hidden.is_empty() {
                 let mut ops = plan.ops;
                 let outcome = add_canyon_tables(&mut ops, &catalog.canyon_tables).map(|()| ops);
-                (outcome, plan.infos, plan.warnings)
+                let mut warnings = plan.warnings;
+                warnings.extend(unchecked);
+                (outcome, plan.infos, warnings)
             } else {
                 (Err(hidden), diff_infos, diff_warnings)
             }
@@ -273,17 +276,17 @@ async fn plan<D: DdlDialect>(
 
 /// MySQL: the foreign keys `INNODB_FOREIGN` shows into the tables the plan changes, that
 /// the catalog didn't (the login has no right on their table), and that the plan breaks.
-/// Only read when an op could break one.
+/// Only read when an op could break one; when the login can't read it, a warning instead.
 async fn hidden_key_conflicts(
     session: &Session,
     datasource: &str,
     catalog: &Catalog,
     ops: &[PlannedOp],
-) -> Result<Vec<Conflict>, MigrationError> {
+) -> Result<(Vec<Conflict>, Option<Warning>), MigrationError> {
     let ops = || ops.iter().map(|p| &p.op);
     let tables = hidden::at_risk(&catalog.model, ops());
     if tables.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let keys = hidden_foreign_keys(session, session.db_type(), catalog, &tables)
         .await
@@ -291,7 +294,16 @@ async fn hidden_key_conflicts(
             datasource: datasource.to_owned(),
             source: Box::new(source),
         })?;
-    Ok(hidden::conflicts(&catalog.model, ops(), &keys))
+    Ok(match keys {
+        Ok(keys) => (hidden::conflicts(&catalog.model, ops(), &keys), None),
+        Err(why) => {
+            let no_view = why == Unreadable::NoView;
+            (
+                Vec::new(),
+                Some(Warning::HiddenKeysUnchecked { tables, no_view }),
+            )
+        }
+    })
 }
 
 async fn read(

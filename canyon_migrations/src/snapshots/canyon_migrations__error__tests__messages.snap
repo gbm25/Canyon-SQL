@@ -38,11 +38,16 @@ Migrations for datasource `mysql_docker` failed at "add column player.age": fail
 Migrations for datasource `mysql_docker` failed at "drop primary key of league": failed to read Canyon configuration at "canyon.toml": permission denied.
   Statement: ALTER TABLE `league` DROP PRIMARY KEY
   Statements before this one stay applied (MySQL can't roll back schema changes); the next run continues from here.
-  Canyon added back the foreign keys it had dropped: `player_league_fkey` of `player`.
+  Canyon added back the foreign keys it had dropped: `player_league_fkey` of `player`, `player_old_fkey` of `player` (the plan drops it).
   Canyon couldn't add back these foreign keys it had dropped:
     - `summary_league_fkey` of `reports.summary`: add it by hand: ALTER TABLE `reports`.`summary` ADD CONSTRAINT `summary_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)
     - `player_team_fkey` of `player`: the next run adds it back
     - `daily_league_fkey` of `reports.daily`: Canyon can't write it, add it by hand
+    - `weekly_league_fkey` of `reports.weekly`: the plan drops it (the next run drops it again). Its SQL: ALTER TABLE `reports`.`weekly` ADD CONSTRAINT `weekly_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)
+    - `monthly_league_fkey` of `reports.monthly`: the plan drops it (the next run drops it again)
+    - `yearly_league_fkey` of `reports.yearly`: the plan drops it (the next run drops it again), and Canyon can't write it with `ON DELETE CASCADE`
+    - `stats_league_fkey` of `stats`: its table or a column is gone
+    - `odds_league_fkey` of `odds`: Canyon can't tell what the plan does with it, check it by hand
 ---
 Migrations for datasource `postgres_docker` ran, but committing them failed: failed to read Canyon configuration at "canyon.toml": permission denied. The outcome is unknown: check the database and `canyon_migration_history` before the next run.
 ---
