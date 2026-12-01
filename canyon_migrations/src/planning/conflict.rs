@@ -56,11 +56,16 @@ pub enum ModelIssue {
         target: QualifiedName,
         target_column: Ident,
     },
+    /// A foreign key column whose type isn't the type of the column it references:
+    /// `column_type` is the field's, `target_type` the target's (its field's, or the
+    /// database's column when the target's entity isn't in this run: another crate's).
     ForeignKeyType {
         table: QualifiedName,
         column: Ident,
+        column_type: Logical,
         target: QualifiedName,
         target_column: Ident,
+        target_type: Logical,
     },
     ForeignKeyNotKey {
         table: QualifiedName,
@@ -131,11 +136,15 @@ impl fmt::Display for ModelIssue {
             Self::ForeignKeyType {
                 table,
                 column,
+                column_type,
                 target,
                 target_column,
+                target_type,
             } => write!(
                 f,
-                "{table}: `{column}` and the column it references, `{target}.{target_column}`, have different types.\n     Use the same type (and `length`) on both fields."
+                "{table}: `{column}` is {}, but the column it references, `{target}.{target_column}`, is {}.\n     Use the same type (and `length`) on both fields.",
+                type_words(column_type),
+                type_words(target_type)
             ),
             Self::ForeignKeyNotKey {
                 table,
@@ -779,8 +788,10 @@ mod tests {
             Conflict::InvalidModel(ModelIssue::ForeignKeyType {
                 table: q("player"),
                 column: id("league"),
+                column_type: Logical::Known(SqlType::BigInt),
                 target: q("league"),
                 target_column: id("id"),
+                target_type: Logical::Known(SqlType::Int),
             }),
             Conflict::InvalidModel(ModelIssue::ForeignKeyNotKey {
                 table: q("player"),

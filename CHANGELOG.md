@@ -34,6 +34,7 @@ Year format is defined as: `YYYY-m-d`
 - **Breaking:** With `migrations` and SQL Server or MySQL enabled, a `String` primary key, foreign key or `unique` column needs `#[canyon_column(length = n)]`
 - **Breaking:** With `migrations`, a `foreign_key` must reference the other entity's primary key, a field marked `#[canyon_column(unique)]`, or a column with a UNIQUE constraint in the database. On MySQL any unique index counts; on PostgreSQL and SQL Server only a constraint does, so make a `CREATE UNIQUE INDEX` a constraint. Otherwise the migrations stop with a conflict and nothing is applied
 - **Breaking:** With `migrations`, an entity with a foreign key to a table that isn't a Canyon entity is a compile error
+- **Breaking:** With `migrations`, a `foreign_key` field must have the same type (and `length`) as the column it references, `i64` to an `i64` key for example. Otherwise the migrations stop with a conflict that names both types (`bigint` and `integer`) and nothing is applied
 - **Breaking:** `#[canyon_entity]` above `#[derive(...)]` is an error when a field has `#[canyon_column]`, `#[primary_key]` or `#[foreign_key]`: put the derives first
 - **Breaking:** `table_name` or `schema` declared twice in `#[canyon_entity]` is an error
 - **Breaking:** With `migrations`, `table_name` and `schema` must be valid identifiers, and a generic struct can't be an entity unless it has `#[canyon_crud(maps_to = ...)]`
@@ -44,6 +45,7 @@ Year format is defined as: `YYYY-m-d`
 - `canyon_core::connection::datasources::Migrations` is now `Simple(MigrationsSwitch)` or `Full(MigrationsConfig)`: `Migrations::Enabled` is `Migrations::Simple(MigrationsSwitch::Enabled)`
 - With `migrations`, `#[canyon_sql::main]` migrates the datasources with `at_startup` (the default) to the `#[canyon_entity]` structs of its own crate, before the body of `main`. Entities of other crates aren't migrated there. With no entities the migrations stop with an error. The migration lock is only taken when a database isn't up to date, so instances that start at once don't wait for each other
 - A warning for a `#[canyon_entity]` that isn't migrated goes to stderr when the application has no `tracing` subscriber
+- When the startup migrations changed something or have a warning, `#[canyon_sql::main]` prints their summary to stderr: it migrates before `main`'s body, so a `tracing` subscriber set there isn't there yet. An up to date start prints nothing
 - `#[canyon_sql::main]` prints the error and exits with code 1 when Canyon can't start or the migrations fail, instead of panicking
 - An error in `canyon.toml` keeps its line and column, but no longer prints the quoted line or the value it read, which can hold a password. Its `Debug` output doesn't print the file either
 - More than one `#[canyon_entity]` per file is allowed. Two entities can't share a table, and entities declared inside functions can't share a path

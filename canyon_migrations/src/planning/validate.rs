@@ -96,8 +96,10 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
                     (Some(t), Some(c)) if t.ty != c.ty => push(ModelIssue::ForeignKeyType {
                         table: table.name.clone(),
                         column: column.clone(),
+                        column_type: c.ty.clone(),
                         target: fk.ref_table.clone(),
                         target_column: target_column.clone(),
+                        target_type: t.ty.clone(),
                     }),
                     _ => {}
                 }
@@ -643,6 +645,7 @@ mod tests {
     #[test]
     #[cfg(feature = "postgres")]
     fn fk_type_mismatch() {
+        use crate::planning::test_support::{id, q};
         let m = model(vec![
             league(),
             TableDef::builder("Player", "player")
@@ -651,10 +654,23 @@ mod tests {
                 .build()
                 .unwrap(),
         ]);
-        assert!(matches!(
-            issues::<PgDialect>(&m)[..],
-            [Conflict::InvalidModel(ModelIssue::ForeignKeyType { .. })]
-        ));
+        let found = issues::<PgDialect>(&m);
+        assert_eq!(
+            found,
+            [Conflict::InvalidModel(ModelIssue::ForeignKeyType {
+                table: q("player"),
+                column: id("league"),
+                column_type: Logical::Known(SqlType::BigInt),
+                target: q("league"),
+                target_column: id("id"),
+                target_type: Logical::Known(SqlType::Int),
+            })]
+        );
+        let text = found[0].to_string();
+        assert!(
+            text.contains("`league` is bigint") && text.contains("is integer"),
+            "{text}"
+        );
     }
 
     /// `t` with a primary key on `a` and `b`, texts of those lengths.

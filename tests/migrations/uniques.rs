@@ -9,7 +9,7 @@ use super::runner::{id, q, settings};
 use crate::support::test_db::TestDb;
 use crate::support::{db_test, db_test_on};
 use canyon_migrations::introspect::Catalog;
-use canyon_migrations::model::{Generated, TableDef, TableDefBuilder};
+use canyon_migrations::model::{Generated, Logical, TableDef, TableDefBuilder};
 use canyon_migrations::op::Param;
 use canyon_migrations::planning::{Conflict, Decisions, ModelIssue, NotRestorable};
 use canyon_migrations::report::RenderedOp;
@@ -427,6 +427,39 @@ db_test!(fk_to_a_plain_column_is_refused, async |db| {
     refuses(db, &[entries(true)], &d, &want).await?;
     refuses(db, &[details(false), entries(true)], &d, &want).await?;
     assert!(read(db, &[]).await.model.table(&q("entries")).is_none());
+    Ok(())
+});
+
+// ---- a foreign key of another type than its target
+
+db_test!(fk_type_mismatch_names_both_types, async |db| {
+    exec(db, &[HAND_DETAILS]).await?;
+    let d = decisions(false);
+    let entries_int = b("Entries", "entries")
+        .column("id", INT, false)
+        .primary_key(None)
+        .column("details_id", INT, true)
+        .foreign_key("details", "external_id")
+        .build()
+        .unwrap();
+    let want = [Conflict::InvalidModel(ModelIssue::ForeignKeyType {
+        table: q("entries"),
+        column: id("details_id"),
+        column_type: Logical::Known(INT),
+        target: q("details"),
+        target_column: id("external_id"),
+        target_type: Logical::Known(BIG),
+    })];
+    // The target read from the database (test-only: in an app a foreign key always points
+    // at an entity, here one of another crate that isn't in the run), then the target's
+    // entity in the same run
+    refuses(db, std::slice::from_ref(&entries_int), &d, &want).await?;
+    refuses(db, &[details(false), entries_int], &d, &want).await?;
+    let text = want[0].to_string();
+    assert!(
+        text.contains("`details_id` is integer, but the column it references, `details.external_id`, is bigint."),
+        "{text}"
+    );
     Ok(())
 });
 

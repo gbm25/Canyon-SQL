@@ -11,6 +11,10 @@
 //!   The database's message goes to `debug` only, it may quote row values.
 //! - `warn`: giving back a session, or recording the history of a failure, failed.
 //! - `debug`: each statement applied.
+//! - `info` (`warn` when a datasource has a warning): the startup report.
+//!
+//! At startup without a subscriber, the report (only when something was applied or
+//! warned) and the warnings go to stderr.
 
 pub use crate::error::MigrationError;
 pub use crate::interactive::{Answer, Prompt, Question, StdinPrompt};
@@ -143,8 +147,43 @@ pub async fn __startup(own_crate: &'static str) -> Result<(), MigrationError> {
         return Ok(());
     };
     let report = run_unlocked_first(&targets, &desired).await?;
-    tracing::info!(%report, "migrations at startup");
+    tell_startup(&report);
     Ok(())
+}
+
+/// The startup report: through `tracing` when a subscriber is set (a `warn` event when a
+/// datasource has a warning, else `info`); else on stderr, like [`warn`], when a
+/// datasource changed something or has a warning ([`startup_text`]).
+fn tell_startup(report: &Report) {
+    if tracing::dispatcher::has_been_set() {
+        if report.datasources.iter().any(|d| !d.warnings.is_empty()) {
+            tracing::warn!(%report, "migrations at startup");
+        } else {
+            tracing::info!(%report, "migrations at startup");
+        }
+    } else if let Some(text) = startup_text(report) {
+        to_stderr(&text);
+    }
+}
+
+/// Writes `text` to stderr, ignoring a failed write: a message that can't be shown
+/// isn't worth stopping a started app for (`eprint!` panics when the write fails, e.g.
+/// a pipe whose reader is gone).
+fn to_stderr(text: &str) {
+    use std::io::Write as _;
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
+}
+
+/// What a startup run without a `tracing` subscriber prints: the whole report when a
+/// datasource applied statements or has a warning, nothing when every one is up to date
+/// (an app starts often; its infos show up again on the next change).
+fn startup_text(report: &Report) -> Option<String> {
+    let changed = |d: &DatasourceReport| d.statements > 0 || !d.warnings.is_empty();
+    report
+        .datasources
+        .iter()
+        .any(changed)
+        .then(|| report.to_string())
 }
 
 /// The step a `#[canyon_sql::main]` flag asks for, done instead of the app's body.
@@ -361,7 +400,7 @@ fn warn(text: &str) {
     if tracing::dispatcher::has_been_set() {
         tracing::warn!("{text}");
     } else {
-        eprintln!("warning: {text}");
+        to_stderr(&format!("warning: {text}\n"));
     }
 }
 
@@ -1325,5 +1364,54 @@ mod tests {
             unlisted_warning("lib::A", true)
                 .ends_with("only the entities of the crate with `#[canyon_sql::main]` are")
         );
+    }
+
+    fn ds(name: &str, statements: usize, warnings: usize, infos: usize) -> DatasourceReport {
+        DatasourceReport {
+            datasource: name.into(),
+            run_id: "run-1".into(),
+            statements,
+            duration: std::time::Duration::from_millis(12),
+            infos: (0..infos)
+                .map(|_| crate::planning::Info::Unmanaged { table: q("old") })
+                .collect(),
+            warnings: (0..warnings)
+                .map(|_| crate::planning::Warning::Narrower {
+                    table: q("t"),
+                    column: id("c"),
+                    column_type: Logical::Known(SqlType::Int),
+                    field: SqlType::BigInt,
+                })
+                .collect(),
+        }
+    }
+
+    /// Without a subscriber, a startup that changed something prints the whole report.
+    #[test]
+    fn startup_text_when_something_ran() {
+        let report = Report {
+            datasources: vec![ds("pg", 3, 0, 1), ds("mysql", 0, 0, 0)],
+        };
+        let text = startup_text(&report).expect("statements ran");
+        assert_eq!(text, report.to_string());
+        assert!(
+            text.starts_with("Migrations for datasource `pg`: 3 statements applied in 12 ms"),
+            "{text}"
+        );
+        assert!(text.contains("`mysql`: nothing to change"), "{text}");
+    }
+
+    /// A warning is printed even when nothing ran; up to date with infos only is quiet.
+    #[test]
+    fn startup_text_warnings_and_quiet_runs() {
+        let warned = Report {
+            datasources: vec![ds("pg", 0, 1, 0)],
+        };
+        assert_eq!(startup_text(&warned), Some(warned.to_string()));
+        let quiet = Report {
+            datasources: vec![ds("pg", 0, 0, 2), ds("mysql", 0, 0, 0)],
+        };
+        assert_eq!(startup_text(&quiet), None);
+        assert_eq!(startup_text(&Report::default()), None);
     }
 }

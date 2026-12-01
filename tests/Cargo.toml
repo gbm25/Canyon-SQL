@@ -38,6 +38,12 @@ name = "startup_clubs"
 path = "fixtures/startup_clubs.rs"
 required-features = ["migrations"]
 
+# The startup steps of `#[canyon_sql::main]` with a `tracing` subscriber set first
+[[bin]]
+name = "startup_traced"
+path = "fixtures/startup_traced.rs"
+required-features = ["migrations"]
+
 # A standalone migrator (no `#[canyon_sql::main]`) for `entity_lib`'s entities, run by
 # the `migrations::entity_set` tests
 [[bin]]

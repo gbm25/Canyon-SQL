@@ -67,7 +67,9 @@ fn derive_operations_tokens(input: CompilerTokenStream, generator: DeriveGenerat
 /// Initializes Canyon inside its Tokio runtime before executing the user's
 /// `main` body. With the `migrations` feature, it then migrates the datasources
 /// with `at_startup` to the `#[canyon_entity]` structs of this crate. If either
-/// fails, it prints the error and exits with code 1.
+/// fails, it prints the error and exits with code 1. When that run applies something
+/// or has a warning, it prints the summary to stderr; an up to date start prints
+/// nothing.
 ///
 /// With `migrations`, a flag on the command line runs the migrations on demand instead
 /// of the body: Canyon does the step on every datasource with migrations enabled
@@ -150,6 +152,8 @@ pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerT
         (quote! {}, quote! {})
     };
 
+    // `tests/fixtures/startup_traced.rs` copies these steps by hand (init, then the `None`
+    // arm of `migrations` above): keep it in line when they change.
     // Mixed-site: the body can't see these locals. Binding names are prefixed, because
     // hygiene doesn't stop a `const` of the same name from turning them into patterns
     let init_tokens = quote_spanned! { Span::mixed_site() =>

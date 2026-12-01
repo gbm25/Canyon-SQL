@@ -16,6 +16,7 @@ use std::time::Duration;
 pub(crate) const APP: &str = env!("CARGO_BIN_EXE_startup_app");
 pub(crate) const EMPTY: &str = env!("CARGO_BIN_EXE_startup_empty");
 const DUPLICATE: &str = env!("CARGO_BIN_EXE_startup_duplicate");
+const TRACED: &str = env!("CARGO_BIN_EXE_startup_traced");
 const HISTORY: &str = "canyon_migration_history";
 pub(crate) const ENABLED: &str = "'enabled'";
 pub(crate) const NOT_AT_STARTUP: &str = "{ enabled = true, at_startup = false }";
@@ -192,7 +193,13 @@ pub(crate) async fn migrates_once_at_startup(datasource: &str) -> CanyonResult<(
             db.name(),
             &startup_toml(datasource, db.name(), ENABLED, None),
         );
-        dir.run(APP, None).await.assert_ok("started");
+        // No `tracing` subscriber at startup: the summary goes to stderr
+        let first = dir.run(APP, None).await;
+        first.assert_ok("started");
+        let summary = format!("Migrations for datasource `{datasource}`: ");
+        let stderr = first.stderr();
+        assert_eq!(stderr.matches(&summary).count(), 1, "{stderr}");
+        assert!(stderr.contains(" statements applied in "), "{stderr}");
 
         let catalog = read(db, &[]).await;
         assert_eq!(tables(&catalog), ["startup_leagues", "startup_players"]);
@@ -206,11 +213,17 @@ pub(crate) async fn migrates_once_at_startup(datasource: &str) -> CanyonResult<(
         let applied = rows(db, &history).await?;
         assert!(applied > 0);
 
-        dir.run(APP, None).await.assert_ok("started");
+        let second = dir.run(APP, None).await;
+        second.assert_ok("started");
         assert_eq!(
             rows(db, &history).await?,
             applied,
             "the second run is a no-op"
+        );
+        assert!(
+            !second.stderr().contains(&summary),
+            "up to date prints nothing: {}",
+            second.stderr()
         );
 
         dir.write(&startup_toml(datasource, db.name(), NOT_AT_STARTUP, None));
@@ -221,6 +234,38 @@ pub(crate) async fn migrates_once_at_startup(datasource: &str) -> CanyonResult<(
     .await
 }
 per_backend!(migrates_once_at_startup, super::migrates_once_at_startup);
+
+/// With a `tracing` subscriber set before the startup, the summary is a `tracing` event
+/// only: it shows once, on every run, never also on stderr on its own.
+pub(crate) async fn startup_report_goes_through_tracing(datasource: &str) -> CanyonResult<()> {
+    TestDb::with(datasource, "startup_traced", async |db| {
+        let dir = AppDir::new(
+            db.name(),
+            &startup_toml(datasource, db.name(), ENABLED, None),
+        );
+        let summary = format!("Migrations for datasource `{datasource}`: ");
+        for want in [" statements applied in ", "nothing to change"] {
+            let app = dir.run(TRACED, None).await;
+            app.assert_ok("started");
+            let stderr = app.stderr();
+            assert_eq!(stderr.matches(&summary).count(), 1, "{stderr}");
+            let line = (stderr.lines())
+                .find(|l| l.contains(&summary))
+                .unwrap_or_default();
+            assert!(
+                line.starts_with("INFO migrations at startup report=") && line.contains(want),
+                "{stderr}"
+            );
+        }
+        assert_eq!(tables(&read(db, &[]).await), ["startup_traced"]);
+        Ok(())
+    })
+    .await
+}
+per_backend!(
+    startup_report_goes_through_tracing,
+    super::startup_report_goes_through_tracing
+);
 
 /// `at_startup = false` and `migrations = 'disabled'` leave a new database untouched.
 pub(crate) async fn not_at_startup_touches_nothing(datasource: &str) -> CanyonResult<()> {
