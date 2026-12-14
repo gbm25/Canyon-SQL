@@ -129,6 +129,11 @@ pub(crate) async fn a_rename_question_on_demand(datasource: &str) -> CanyonResul
             "stdout: {}",
             app.stdout()
         );
+        assert_eq!(
+            app.stderr().trim_end(),
+            "Aborted: nothing was applied.",
+            "the conflicts aren't repeated after an abort"
+        );
         unchanged(read(db, &[]).await);
 
         // 1: the rename; then yes to dropping the columns `startup_leagues` doesn't have

@@ -10,8 +10,8 @@ Migrations for datasource `postgres_docker` stopped: 46 conflicts, nothing was a
   2. player: `league` references `league.id`, which is neither an entity nor a table in the database.
      Check `foreign_key(references = ...)`.
 
-  3. player: `league` is bigint, but the column it references, `league.id`, is integer.
-     Use the same type (and `length`) on both fields.
+  3. player: `league` is `bigint` (Rust `i64`), but the column it references, `league.id`, is `integer` (Rust `i32`).
+     Change `league` to `i32`.
 
   4. player: the foreign key (`league`, `season`) must reference the primary key of `league`, a column marked `#[canyon_column(unique)]`, or columns with a UNIQUE constraint in the database.
      Point it at the key column(s), or mark the target field `#[canyon_column(unique)]`.

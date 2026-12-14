@@ -1005,9 +1005,10 @@ db_test_on!(
             );
             let text = warnings[0].to_string();
             assert!(
-                text.contains("couldn't check `t0` for foreign keys the login can't see")
-                    && text.contains("a login that has `PROCESS` (better a separate one")
-                    && text.contains("`SELECT` on the tables"),
+                text.contains(
+                    "couldn't check `t0` for hidden foreign keys: it needs the `PROCESS` privilege"
+                ) && text.contains("`SELECT` on the tables that have those keys")
+                    && text.ends_with("another login that has `PROCESS`."),
                 "{text}"
             );
             Ok(())

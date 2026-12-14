@@ -1,8 +1,11 @@
 //! Checks on the desired model before anything is compared.
 
-use super::conflict::{Conflict, Limit, ModelIssue};
+use super::conflict::{Conflict, Limit, ModelIssue, ShownType};
 use crate::dialect::{DdlDialect, fk_name, is_canyon_unique, uq_name};
-use crate::model::{Ident, Logical, QualifiedName, SchemaModel, TableDef, UniqueKey, same_columns};
+use crate::model::{
+    ColumnDef, Ident, Logical, QualifiedName, SchemaModel, TableDef, UniqueKey, same_columns,
+    sql_type_words,
+};
 use canyon_core::types::SqlType;
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -96,10 +99,10 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
                     (Some(t), Some(c)) if t.ty != c.ty => push(ModelIssue::ForeignKeyType {
                         table: table.name.clone(),
                         column: column.clone(),
-                        column_type: c.ty.clone(),
+                        column_type: shown::<D>(c),
                         target: fk.ref_table.clone(),
                         target_column: target_column.clone(),
-                        target_type: t.ty.clone(),
+                        target_type: shown::<D>(t),
                     }),
                     _ => {}
                 }
@@ -209,6 +212,21 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
         }
     }
     out
+}
+
+/// `column`'s type as this backend writes it, with Canyon's type.
+fn shown<D: DdlDialect>(column: &ColumnDef) -> ShownType {
+    let sql = match &column.ty {
+        Logical::Known(ty) => D::type_sql(*ty)
+            .map(|sql| sql.as_str().to_owned())
+            .unwrap_or_else(|_| sql_type_words(*ty)),
+        Logical::Other(native) => native.raw.as_str().to_owned(),
+    };
+    let ty = match &column.ty {
+        Logical::Known(ty) => Some(*ty),
+        Logical::Other(_) => None,
+    };
+    ShownType::new(sql, ty, column.nullable)
 }
 
 /// The longest index entry of a key on `columns` of `table`, as `D` counts it.
@@ -660,16 +678,125 @@ mod tests {
             [Conflict::InvalidModel(ModelIssue::ForeignKeyType {
                 table: q("player"),
                 column: id("league"),
-                column_type: Logical::Known(SqlType::BigInt),
+                column_type: ShownType::new("bigint", Some(SqlType::BigInt), true),
                 target: q("league"),
                 target_column: id("id"),
-                target_type: Logical::Known(SqlType::Int),
+                target_type: ShownType::new("integer", Some(SqlType::Int), false),
             })]
         );
-        let text = found[0].to_string();
-        assert!(
-            text.contains("`league` is bigint") && text.contains("is integer"),
-            "{text}"
+        assert_eq!(
+            found[0].to_string(),
+            "player: `league` is `bigint` (Rust `Option<i64>`), but the column it references, \
+             `league.id`, is `integer` (Rust `i32`).\n     Change `league` to `Option<i32>`."
+        );
+    }
+
+    /// The hint line of a foreign key type conflict from `column` to `target`.
+    fn fk_hint(column: ShownType, target: ShownType) -> String {
+        use crate::planning::test_support::{id, q};
+        let text = Conflict::InvalidModel(ModelIssue::ForeignKeyType {
+            table: q("t"),
+            column: id("c"),
+            column_type: column,
+            target: q("u"),
+            target_column: id("id"),
+            target_type: target,
+        })
+        .to_string();
+        text.rsplit("\n     ").next().unwrap_or_default().to_owned()
+    }
+
+    fn text(n: u32) -> Option<SqlType> {
+        Some(SqlType::Text { max_len: Some(n) })
+    }
+
+    #[test]
+    fn fk_type_hint_by_kind() {
+        let time = |precision| Some(SqlType::Timestamp { precision });
+        assert_eq!(
+            fk_hint(
+                ShownType::new("varchar(10)", text(10), false),
+                ShownType::new("varchar(20)", text(20), false)
+            ),
+            "Use the same `length` on both fields."
+        );
+        assert_eq!(
+            fk_hint(
+                ShownType::new("timestamp(3)", time(3), false),
+                ShownType::new("timestamp(6)", time(6), false)
+            ),
+            "Use the same `precision` on both fields."
+        );
+        // A target type Canyon doesn't map: no Rust type to name
+        assert_eq!(
+            fk_hint(
+                ShownType::new("integer", Some(SqlType::Int), false),
+                ShownType::new("numeric(10,2)", None, false)
+            ),
+            "Use the same type on both fields."
+        );
+    }
+
+    #[test]
+    fn fk_type_hint_names_the_attribute_the_target_needs() {
+        let int = ShownType::new("integer", Some(SqlType::Int), true);
+        assert_eq!(
+            fk_hint(int.clone(), ShownType::new("varchar(10)", text(10), false)),
+            "Change `c` to `Option<String>` with `#[canyon_column(length = 10)]`."
+        );
+        assert_eq!(
+            fk_hint(
+                int.clone(),
+                ShownType::new("time(3)", Some(SqlType::Time { precision: 3 }), false)
+            ),
+            "Change `c` to `Option<NaiveTime>` with `#[canyon_column(precision = 3)]`."
+        );
+        let default = SqlType::Timestamp {
+            precision: SqlType::DEFAULT_PRECISION,
+        };
+        assert_eq!(
+            fk_hint(int, ShownType::new("timestamp(6)", Some(default), false)),
+            "Change `c` to `Option<NaiveDateTime>`."
+        );
+    }
+
+    fn flag_column(ty: Logical) -> ColumnDef {
+        ColumnDef {
+            name: crate::planning::test_support::id("c"),
+            ty,
+            nullable: false,
+            default: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn shown_keeps_an_unmapped_type_as_the_database_writes_it() {
+        let numeric = crate::model::NativeType::named("numeric", "numeric(10,2)");
+        assert_eq!(
+            shown::<PgDialect>(&flag_column(Logical::Other(numeric))),
+            ShownType::new("numeric(10,2)", None, false)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "mssql")]
+    fn shown_uses_the_sql_server_spelling() {
+        let bool = Logical::Known(SqlType::Bool);
+        assert_eq!(
+            shown::<MsSql>(&flag_column(bool)),
+            ShownType::new("bit", Some(SqlType::Bool), false)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "mysql")]
+    fn shown_uses_the_mysql_spelling() {
+        let bool = Logical::Known(SqlType::Bool);
+        assert_eq!(
+            shown::<MySql>(&flag_column(bool)),
+            ShownType::new("tinyint(1)", Some(SqlType::Bool), false)
         );
     }
 

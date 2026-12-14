@@ -199,10 +199,22 @@ pub enum OnDemand {
 }
 
 /// The flags of `#[canyon_sql::main]`, and the step each one runs.
-const FLAGS: [(&str, OnDemand); 3] = [
-    ("--canyon-plan", OnDemand::Plan),
-    ("--canyon-run", OnDemand::Run),
-    (ANSWER_FLAG, OnDemand::Interactive),
+const FLAGS: [(&str, OnDemand, &str); 3] = [
+    (
+        "--canyon-plan",
+        OnDemand::Plan,
+        "show what would change, change nothing",
+    ),
+    (
+        "--canyon-run",
+        OnDemand::Run,
+        "apply the changes, then exit",
+    ),
+    (
+        ANSWER_FLAG,
+        OnDemand::Interactive,
+        "ask about the conflicts, apply, then exit",
+    ),
 ];
 
 /// Every argument starting with this is Canyon's: a typo is an error, not the app's.
@@ -229,26 +241,57 @@ where
             continue;
         }
         // Not UTF-8 can't be a flag, but it has Canyon's prefix: an error, like a typo
-        let known = (raw.to_str()).and_then(|arg| FLAGS.iter().find(|(flag, _)| *flag == arg));
-        let Some(&(flag, step)) = known else {
-            let names: Vec<String> = FLAGS.iter().map(|(f, _)| format!("`{f}`")).collect();
-            let (last, rest) = names.split_last().expect("FLAGS isn't empty");
-            return Err(format!(
-                "Unknown flag `{}`. Canyon takes {} or {last}.",
-                raw.to_string_lossy(),
-                rest.join(", ")
-            ));
+        let known = (raw.to_str()).and_then(|arg| FLAGS.iter().find(|(flag, ..)| *flag == arg));
+        let Some(&(flag, step, _)) = known else {
+            return Err(unknown_flag(&raw.to_string_lossy()));
         };
         match found {
             Some((first, other)) if other != step => {
-                return Err(format!(
-                    "`{first}` and `{flag}` can't be used together: pass one of them."
-                ));
+                return Err(format!("Use only one of `{first}` and `{flag}`."));
             }
             _ => found = Some((flag, step)),
         }
     }
     Ok(found.map(|(_, step)| step))
+}
+
+/// The message for an unknown `--canyon-` argument: the flag it's close to, or every flag
+/// with what it does.
+fn unknown_flag(arg: &str) -> String {
+    use std::fmt::Write as _;
+    let lower = arg.to_lowercase();
+    let close = FLAGS
+        .iter()
+        .map(|(flag, ..)| (edit_distance(&lower, flag), *flag))
+        .min()
+        .filter(|(distance, _)| *distance <= 2);
+    if let Some((_, flag)) = close {
+        return format!("Unknown flag `{arg}`. Did you mean `{flag}`?");
+    }
+    let width = FLAGS.iter().map(|(flag, ..)| flag.len()).max().unwrap_or(0);
+    let mut out = format!("Unknown flag `{arg}`. Canyon's flags:");
+    for (flag, _, does) in FLAGS {
+        let _ = write!(out, "\n  {flag:width$}  {does}");
+    }
+    out
+}
+
+/// Levenshtein distance, by chars.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1)
+                .min(row[j] + 1)
+                .min(diagonal + usize::from(ca != *cb));
+            diagonal = above;
+        }
+    }
+    row[b.len()]
 }
 
 /// Called by `#[canyon_sql::main]` instead of [`__startup`] and the body when a flag
@@ -609,8 +652,9 @@ pub async fn run_models_with(
 ///
 /// # Errors
 /// [`MigrationError::Conflicts`] when a conflict has no answer that fixes it, an op
-/// isn't confirmed, the user stops, or the rounds run out; nothing was written then.
-/// [`MigrationError::Aborted`] when the user stops with no conflict left. Otherwise as
+/// isn't confirmed, no usable answer comes, the prompt fails, or the rounds run out;
+/// nothing was written then. [`MigrationError::Aborted`] when the user aborts (or the
+/// input is closed), or stops with no conflict left; nothing was written. Otherwise as
 /// [`run_models`].
 pub async fn interactive_models(
     targets: &[Target<'_>],
@@ -650,13 +694,6 @@ pub async fn interactive_models(
         if !conflicts.is_empty() && rounds == MAX_ROUNDS {
             return Err(MigrationError::Conflicts(conflicts));
         }
-        let stopped = |conflicts: Vec<(String, Vec<Conflict>)>| {
-            if conflicts.is_empty() {
-                MigrationError::Aborted
-            } else {
-                MigrationError::Conflicts(conflicts)
-            }
-        };
         match ask_all(asked, &mut prompt, &mut decisions, &mut declined).await {
             Asked::Progress => {}
             // Asking again would get the same plan
@@ -664,7 +701,10 @@ pub async fn interactive_models(
                 return Err(MigrationError::Conflicts(conflicts));
             }
             Asked::Nothing => {}
-            Asked::Stop => return Err(stopped(conflicts)),
+            // The user chose to stop: the conflicts again would only repeat the questions
+            Asked::Abort => return Err(MigrationError::Aborted),
+            Asked::Stop if conflicts.is_empty() => return Err(MigrationError::Aborted),
+            Asked::Stop => return Err(MigrationError::Conflicts(conflicts)),
         }
         if !conflicts.is_empty() {
             rounds += 1;
@@ -825,8 +865,10 @@ enum Asked {
     /// An answer (or an earlier one) changed the decisions.
     Progress,
     Nothing,
-    /// The user stopped, didn't confirm an op, or gave no usable answer.
+    /// The user didn't confirm an op, gave no usable answer, or the prompt failed.
     Stop,
+    /// The user aborted (`a`, or the input is closed).
+    Abort,
 }
 
 async fn ask_all(
@@ -850,9 +892,12 @@ async fn ask_all(
                 return Asked::Stop;
             }
             tries += 1;
-            let answer = ask(prompt, reason.take(), &question).await;
+            // A failed prompt isn't the user's abort: the conflicts stay
+            let Some(answer) = ask(prompt, reason.take(), &question).await else {
+                return Asked::Stop;
+            };
             match apply_answer(&question, &answer, d, declined) {
-                Ok(Flow::Abort) => return Asked::Stop,
+                Ok(Flow::Abort) => return Asked::Abort,
                 // The conflict stays: nothing else can make the plan go through
                 Ok(Flow::Continue)
                     if matches!((&question, &answer), (Question::Confirm { .. }, Answer::No)) =>
@@ -875,15 +920,13 @@ async fn ask_all(
 }
 
 /// Asks on a blocking thread: the prompt moves there and comes back with the answer.
-/// A prompt that panicked is gone, and counts as the user stopping.
+/// `None` when the prompt failed: one that panicked is gone, and asks nothing more.
 async fn ask(
     prompt: &mut Option<Box<dyn Prompt + Send>>,
     reason: Option<String>,
     question: &Question,
-) -> Answer {
-    let Some(mut p) = prompt.take() else {
-        return Answer::Abort;
-    };
+) -> Option<Answer> {
+    let mut p = prompt.take()?;
     let question = question.clone();
     let asked = tokio::task::spawn_blocking(move || {
         if let Some(reason) = reason {
@@ -896,11 +939,11 @@ async fn ask(
     match asked {
         Ok((p, answer)) => {
             *prompt = Some(p);
-            answer
+            Some(answer)
         }
         Err(error) => {
             tracing::error!(%error, "the migration prompt failed");
-            Answer::Abort
+            None
         }
     }
 }
@@ -1215,7 +1258,29 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_closed_prompt_aborts() {
         let (outcome, ..) = run(vec![tighten(), rename()], vec![Answer::No]).await;
-        assert!(matches!(outcome, Asked::Stop));
+        assert!(matches!(outcome, Asked::Abort));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_panicking_prompt_stops_without_aborting() {
+        struct Panics;
+        impl Prompt for Panics {
+            fn ask(&mut self, _: &Question) -> Answer {
+                panic!("the prompt broke")
+            }
+        }
+        let mut prompt: Option<Box<dyn Prompt + Send>> = Some(Box::new(Panics));
+        let mut decisions = vec![Decisions::default()];
+        let mut declined = vec![Vec::new()];
+        let outcome = ask_all(
+            vec![(0, rename())],
+            &mut prompt,
+            &mut decisions,
+            &mut declined,
+        )
+        .await;
+        assert!(matches!(outcome, Asked::Stop), "the conflicts stay");
+        assert!(prompt.is_none(), "the panicked prompt is gone");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1310,31 +1375,48 @@ mod tests {
     }
 
     #[test]
-    fn a_misspelled_flag_is_an_error() {
-        for typo in [
-            "--canyon-paln",
-            "--canyon-plan=yes",
-            "--canyon-",
-            "--canyon-RUN",
+    fn a_misspelled_flag_names_the_close_one() {
+        for (typo, meant) in [
+            ("--canyon-paln", "--canyon-plan"),
+            ("--canyon-RUN", "--canyon-run"),
+            ("--canyon-interactiv", "--canyon-interactive"),
         ] {
-            let error = flag(&[typo]).expect_err(typo);
             assert_eq!(
-                error,
-                format!(
-                    "Unknown flag `{typo}`. Canyon takes `--canyon-plan`, `--canyon-run` or `--canyon-interactive`."
-                )
+                flag(&[typo]),
+                Err(format!("Unknown flag `{typo}`. Did you mean `{meant}`?"))
             );
         }
+    }
+
+    #[test]
+    fn an_unknown_flag_lists_every_flag() {
+        for typo in ["--canyon-plan=yes", "--canyon-", "--canyon-migrate"] {
+            assert_eq!(
+                flag(&[typo]),
+                Err(format!(
+                    "Unknown flag `{typo}`. Canyon's flags:\n  \
+                     --canyon-plan         show what would change, change nothing\n  \
+                     --canyon-run          apply the changes, then exit\n  \
+                     --canyon-interactive  ask about the conflicts, apply, then exit"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn edit_distance_counts_single_char_edits() {
+        assert_eq!(edit_distance("", ""), 0);
+        assert_eq!(edit_distance("plan", "plan"), 0);
+        assert_eq!(edit_distance("paln", "plan"), 2);
+        assert_eq!(edit_distance("run", "rn"), 1);
+        assert_eq!(edit_distance("", "run"), 3);
     }
 
     #[test]
     fn two_different_flags_are_an_error() {
         assert_eq!(
             flag(&["--canyon-plan", "--canyon-run"]),
-            Err(
-                "`--canyon-plan` and `--canyon-run` can't be used together: pass one of them."
-                    .to_owned()
-            )
+            Err("Use only one of `--canyon-plan` and `--canyon-run`.".to_owned())
         );
     }
 

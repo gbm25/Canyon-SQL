@@ -12,7 +12,7 @@ Plan for datasource `postgres_docker` (nothing is applied):
 
 Plan for datasource `mysql_docker`: nothing to change.
 
-Migrations for datasource `sqlserver_docker` stopped: 1 conflict, nothing was applied.
+Plan for datasource `sqlserver_docker`: 1 conflict to solve before running.
 
   1. tables `gamer`, `player` swap names. Canyon can't do that in one run.
      Rename one of them to a temporary name first.

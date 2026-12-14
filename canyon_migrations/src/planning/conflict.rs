@@ -41,6 +41,73 @@ pub enum Limit {
     Precision(u8),
 }
 
+/// A column type as an error shows it: Canyon's spelling of it for this backend and,
+/// when Canyon maps that type, the Rust field type for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShownType {
+    /// The type as Canyon writes it for this backend (`integer`, `nvarchar(50)`,
+    /// `tinyint(1)`), or as the database reports a type Canyon doesn't map.
+    pub sql: String,
+    /// Canyon's type; `None` for a type Canyon doesn't map.
+    pub ty: Option<SqlType>,
+    /// The column accepts NULL: the field is an `Option`.
+    pub nullable: bool,
+}
+
+impl ShownType {
+    /// `sql` as the backend writes it, Canyon's type (`None` when Canyon doesn't map
+    /// it), and whether the column accepts NULL.
+    ///
+    /// ```
+    /// use canyon_core::types::SqlType;
+    /// use canyon_migrations::planning::ShownType;
+    ///
+    /// let t = ShownType::new("bigint", Some(SqlType::BigInt), true);
+    /// assert_eq!(t.to_string(), "`bigint` (Rust `Option<i64>`)");
+    /// ```
+    pub fn new(sql: impl Into<String>, ty: Option<SqlType>, nullable: bool) -> Self {
+        Self {
+            sql: sql.into(),
+            ty,
+            nullable,
+        }
+    }
+
+    /// The Rust field type, with `Option` when the column accepts NULL.
+    fn field(&self, rust: &str) -> String {
+        if self.nullable {
+            format!("Option<{rust}>")
+        } else {
+            rust.to_owned()
+        }
+    }
+}
+
+impl fmt::Display for ShownType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "`{}`", self.sql)?;
+        match self.ty {
+            Some(ty) => write!(f, " (Rust `{}`)", self.field(ty.rust_type())),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The attribute a field needs besides its type to get `ty`: its `length`, or a
+/// `precision` other than the default.
+fn type_attribute(ty: SqlType) -> Option<String> {
+    match ty {
+        SqlType::Text { max_len: Some(n) } => Some(format!("#[canyon_column(length = {n})]")),
+        SqlType::Time { precision } | SqlType::Timestamp { precision }
+            if precision != SqlType::DEFAULT_PRECISION =>
+        {
+            Some(format!("#[canyon_column(precision = {precision})]"))
+        }
+        _ => None,
+    }
+}
+
 /// A desired model that can't be turned into a schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -62,10 +129,10 @@ pub enum ModelIssue {
     ForeignKeyType {
         table: QualifiedName,
         column: Ident,
-        column_type: Logical,
+        column_type: ShownType,
         target: QualifiedName,
         target_column: Ident,
-        target_type: Logical,
+        target_type: ShownType,
     },
     ForeignKeyNotKey {
         table: QualifiedName,
@@ -140,12 +207,28 @@ impl fmt::Display for ModelIssue {
                 target,
                 target_column,
                 target_type,
-            } => write!(
-                f,
-                "{table}: `{column}` is {}, but the column it references, `{target}.{target_column}`, is {}.\n     Use the same type (and `length`) on both fields.",
-                type_words(column_type),
-                type_words(target_type)
-            ),
+            } => {
+                write!(
+                    f,
+                    "{table}: `{column}` is {column_type}, but the column it references, `{target}.{target_column}`, is {target_type}.\n     "
+                )?;
+                match (column_type.ty, target_type.ty) {
+                    (Some(field), Some(wanted)) if field.rust_type() != wanted.rust_type() => {
+                        let rust = column_type.field(wanted.rust_type());
+                        match type_attribute(wanted) {
+                            Some(attr) => write!(f, "Change `{column}` to `{rust}` with `{attr}`."),
+                            None => write!(f, "Change `{column}` to `{rust}`."),
+                        }
+                    }
+                    (Some(SqlType::Text { .. }), Some(_)) => {
+                        f.write_str("Use the same `length` on both fields.")
+                    }
+                    (Some(SqlType::Time { .. } | SqlType::Timestamp { .. }), Some(_)) => {
+                        f.write_str("Use the same `precision` on both fields.")
+                    }
+                    _ => f.write_str("Use the same type on both fields."),
+                }
+            }
             Self::ForeignKeyNotKey {
                 table,
                 columns,
@@ -659,11 +742,16 @@ impl fmt::Display for ConflictReport<'_> {
             self.datasource,
             if n == 1 { "" } else { "s" }
         )?;
-        for (i, conflict) in self.conflicts.iter().enumerate() {
-            write!(f, "\n  {}. {conflict}\n", i + 1)?;
-        }
-        Ok(())
+        write_numbered(f, self.conflicts)
     }
+}
+
+/// `conflicts` as a numbered list, each after an empty line.
+pub(crate) fn write_numbered(f: &mut fmt::Formatter<'_>, conflicts: &[Conflict]) -> fmt::Result {
+    for (i, conflict) in conflicts.iter().enumerate() {
+        write!(f, "\n  {}. {conflict}\n", i + 1)?;
+    }
+    Ok(())
 }
 
 /// A line a plan shows without stopping.
@@ -738,18 +826,17 @@ impl fmt::Display for Warning {
             Self::HiddenKeysUnchecked { tables, no_view } => {
                 let tables: Vec<String> = tables.iter().map(|t| format!("`{t}`")).collect();
                 let tables = tables.join(", ");
-                let keys = "for foreign keys the login can't see";
                 let fails = "If one blocks a change, the run fails halfway.";
-                let select = "grant this login `SELECT` on the tables that have such keys";
+                let select = "Grant this login `SELECT` on the tables that have those keys";
                 if *no_view {
                     write!(
                         f,
-                        "warning: Canyon couldn't check {tables} {keys}: this server has no `information_schema.INNODB_FOREIGN`. {fails} To let Canyon see them, {select}."
+                        "warning: Canyon couldn't check {tables} for hidden foreign keys: this server has no `information_schema.INNODB_FOREIGN`. {fails} {select}."
                     )
                 } else {
                     write!(
                         f,
-                        "warning: Canyon couldn't check {tables} {keys}: reading `information_schema.INNODB_FOREIGN` needs the `PROCESS` privilege. {fails} To check them before anything runs, run the migrations with a login that has `PROCESS` (better a separate one: `PROCESS` also lets it see every session's statements on the server), or {select}."
+                        "warning: Canyon couldn't check {tables} for hidden foreign keys: it needs the `PROCESS` privilege. {fails} {select}, or run the migrations with another login that has `PROCESS`."
                     )
                 }
             }
@@ -788,10 +875,10 @@ mod tests {
             Conflict::InvalidModel(ModelIssue::ForeignKeyType {
                 table: q("player"),
                 column: id("league"),
-                column_type: Logical::Known(SqlType::BigInt),
+                column_type: ShownType::new("bigint", Some(SqlType::BigInt), false),
                 target: q("league"),
                 target_column: id("id"),
-                target_type: Logical::Known(SqlType::Int),
+                target_type: ShownType::new("integer", Some(SqlType::Int), false),
             }),
             Conflict::InvalidModel(ModelIssue::ForeignKeyNotKey {
                 table: q("player"),

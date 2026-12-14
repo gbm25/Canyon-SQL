@@ -53,6 +53,27 @@ impl SqlType {
     /// Microseconds: the most PostgreSQL and MySQL can store.
     pub const DEFAULT_PRECISION: u8 = 6;
 
+    /// The Rust field type Canyon maps to this column type, without `Option`.
+    ///
+    /// ```
+    /// use canyon_core::types::{ColumnType, SqlType};
+    ///
+    /// assert_eq!(<i64 as ColumnType>::SQL.rust_type(), "i64");
+    /// assert_eq!(SqlType::Text { max_len: Some(50) }.rust_type(), "String");
+    /// ```
+    pub const fn rust_type(self) -> &'static str {
+        match self {
+            Self::Bool => "bool",
+            Self::SmallInt => "i16",
+            Self::Int => "i32",
+            Self::BigInt => "i64",
+            Self::Text { .. } => "String",
+            Self::Date => "NaiveDate",
+            Self::Time { .. } => "NaiveTime",
+            Self::Timestamp { .. } => "NaiveDateTime",
+        }
+    }
+
     /// `SmallInt`, `Int` or `BigInt`.
     pub const fn is_integer(self) -> bool {
         matches!(self, Self::SmallInt | Self::Int | Self::BigInt)

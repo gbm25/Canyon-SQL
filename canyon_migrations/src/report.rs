@@ -1,7 +1,8 @@
 //! What a run or a plan tells the user.
 
 use crate::op::Statement;
-use crate::planning::{Conflict, ConflictReport, Info, Warning};
+use crate::planning::conflict::write_numbered;
+use crate::planning::{Conflict, Info, Warning};
 use std::fmt;
 use std::time::Duration;
 
@@ -32,14 +33,16 @@ impl fmt::Display for PlanReport {
                 writeln!(f)?;
             }
             match &ds.outcome {
-                Err(conflicts) => write!(
-                    f,
-                    "{}",
-                    ConflictReport {
-                        datasource: &ds.datasource,
-                        conflicts
-                    }
-                )?,
+                Err(conflicts) => {
+                    let n = conflicts.len();
+                    writeln!(
+                        f,
+                        "Plan for datasource `{}`: {n} conflict{} to solve before running.",
+                        ds.datasource,
+                        if n == 1 { "" } else { "s" }
+                    )?;
+                    write_numbered(f, conflicts)?;
+                }
                 Ok(ops) if ops.is_empty() => writeln!(
                     f,
                     "Plan for datasource `{}`: nothing to change.",

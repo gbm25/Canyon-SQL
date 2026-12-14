@@ -36,7 +36,9 @@ pub(crate) mod test_support {
 }
 
 pub use crate::model::{sql_type_words, type_words};
-pub use conflict::{Conflict, ConflictReport, Info, Limit, ModelIssue, NotRestorable, Warning};
+pub use conflict::{
+    Conflict, ConflictReport, Info, Limit, ModelIssue, NotRestorable, ShownType, Warning,
+};
 pub use decisions::Decisions;
 pub use diff::{Change, DiffOutput, KeyValue, Precheck, Risk, diff};
 pub use plan::{Plan, PlannedOp, PrecheckResults, finalize, phase};

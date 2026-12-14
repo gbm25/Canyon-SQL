@@ -55,7 +55,7 @@ Migrations for datasource `postgres_docker` can't write the SQL: column `total` 
 ---
 Migrations for datasource `postgres_docker` can't start: the datasource has no connection. Check the datasource in `canyon.toml`.
 ---
-Migrations stopped before anything ran: nothing was applied. Run the app with `--canyon-interactive` again to answer the questions.
+Aborted: nothing was applied.
 ---
 Migrations for datasource `mysql_docker` failed at "add column player.age": failed to read Canyon configuration at "canyon.toml": permission denied.
   Statement: ALTER TABLE `player` ADD COLUMN `age` int

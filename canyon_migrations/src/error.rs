@@ -4,7 +4,6 @@ use crate::dialect::LowerError;
 use crate::introspect::IntrospectError;
 use crate::memory::SnapshotError;
 use crate::model::{Ident, ModelError, QualifiedName};
-use crate::planning::conflict::ANSWER_FLAG;
 use crate::planning::{Conflict, ConflictReport};
 use crate::report::DatasourceReport;
 use canyon_core::error::CanyonError;
@@ -182,7 +181,8 @@ pub enum MigrationError {
         stage: &'static str,
         source: Box<CanyonError>,
     },
-    /// `--canyon-interactive` was stopped before anything ran.
+    /// The user aborted `--canyon-interactive` (`a`, or the input is closed), or stopped
+    /// with no conflict left. Nothing ran.
     Aborted,
     /// A datasource failed after others were applied: those stay applied, there is no
     /// transaction across databases. The ones after the failed one were not attempted.
@@ -315,10 +315,7 @@ impl fmt::Display for MigrationError {
                 "Migrations couldn't start while {stage}: {}.",
                 chain(&**source)
             ),
-            Self::Aborted => write!(
-                f,
-                "Migrations stopped before anything ran: nothing was applied. Run the app with `{ANSWER_FLAG}` again to answer the questions."
-            ),
+            Self::Aborted => f.write_str("Aborted: nothing was applied."),
             Self::PartlyApplied {
                 applied,
                 not_attempted,
