@@ -15,7 +15,7 @@ pub use canyon_core::connection::datasources::MigrationsConfig;
 
 use crate::dialect::{DdlDialect, SNAPSHOT_TABLE};
 use crate::error::MigrationError;
-use crate::introspect::{Catalog, Unreadable, hidden_foreign_keys, introspect};
+use crate::introspect::{Catalog, Unreadable, hidden_foreign_keys, introspect, read_names};
 use crate::memory::{
     Declined, LEGACY_TABLE, SnapshotDoc, canyon_tables, read_legacy, read_snapshot,
 };
@@ -30,7 +30,6 @@ use canyon_core::connection::database_type::DatabaseType;
 use canyon_core::connection::db_connector::DatabaseConnector;
 use canyon_core::connection::session::Session;
 use canyon_core::error::CanyonError;
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// How long to wait between two tries for the migration lock.
@@ -388,23 +387,37 @@ fn add_canyon_tables(ops: &mut Vec<PlannedOp>, existing: &[String]) -> Result<()
     Ok(())
 }
 
-/// Every precheck, by the exact value the plan looks it up with.
+/// Every precheck, by the exact value the plan looks it up with. One catalog round trip
+/// each, under the migration lock: a name check per new key and per key series a rename
+/// moves, a count per data check.
 async fn run_prechecks<D: DdlDialect>(
     session: &Session,
     datasource: &str,
     prechecks: &[Precheck],
     default_schema: &str,
 ) -> Result<PrecheckResults, MigrationError> {
-    let mut found = BTreeMap::new();
+    let mut found = PrecheckResults::default();
     for p in prechecks {
         let st = D::precheck(p, default_schema);
+        if p.finds_names() {
+            let names = read_names(session, session.db_type(), &st, "checking the names")
+                .await
+                .map_err(|source| MigrationError::Introspection {
+                    datasource: datasource.to_owned(),
+                    source: Box::new(source),
+                })?;
+            found.names.insert(p.clone(), names);
+            continue;
+        }
         let n: i64 = session
             .query_one_for(&st.sql, &st.query_params())
             .await
             .map_err(|source| database(datasource, "checking the data", source))?;
-        found.insert(p.clone(), u64::try_from(n).unwrap_or(0));
+        found
+            .counts
+            .insert(p.clone(), u64::try_from(n).unwrap_or(0));
     }
-    Ok(PrecheckResults(found))
+    Ok(found)
 }
 
 /// Tries every [`LOCK_RETRY`] until `timeout_secs` have passed. Never takes the lock

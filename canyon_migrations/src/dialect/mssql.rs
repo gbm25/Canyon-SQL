@@ -8,9 +8,7 @@ use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
 use super::{SNAPSHOT_TABLE, exists_body, length_param, restated, rewritable};
 use super::{actual_column, actual_type, add_foreign_key, add_primary_key, desired_type};
 use super::{add_unique, drop_constraint, fk_name, inline_uniques, known, one, pk_name};
-use super::{
-    name_candidates, renamed_column_foreign_keys, renamed_column_uniques, renamed_constraints,
-};
+use super::{followed_by, names_match, renamed_primary_key};
 use crate::model::{ColumnDef, ColumnDefault, Ident, Length, Logical, NativeType};
 use crate::model::{QualifiedName, TableDef};
 use crate::op::{Ctx, Op, Param, Statement};
@@ -125,20 +123,37 @@ impl DdlDialect for MsSql {
                 foreign_key,
             } => {
                 let schema = schema.as_ref().map_or(default_schema, Ident::as_str);
-                let mut quoted = W::new();
-                quoted.qualified(table);
-                w.raw("SELECT CAST(COALESCE(SUM(canyon_n.bit), 0) AS BIGINT) FROM ");
-                name_candidates(&mut w, names, None);
-                w.raw(" WHERE EXISTS (SELECT 1 FROM sys.objects WHERE name = canyon_n.name")
-                    .raw(" AND schema_id = SCHEMA_ID(")
+                w.raw("SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID(")
                     .param(Param::Text(schema.to_owned()))
-                    .raw("))");
+                    .raw(") AND ");
+                names_match(&mut w, "name", names, None);
                 // A foreign key is no index
                 if !foreign_key {
-                    w.raw(" OR EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(")
+                    let mut quoted = W::new();
+                    quoted.qualified(table);
+                    w.raw(" UNION SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID(")
                         .param(Param::Text(quoted.into_sql()))
-                        .raw(") AND name = canyon_n.name)");
+                        .raw(") AND ");
+                    names_match(&mut w, "name", names, None);
                 }
+            }
+            // Every masked column, `-` before the name when the login can't read its real
+            // values, `+` when it can. `UNMASK` on the column (2022 and later: granted on
+            // the column, the table, the schema or the database); before 2022 the column
+            // check answers NULL and only the database-wide one exists. db_owner and
+            // sysadmin have it
+            Precheck::MaskedColumns(table) => {
+                let mut quoted = W::new();
+                quoted.qualified(table);
+                let quoted = quoted.into_sql();
+                w.raw("SELECT CASE WHEN COALESCE(HAS_PERMS_BY_NAME(")
+                    .param(Param::Text(quoted.clone()))
+                    .raw(", N'OBJECT', N'UNMASK', c.name, N'COLUMN'), ")
+                    .raw("HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'UNMASK')) = 1 ")
+                    .raw("THEN N'+' ELSE N'-' END + c.name AS name FROM sys.masked_columns c ")
+                    .raw("WHERE c.object_id = OBJECT_ID(")
+                    .param(Param::Text(quoted))
+                    .raw(") ORDER BY c.column_id");
             }
             Precheck::RowCount(table) => {
                 w.raw("SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT TOP (2) 1 AS canyon_one FROM ")
@@ -197,7 +212,7 @@ impl DdlDialect for MsSql {
     fn lower(op: &Op, ctx: &Ctx<'_>) -> Result<Vec<Statement>, LowerError> {
         match op {
             Op::CreateTable(table) => one(create_table(table, &table.name, true)?),
-            Op::RenameTable { from, to } => {
+            Op::RenameTable { from, to, .. } => {
                 let mut out = vec![sp_rename(object_name(from, None), to.as_str(), None)];
                 // Canyon names constraints after the table: rename them too, or a new
                 // table with the old name collides with them
@@ -205,10 +220,13 @@ impl DdlDialect for MsSql {
                     schema: from.schema.clone(),
                     name: to.clone(),
                 };
-                let constraints = renamed_constraints(ctx.actual_table(from), from, &renamed);
-                let pairs = (constraints.primary_key.into_iter())
-                    .chain((constraints.foreign_keys.into_iter()).map(|(_, old, new)| (old, new)))
-                    .chain(constraints.uniques);
+                let pairs = (renamed_primary_key(ctx.actual_table(from), from, &renamed)
+                    .into_iter())
+                .chain(
+                    followed_by::<Self>(ctx.actual, op)
+                        .into_iter()
+                        .map(|(_, old, new)| (old, new)),
+                );
                 for (old, new) in pairs {
                     let constraint = QualifiedName {
                         schema: from.schema.clone(),
@@ -233,18 +251,16 @@ impl DdlDialect for MsSql {
                 column_def(&mut w, column, false)?;
                 one(w)
             }
-            Op::RenameColumn { table, from, to } => {
+            Op::RenameColumn {
+                table, from, to, ..
+            } => {
                 let mut out = vec![sp_rename(
                     object_name(table, Some(from)),
                     to.as_str(),
                     Some("COLUMN"),
                 )];
                 // A UNIQUE or a foreign key Canyon named after the column follows it
-                let actual = ctx.actual_table(table);
-                let pairs = renamed_column_uniques(actual, table, from, to)
-                    .into_iter()
-                    .chain(renamed_column_foreign_keys(actual, table, from, to));
-                for (old, new) in pairs {
+                for (_, old, new) in followed_by::<Self>(ctx.actual, op) {
                     let constraint = QualifiedName {
                         schema: table.schema.clone(),
                         name: old,

@@ -2,6 +2,6 @@
 source: canyon_migrations/src/dialect/mysql.rs
 expression: show(&st)
 ---
-SELECT CAST(COALESCE(SUM(canyon_n.bit), 0) AS SIGNED) FROM (SELECT ? AS name, 1 AS bit UNION ALL SELECT ? AS name, 2 AS bit) AS canyon_n WHERE EXISTS (SELECT 1 FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ? AND CONSTRAINT_TYPE = 'FOREIGN KEY' AND CONSTRAINT_NAME = canyon_n.name)
-  params: [Text("player_league_fkey"), Text("player_league_2_fkey"), Text("main")]
+SELECT CONSTRAINT_NAME AS name FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = ? AND CONSTRAINT_TYPE = 'FOREIGN KEY' AND (CONSTRAINT_NAME IN (?) OR CONSTRAINT_NAME LIKE ? ESCAPE '!')
+  params: [Text("main"), Text("player_league_fkey"), Text("player!_league!_%!_fkey")]
   transactional: true

@@ -1,11 +1,11 @@
 //! PostgreSQL: one transaction per plan, identity with `GENERATED ALWAYS`.
 
-use super::name_candidates;
+use super::names_match;
 use super::restated;
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
-use super::{SNAPSHOT_TABLE, exists_body, known, length_param, pk_name, renamed_constraints};
+use super::{SNAPSHOT_TABLE, exists_body, followed_by, known, length_param, pk_name};
 use super::{add_foreign_key, add_primary_key, desired_type, drop_constraint, fk_name, one};
-use super::{add_unique, inline_uniques, renamed_column_foreign_keys, renamed_column_uniques};
+use super::{add_unique, inline_uniques, renamed_primary_key};
 use crate::model::{ColumnDef, Ident, Length, Logical, NativeType, QualifiedName, TableDef};
 use crate::op::{Ctx, Op, Param, Statement};
 use crate::planning::diff::Precheck;
@@ -92,20 +92,25 @@ impl DdlDialect for PgDialect {
                 let schema = schema.as_ref().map_or(default_schema, Ident::as_str);
                 let mut quoted = W::new();
                 quoted.qualified(table);
-                w.raw("SELECT CAST(COALESCE(SUM(canyon_n.bit), 0) AS BIGINT) FROM ");
-                name_candidates(&mut w, names, Some("text"));
-                w.raw(" WHERE ");
-                if !foreign_key {
-                    w.raw("EXISTS (SELECT 1 FROM pg_catalog.pg_class c ")
-                        .raw("JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ")
-                        .raw("WHERE c.relname = canyon_n.name AND n.nspname = ")
-                        .param(Param::Text(schema.to_owned()))
-                        .raw(") OR ");
-                }
-                w.raw("EXISTS (SELECT 1 FROM pg_catalog.pg_constraint ")
+                w.raw("SELECT CAST(conname AS text) AS name FROM pg_catalog.pg_constraint ")
                     .raw("WHERE conrelid = pg_catalog.to_regclass(")
                     .param(Param::Text(quoted.into_sql()))
-                    .raw(") AND conname = canyon_n.name)");
+                    .raw(") AND ");
+                names_match(&mut w, "conname", names, Some("text"));
+                if !foreign_key {
+                    w.raw(
+                        " UNION SELECT CAST(c.relname AS text) AS name FROM pg_catalog.pg_class c ",
+                    )
+                    .raw("JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ")
+                    .raw("WHERE n.nspname = ")
+                    .param(Param::Text(schema.to_owned()))
+                    .raw(" AND ");
+                    names_match(&mut w, "c.relname", names, Some("text"));
+                }
+            }
+            // Never asked: `prepare` keeps it only where a table is rebuilt (SQL Server)
+            Precheck::MaskedColumns(_) => {
+                w.raw("SELECT CAST(NULL AS text) AS name WHERE false");
             }
             Precheck::RowCount(table) => {
                 w.raw("SELECT CAST(pg_catalog.count(*) AS BIGINT) FROM (SELECT 1 FROM ")
@@ -163,7 +168,7 @@ impl DdlDialect for PgDialect {
     fn lower(op: &Op, ctx: &Ctx<'_>) -> Result<Vec<Statement>, LowerError> {
         match op {
             Op::CreateTable(table) => one(create_table(table)?),
-            Op::RenameTable { from, to } => {
+            Op::RenameTable { from, to, .. } => {
                 let renamed = QualifiedName {
                     schema: from.schema.clone(),
                     name: to.clone(),
@@ -176,12 +181,15 @@ impl DdlDialect for PgDialect {
                     .ident(to);
                 let mut out = vec![table.finish()];
                 // Canyon names constraints after the table: rename them too, or a new
-                // table with the old name collides with them
-                let constraints = renamed_constraints(ctx.actual_table(from), from, &renamed);
-                // A UNIQUE's index is renamed with it
-                let pairs = (constraints.primary_key.into_iter())
-                    .chain((constraints.foreign_keys.into_iter()).map(|(_, old, new)| (old, new)))
-                    .chain(constraints.uniques);
+                // table with the old name collides with them. A UNIQUE's index is
+                // renamed with it
+                let pairs = (renamed_primary_key(ctx.actual_table(from), from, &renamed)
+                    .into_iter())
+                .chain(
+                    followed_by::<Self>(ctx.actual, op)
+                        .into_iter()
+                        .map(|(_, old, new)| (old, new)),
+                );
                 for (old, new) in pairs {
                     let mut w = W::new();
                     w.raw("ALTER TABLE ")
@@ -205,7 +213,9 @@ impl DdlDialect for PgDialect {
                 column_def(&mut w, column, false)?;
                 one(w)
             }
-            Op::RenameColumn { table, from, to } => {
+            Op::RenameColumn {
+                table, from, to, ..
+            } => {
                 let mut w = W::new();
                 w.raw("ALTER TABLE ")
                     .qualified(table)
@@ -215,11 +225,7 @@ impl DdlDialect for PgDialect {
                     .ident(to);
                 let mut out = vec![w.finish()];
                 // A UNIQUE or a foreign key Canyon named after the column follows it
-                let actual = ctx.actual_table(table);
-                let pairs = renamed_column_uniques(actual, table, from, to)
-                    .into_iter()
-                    .chain(renamed_column_foreign_keys(actual, table, from, to));
-                for (old, new) in pairs {
+                for (_, old, new) in followed_by::<Self>(ctx.actual, op) {
                     let mut w = W::new();
                     w.raw("ALTER TABLE ")
                         .qualified(table)

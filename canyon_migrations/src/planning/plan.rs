@@ -2,9 +2,12 @@
 
 use super::conflict::{Conflict, Info, NotRestorable, Warning, push_new};
 use super::decisions::Decisions;
-use super::diff::{Change, DiffOutput, Precheck, Risk, name_in_db, unique_name_after_renames};
+use super::diff::{
+    Change, DiffOutput, KeyNames, Precheck, Risk, name_in_db, unique_name_after_renames,
+};
 use super::simulate::apply_in_memory_for;
-use crate::dialect::{DdlDialect, fk_name, fk_names, pk_name, uq_name};
+use crate::dialect::{DdlDialect, KeyKind, NameSeries, fk_name, key_names, pk_name};
+use crate::dialect::{same_ignoring_case, uq_name};
 use crate::model::{
     ColumnDef, ForeignKey, Generated, Ident, Length, Logical, PrimaryKey, QualifiedName,
     SchemaModel, TableDef, UniqueKey, same_columns,
@@ -13,10 +16,23 @@ use crate::op::{ConfirmKey, Op, Param, rebuild_description};
 use canyon_core::types::SqlType;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What each precheck found: rows (0 = fine), the rows up to 2 for `RowCount`, or the
-/// estimated rows for `RowEstimate`.
+/// What each precheck found: rows (0 = fine), the rows up to 2 for `RowCount`, the
+/// estimated rows for `RowEstimate`; names for the ones that find names
+/// ([`Precheck::finds_names`]).
 #[derive(Debug, Clone, Default)]
-pub struct PrecheckResults(pub BTreeMap<Precheck, u64>);
+pub struct PrecheckResults {
+    pub counts: BTreeMap<Precheck, u64>,
+    pub names: BTreeMap<Precheck, Vec<String>>,
+}
+
+impl From<BTreeMap<Precheck, u64>> for PrecheckResults {
+    fn from(counts: BTreeMap<Precheck, u64>) -> Self {
+        Self {
+            counts,
+            names: BTreeMap::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedOp {
@@ -33,8 +49,16 @@ pub struct Plan {
 }
 
 impl PrecheckResults {
+    /// The count `p` found; for one that finds names, how many.
     fn value(&self, p: &Precheck) -> u64 {
-        self.0.get(p).copied().unwrap_or(0)
+        match p.finds_names() {
+            true => self.found_names(p).len() as u64,
+            false => self.counts.get(p).copied().unwrap_or(0),
+        }
+    }
+
+    fn found_names(&self, p: &Precheck) -> &[String] {
+        self.names.get(p).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -95,19 +119,23 @@ pub fn finalize<D: DdlDialect>(
     mut conflicts: Vec<Conflict>,
 ) -> Result<Plan, Vec<Conflict>> {
     let DiffOutput {
-        changes,
+        mut changes,
         infos,
         mut warnings,
         after_renames,
         actual,
         old_names,
+        renamed: renamed_by_diff,
         conflicts: from_diff,
         managed,
     } = diff;
     push_new(&mut conflicts, from_diff);
+    let renamed = follow_names_taken::<D>(&mut changes, results, &actual, &renamed_by_diff);
     let names = Names {
         actual: &actual,
         old_names: &old_names,
+        after_renames: &after_renames,
+        renamed: &renamed,
     };
 
     let mut ops = Ops::new();
@@ -117,6 +145,8 @@ pub fn finalize<D: DdlDialect>(
         after_renames: &after_renames,
         conflicts: &mut conflicts,
         large: BTreeSet::new(),
+        masked: BTreeSet::new(),
+        warnings: Vec::new(),
         filled: BTreeSet::new(),
         rows: BTreeMap::new(),
         blocked: Ops::new(),
@@ -128,6 +158,7 @@ pub fn finalize<D: DdlDialect>(
     planner.repeated_fill::<D>(&ops);
     let blocked = planner.blocked;
     let taken = planner.taken;
+    warnings.extend(planner.warnings);
 
     let keys = Keys {
         model: &after_renames,
@@ -189,7 +220,7 @@ fn grants_dropped<D: DdlDialect>(ops: &[(Op, Risk)]) -> Vec<Warning> {
     let mut rebuilt: Vec<QualifiedName> = Vec::new();
     for (op, _) in ops {
         let (from, to, drops) = match op {
-            Op::RenameTable { from, to } => {
+            Op::RenameTable { from, to, .. } => {
                 let to = QualifiedName {
                     schema: from.schema.clone(),
                     name: to.clone(),
@@ -239,6 +270,10 @@ struct Decide<'a> {
     conflicts: &'a mut Vec<Conflict>,
     /// Tables already reported as `LargeRebuild`.
     large: BTreeSet<QualifiedName>,
+    /// Tables whose masked columns were already looked at (`MaskedColumns`).
+    masked: BTreeSet<QualifiedName>,
+    /// Warnings found while deciding: masks a rebuild loses.
+    warnings: Vec<Warning>,
     /// Columns that get a fill value: new ones on a table with rows, and existing ones
     /// made NOT NULL over their NULLs.
     filled: BTreeSet<(QualifiedName, Ident)>,
@@ -298,6 +333,37 @@ impl Decide<'_> {
                     continue;
                 }
                 _ if found == 0 => continue,
+                (Precheck::MaskedColumns(_), _) => {
+                    let Some(table) = op.table().filter(|_| D::needs_rebuild(&op)) else {
+                        continue;
+                    };
+                    let (unreadable, readable) = masked_columns(self.results.found_names(p));
+                    if !self.masked.insert(table.clone()) {
+                        if !unreadable.is_empty() {
+                            keep = false;
+                            held = true;
+                        }
+                        continue;
+                    }
+                    if unreadable.is_empty() {
+                        // The rebuild goes on and loses the masks
+                        self.warnings.push(Warning::RebuildDropsMasks {
+                            table: table.clone(),
+                            columns: readable,
+                        });
+                        continue;
+                    }
+                    keep = false;
+                    held = true;
+                    Conflict::RebuildCopiesMasks {
+                        table: table.clone(),
+                        columns: unreadable,
+                    }
+                }
+                // Read before the planner runs (`names_taken`)
+                (Precheck::NameTaken { .. }, Op::RenameTable { .. } | Op::RenameColumn { .. }) => {
+                    continue;
+                }
                 // Decided once every op is known: the plan may free the name first
                 (
                     Precheck::NameTaken {
@@ -314,7 +380,7 @@ impl Decide<'_> {
                         phase: phase(&op),
                         schema: schema.clone(),
                         names: names.clone(),
-                        found,
+                        found: self.results.found_names(p).to_vec(),
                         table: table.clone(),
                         old_table: old_table.clone(),
                         foreign_key: *foreign_key,
@@ -586,6 +652,108 @@ pub(super) fn fits(value: &Param, ty: &Logical) -> bool {
 struct Names<'a> {
     actual: &'a SchemaModel,
     old_names: &'a BTreeMap<QualifiedName, QualifiedName>,
+    /// The database's names, the tables and columns renamed (`DiffOutput::after_renames`).
+    after_renames: &'a SchemaModel,
+    /// `actual` once phase 2 ran: the keys renamed with their table and columns.
+    renamed: &'a SchemaModel,
+}
+
+/// A `MaskedColumns` answer split into the columns the login can't read and the ones
+/// it can (`-name` / `+name`).
+fn masked_columns(found: &[String]) -> (Vec<Ident>, Vec<Ident>) {
+    let (mut unreadable, mut readable) = (Vec::new(), Vec::new());
+    for column in found {
+        match column.split_at_checked(1) {
+            Some(("+", name)) => readable.push(Ident::from_catalog(name)),
+            Some((_, name)) => unreadable.push(Ident::from_catalog(name)),
+            None => {}
+        }
+    }
+    (unreadable, readable)
+}
+
+/// Gives each rename the names its keys can't take (`Op::RenameTable::names_taken`):
+/// the ones its `NameTaken` prechecks found that no key of the model has (an index, a
+/// CHECK, another object). Returns `actual` once phase 2 ran, and fixes the names of the
+/// UNIQUEs the diff drops after it, which it read from `by_diff` (the same without
+/// those names).
+fn follow_names_taken<D: DdlDialect>(
+    changes: &mut [Change],
+    results: &PrecheckResults,
+    actual: &SchemaModel,
+    by_diff: &SchemaModel,
+) -> SchemaModel {
+    for change in changes.iter_mut() {
+        let (Op::RenameTable { names_taken, .. } | Op::RenameColumn { names_taken, .. }) =
+            &mut change.op
+        else {
+            continue;
+        };
+        for p in &change.prechecks {
+            let Precheck::NameTaken {
+                schema,
+                table,
+                foreign_key,
+                ..
+            } = p
+            else {
+                continue;
+            };
+            // The keys the rename checks the names against itself, in the same scope (a
+            // foreign key's name is per table on PostgreSQL)
+            let keys: Vec<Ident> = match *foreign_key && D::FK_NAMES_PER_TABLE {
+                true => actual
+                    .table(table)
+                    .into_iter()
+                    .flat_map(key_names)
+                    .collect(),
+                false => (actual.tables.values())
+                    .filter(|t| t.name.schema == *schema)
+                    .flat_map(key_names)
+                    .collect(),
+            };
+            for name in results.found_names(p) {
+                let name = Ident::from_catalog(name);
+                if !keys.contains(&name) && !names_taken.contains(&name) {
+                    names_taken.push(name);
+                }
+            }
+        }
+        names_taken.sort();
+    }
+    // Phase 2 alone: the keys stay where they are, so a key keeps its place in the
+    // table's lists (`same_key`). The SQL runs after phase 1 too, so where a dropped
+    // foreign key frees a name, the database can give a renamed key a smaller number
+    // than this model does; the plan reads only the names of keys it keeps from it
+    let phase_2: Vec<Op> = (changes.iter())
+        .map(|c| &c.op)
+        .filter(|op| phase(op) == 2)
+        .cloned()
+        .collect();
+    let Ok(renamed) = apply_in_memory_for::<D>(actual, &phase_2) else {
+        return by_diff.clone();
+    };
+    for change in changes.iter_mut() {
+        let Op::DropUnique { table, name } = &mut change.op else {
+            continue;
+        };
+        let (Some(before), Some(after)) = (by_diff.table(table), renamed.table(table)) else {
+            continue;
+        };
+        let i = (before.unique_keys.iter()).position(|u| u.name.as_ref() == Some(name));
+        let new = i.and_then(|i| same_key(&before.unique_keys, &after.unique_keys, i));
+        if let Some(new) = new.and_then(|u| u.name.clone()) {
+            *name = new;
+        }
+    }
+    renamed
+}
+
+/// The key of `after` at `before[i]`: the moves and renames of phase 2 never add, drop
+/// or reorder a table's keys, so a key keeps its place in the list.
+pub(crate) fn same_key<'a, K>(before: &[K], after: &'a [K], i: usize) -> Option<&'a K> {
+    debug_assert_eq!(before.len(), after.len(), "a rename changed the keys");
+    after.get(i)
 }
 
 impl Names<'_> {
@@ -594,22 +762,21 @@ impl Names<'_> {
     }
 
     /// The name a key of `t` (`name` after the renames, as the dialect renames a Canyon
-    /// name with its table) has in the database now.
+    /// name with its table and columns) has in the database now.
     fn actual_fk_name(&self, t: &QualifiedName, name: &Ident) -> Ident {
         let old_t = self.old_table(t);
-        let found = self.actual.table(&old_t).and_then(|have| {
-            have.foreign_keys.iter().find_map(|k| {
-                let n = k.name.as_ref()?;
-                let renamed = old_t != *t
-                    && *n == fk_name(&old_t, &k.columns)
-                    && *name == fk_name(t, &k.columns);
-                (n == name || renamed).then(|| n.clone())
-            })
+        let found = (self.renamed.table(t)).and_then(|r| {
+            let i = (r.foreign_keys.iter()).position(|k| k.name.as_ref() == Some(name))?;
+            let have = self.actual.table(&old_t)?;
+            same_key(&r.foreign_keys, &have.foreign_keys, i)?
+                .name
+                .clone()
         });
         found.unwrap_or_else(|| name.clone())
     }
 
-    /// `None` for a name Canyon gave (the dialect names it again), the name otherwise.
+    /// `None` for a name Canyon gave (any name of the key's series: the dialect names it
+    /// again), the name otherwise.
     fn kept_fk_name(
         &self,
         t: &QualifiedName,
@@ -617,15 +784,20 @@ impl Names<'_> {
         fk: &ForeignKey,
     ) -> Option<Ident> {
         let old_t = self.old_table(t);
-        if *actual_name == fk_name(&old_t, &fk.columns) || *actual_name == fk_name(t, &fk.columns) {
+        let canyon = |table: &QualifiedName, columns: &[Ident]| {
+            NameSeries::new(KeyKind::ForeignKey, table, columns)
+                .number_of(actual_name)
+                .is_some()
+        };
+        if canyon(&old_t, &fk.columns) || canyon(t, &fk.columns) {
             return None;
         }
-        let canyon = (self.actual.table(&old_t))
+        let ours = (self.actual.table(&old_t))
             .and_then(|have| {
                 (have.foreign_keys.iter()).find(|k| k.name.as_ref() == Some(actual_name))
             })
-            .is_some_and(|k| *actual_name == fk_name(&old_t, &k.columns));
-        (!canyon).then(|| actual_name.clone())
+            .is_some_and(|k| canyon(&old_t, &k.columns));
+        (!ours).then(|| actual_name.clone())
     }
 
     /// Drops `fk` of `t` in phase 1 and adds it back in phase 11, unless a drop of it
@@ -809,9 +981,12 @@ impl Keys<'_> {
     }
 }
 
-/// The name a UNIQUE of `model` (`after_renames`, real names) has once the renames ran.
+/// The name a UNIQUE of `table` in `after_renames` (real names) has once the renames ran.
 fn unique_name(names: Names<'_>, table: &QualifiedName, u: &UniqueKey) -> Ident {
-    unique_name_after_renames(names.actual, &names.old_table(table), table, u)
+    match names.after_renames.table(table) {
+        Some(have) => unique_name_after_renames(names.renamed, have, u),
+        None => (u.name.clone()).unwrap_or_else(|| uq_name(table, &u.columns)),
+    }
 }
 
 fn drops_unique(ops: &Ops, table: &QualifiedName, name: &Ident) -> bool {
@@ -986,15 +1161,15 @@ fn key_after(
 }
 
 /// A new key whose name the database may have already, from a `NameTaken` precheck (or
-/// a foreign key the planner adds back, which none asked about: `found` 0).
+/// a foreign key the planner adds back, which none asked about: `found` empty).
 struct Taken {
     /// The phase of the op that adds it.
     phase: u8,
     schema: Option<Ident>,
     /// The names Canyon tries in turn; only its own for a key with a name.
-    names: Vec<Ident>,
-    /// Bit `i`: the database has `names[i]` now.
-    found: u64,
+    names: KeyNames,
+    /// The ones of them the database has now (as it spells them).
+    found: Vec<String>,
     table: QualifiedName,
     /// `table` as the database has it now.
     old_table: QualifiedName,
@@ -1009,33 +1184,18 @@ fn named(
     table: Option<&QualifiedName>,
     name: &Ident,
 ) -> usize {
-    let tables = (m.tables.values())
-        .filter(|t| t.name.schema == *schema && table.is_none_or(|x| *x == t.name));
-    tables
-        .map(|t| {
-            let pk = (t.primary_key.as_ref())
-                .filter(|pk| pk.name.clone().unwrap_or_else(|| pk_name(&t.name)) == *name);
-            let fks = (t.foreign_keys.iter()).filter(|fk| {
-                fk.name
-                    .clone()
-                    .unwrap_or_else(|| fk_name(&t.name, &fk.columns))
-                    == *name
-            });
-            let uniques = (t.unique_keys.iter()).filter(|u| {
-                u.name
-                    .clone()
-                    .unwrap_or_else(|| uq_name(&t.name, &u.columns))
-                    == *name
-            });
-            usize::from(pk.is_some()) + fks.count() + uniques.count()
-        })
-        .sum()
+    (m.tables.values())
+        .filter(|t| t.name.schema == *schema && table.is_none_or(|x| *x == t.name))
+        .flat_map(key_names)
+        .filter(|n| n == name)
+        .count()
 }
 
 /// The name each new key gets: the first one Canyon tries that the database doesn't
 /// have when the key is added (the ops before it may free one) and no other key has
-/// once the plan ran. One other than the first is a warning (`<table>_<columns>_2_fkey`
-/// up to `_9_`); none free is a conflict. Foreign keys the planner adds back are checked
+/// once the plan ran. One other than the first is a warning (`<table>_<columns>_2_fkey`,
+/// `_3_`, … with no limit but the identifier length; up to `_9_` for names cut with a
+/// hash); none free is a conflict. Foreign keys the planner adds back are checked
 /// against the model only: no precheck asked about them.
 fn free_names<D: DdlDialect>(
     actual: &SchemaModel,
@@ -1049,7 +1209,7 @@ fn free_names<D: DdlDialect>(
         if let Op::AddForeignKey { table, key } = op
             && key.name.is_none()
         {
-            let names = fk_names(table, &key.columns);
+            let names = KeyNames::Canyon(NameSeries::new(KeyKind::ForeignKey, table, &key.columns));
             if !taken
                 .iter()
                 .any(|t| t.table == *table && t.names.first() == names.first())
@@ -1058,7 +1218,7 @@ fn free_names<D: DdlDialect>(
                     phase: phase(op),
                     schema: table.schema.clone(),
                     names,
-                    found: 0,
+                    found: Vec::new(),
                     table: table.clone(),
                     old_table: table.clone(),
                     foreign_key: true,
@@ -1074,19 +1234,27 @@ fn free_names<D: DdlDialect>(
         let scope = per_table.then_some(&t.table);
         // `actual` has the table under its old name
         let old_scope = per_table.then_some(&t.old_table);
+        // The database before the key's phase, built once per key
+        let before = std::cell::OnceCell::new();
         let freed = |name: &Ident| {
             if named(actual, &t.schema, old_scope, name) == 0 {
                 return false;
             }
-            let before: Vec<Op> = (sorted.iter())
-                .filter(|op| phase(op) < t.phase)
-                .cloned()
-                .collect();
-            apply_in_memory_for::<D>(actual, &before)
-                .is_ok_and(|m| named(&m, &t.schema, scope, name) == 0)
+            let before = before.get_or_init(|| {
+                let ops: Vec<Op> = (sorted.iter())
+                    .filter(|op| phase(op) < t.phase)
+                    .cloned()
+                    .collect();
+                apply_in_memory_for::<D>(actual, &ops).ok()
+            });
+            before
+                .as_ref()
+                .is_some_and(|m| named(m, &t.schema, scope, name) == 0)
         };
-        let free = |i: usize, name: &Ident| {
-            let in_db = t.found & (1 << i) != 0;
+        let found: Vec<Ident> = t.found.iter().map(|n| Ident::from_catalog(n)).collect();
+        let free = |n: u32, name: &Ident| {
+            // The server compares names its own way: ignoring case is the safe side
+            let in_db = found.iter().any(|f| same_ignoring_case(f, name));
             if in_db && !freed(name) {
                 return false;
             }
@@ -1094,20 +1262,30 @@ fn free_names<D: DdlDialect>(
             let held = after
                 .as_ref()
                 .map_or(0, |m| named(m, &t.schema, scope, name));
-            held <= usize::from(i == 0) && !chosen.contains(&(t.schema.clone(), name.clone()))
+            held <= usize::from(n == 1) && !chosen.contains(&(t.schema.clone(), name.clone()))
         };
-        let first = t.names[0].clone();
-        match t.names.iter().enumerate().find(|(i, name)| free(*i, name)) {
-            Some((0, name)) => chosen.push((t.schema.clone(), name.clone())),
+        // Names that can be taken: in the database, held by a key, or chosen already
+        let taken = found.len()
+            + after
+                .as_ref()
+                .map_or(0, |m| m.tables.values().flat_map(key_names).count())
+            + chosen.len();
+        let first = t.names.first();
+        let pick = match &t.names {
+            KeyNames::Own(name) => free(1, name).then(|| (1, name.clone())),
+            KeyNames::Canyon(series) => series.first_free(taken, free),
+        };
+        match pick {
+            Some((1, name)) => chosen.push((t.schema.clone(), name)),
             Some((_, name)) => {
                 for (op, _) in ops.iter_mut() {
-                    rename_key(op, &t.table, &first, name);
+                    rename_key(op, &t.table, &first, &name);
                 }
                 chosen.push((t.schema.clone(), name.clone()));
                 warnings.push(Warning::NameTaken {
                     table: t.table.clone(),
                     wanted: first,
-                    used: name.clone(),
+                    used: name,
                 });
             }
             None if t.foreign_key => conflicts.push(Conflict::ForeignKeyNameTaken {
@@ -1422,12 +1600,12 @@ fn generated_conflicts<D: DdlDialect>(
 #[cfg(all(test, feature = "postgres", feature = "mssql", feature = "mysql"))]
 mod tests {
     use super::*;
-    use crate::dialect::{NAME_TRIES, uq_names};
+    use crate::dialect::{NAME_TRIES, fk_names, uq_names};
     use crate::model::*;
     use crate::planning::diff::{KeyValue, diff};
     use crate::planning::rename::{Previous, Renames};
     use crate::planning::test_support::{id, introspected, q};
-    use crate::planning::{ModelIssue, NotRestorable};
+    use crate::planning::{ModelIssue, NotRestorable, prepare};
     use canyon_core::query::querybuilder::syntax::dialect::{MsSql, MySql, PgDialect};
     use canyon_core::types::SqlType::{self, *};
 
@@ -1475,7 +1653,16 @@ mod tests {
         t
     }
     fn results(found: &[(Precheck, u64)]) -> PrecheckResults {
-        PrecheckResults(found.iter().cloned().collect())
+        PrecheckResults::from(found.iter().cloned().collect::<BTreeMap<_, _>>())
+    }
+    /// What a precheck that finds names found.
+    fn names_found(found: &[(Precheck, &[&str])]) -> PrecheckResults {
+        PrecheckResults {
+            names: (found.iter())
+                .map(|(p, names)| (p.clone(), names.iter().map(|n| (*n).to_owned()).collect()))
+                .collect(),
+            ..PrecheckResults::default()
+        }
     }
     fn diff_of(desired: &SchemaModel, actual: &SchemaModel, renames: &Renames) -> DiffOutput {
         diff(
@@ -2133,12 +2320,12 @@ mod tests {
         let taken = Precheck::NameTaken {
             schema: None,
             table: q("t"),
-            names: uq_names(&q("t"), &[id("slug")]),
+            names: KeyNames::Canyon(uq_names(&q("t"), &[id("slug")])),
             foreign_key: false,
         };
         let plan = finalize::<PgDialect>(
             diff_of(&want, &have, &renames),
-            &results(&[(taken, 1)]),
+            &names_found(&[(taken, &["t_slug_ukey"])]),
             &Decisions::default(),
             Vec::new(),
         )
@@ -2319,14 +2506,14 @@ mod tests {
         );
     }
 
-    fn code_names_taken(found: u64) -> PrecheckResults {
+    fn code_names_taken(found: &[&str]) -> PrecheckResults {
         let taken = Precheck::NameTaken {
             schema: None,
             table: q("details"),
-            names: uq_names(&q("details"), &[id("code")]),
+            names: KeyNames::Canyon(uq_names(&q("details"), &[id("code")])),
             foreign_key: false,
         };
-        results(&[(taken, found)])
+        names_found(&[(taken, found)])
     }
 
     fn unique_names(plan: &Plan) -> Vec<Option<Ident>> {
@@ -2345,7 +2532,8 @@ mod tests {
         let have = models(vec![introspected(details(false))]);
         let d = Decisions::default();
         // `details_code_ukey` and `_2_` are taken by objects Canyon can't see
-        let plan = run::<PgDialect>(&want, &have, &code_names_taken(0b11), &d).unwrap();
+        let taken = ["details_code_ukey", "details_code_2_ukey"];
+        let plan = run::<PgDialect>(&want, &have, &code_names_taken(&taken), &d).unwrap();
         assert_eq!(unique_names(&plan), [Some(id("details_code_3_ukey"))]);
         assert_eq!(
             plan.warnings,
@@ -2355,18 +2543,30 @@ mod tests {
                 used: id("details_code_3_ukey"),
             }]
         );
-        // Every name tried is taken
-        let all = (1u64 << NAME_TRIES) - 1;
-        assert_eq!(
-            run::<PgDialect>(&want, &have, &code_names_taken(all), &d).unwrap_err(),
-            [Conflict::UniqueNameTaken {
-                table: q("details"),
-                name: id("details_code_ukey"),
-            }]
-        );
+        // No limit at 9; the smallest free number wins, gaps too
+        let names: Vec<String> = std::iter::once("details_code_ukey".to_owned())
+            .chain(
+                (2..=11)
+                    .filter(|n| *n != 7)
+                    .map(|n| format!("details_code_{n}_ukey")),
+            )
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let plan = run::<PgDialect>(&want, &have, &code_names_taken(&names), &d).unwrap();
+        assert_eq!(unique_names(&plan), [Some(id("details_code_7_ukey"))]);
+        let names: Vec<String> = std::iter::once("details_code_ukey".to_owned())
+            .chain((2..=11).map(|n| format!("details_code_{n}_ukey")))
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let plan = run::<PgDialect>(&want, &have, &code_names_taken(&names), &d).unwrap();
+        assert_eq!(unique_names(&plan), [Some(id("details_code_12_ukey"))]);
+        // The server may spell it in another case (SQL Server, MySQL)
+        let plan =
+            run::<MsSql>(&want, &have, &code_names_taken(&["DETAILS_CODE_UKEY"]), &d).unwrap();
+        assert_eq!(unique_names(&plan), [Some(id("details_code_2_ukey"))]);
         // A new table's inline UNIQUE too
         let fresh = SchemaModel::default();
-        let plan = run::<MsSql>(&want, &fresh, &code_names_taken(1), &d).unwrap();
+        let plan = run::<MsSql>(&want, &fresh, &code_names_taken(&taken[..1]), &d).unwrap();
         assert_eq!(unique_names(&plan), [Some(id("details_code_2_ukey"))]);
     }
 
@@ -2376,20 +2576,21 @@ mod tests {
         let mut bare = player();
         bare.foreign_keys.clear();
         let have = models(vec![introspected(league()), introspected(bare)]);
-        let taken = |found| {
+        let taken = |found: &[&str]| {
             let p = Precheck::NameTaken {
                 schema: None,
                 table: q("player"),
-                names: fk_names(&q("player"), &[id("league")]),
+                names: KeyNames::Canyon(fk_names(&q("player"), &[id("league")])),
                 foreign_key: true,
             };
-            results(&[(p, found)])
+            names_found(&[(p, found)])
         };
         let d = Decisions::default();
+        let first = ["player_league_fkey"];
         for plan in [
-            run::<PgDialect>(&want, &have, &taken(1), &d),
-            run::<MsSql>(&want, &have, &taken(1), &d),
-            run::<MySql>(&want, &have, &taken(1), &d),
+            run::<PgDialect>(&want, &have, &taken(&first), &d),
+            run::<MsSql>(&want, &have, &taken(&first), &d),
+            run::<MySql>(&want, &have, &taken(&first), &d),
         ] {
             let plan = plan.unwrap();
             let names: Vec<_> = (plan.ops.iter())
@@ -2401,13 +2602,47 @@ mod tests {
             assert_eq!(names, [Some(id("player_league_2_fkey"))]);
             assert_eq!(plan.warnings.len(), 1);
         }
-        let all = (1u64 << NAME_TRIES) - 1;
+    }
+
+    #[test]
+    fn every_name_of_a_series_cut_with_a_hash_taken_is_a_conflict() {
+        // Over the identifier limit with `_2_`: the fixed list of 9 cut names
+        let table = q(&"t".repeat(60));
+        let series = fk_names(&table, &[id("league")]);
+        assert!(series.like_pattern().is_none());
+        let taken = |found: Vec<String>| Taken {
+            phase: 11,
+            schema: None,
+            names: KeyNames::Canyon(series.clone()),
+            found,
+            table: table.clone(),
+            old_table: table.clone(),
+            foreign_key: true,
+        };
+        let all: Vec<String> = series.names().map(|n| n.to_string()).collect();
+        assert_eq!(all.len(), usize::from(NAME_TRIES));
+        let (conflicts, warnings) = free_names::<MySql>(
+            &SchemaModel::default(),
+            &mut Ops::new(),
+            vec![taken(all.clone())],
+        );
         assert_eq!(
-            run::<MySql>(&want, &have, &taken(all), &d).unwrap_err(),
+            conflicts,
             [Conflict::ForeignKeyNameTaken {
-                table: q("player"),
-                name: id("player_league_fkey"),
+                table: table.clone(),
+                name: series.first(),
             }]
+        );
+        assert!(warnings.is_empty());
+        // The ninth is still tried
+        let (conflicts, warnings) = free_names::<MySql>(
+            &SchemaModel::default(),
+            &mut Ops::new(),
+            vec![taken(all[..8].to_vec())],
+        );
+        assert!(conflicts.is_empty());
+        assert!(
+            matches!(&warnings[..], [Warning::NameTaken { used, .. }] if used.as_str() == all[8])
         );
     }
 
@@ -2428,13 +2663,13 @@ mod tests {
         let taken = Precheck::NameTaken {
             schema: None,
             table: q("t"),
-            names: fk_names(&q("t"), &[id("a")]),
+            names: KeyNames::Canyon(fk_names(&q("t"), &[id("a")])),
             foreign_key: true,
         };
         let plan = run::<PgDialect>(
             &models(vec![league(), want]),
             &have,
-            &results(&[(taken, 1)]),
+            &names_found(&[(taken, &["t_a_fkey"])]),
             &Decisions::default(),
         )
         .unwrap();
@@ -2559,14 +2794,122 @@ mod tests {
             ..Renames::default()
         };
         let out = diff_of(&want, &have, &renames);
+        // The new table's UNIQUE (the rename asks about `details2_code_ukey`)
         let asked: Vec<Precheck> = (out.changes.iter())
+            .filter(|c| matches!(c.op, Op::CreateTable(_)))
             .flat_map(|c| c.prechecks.clone())
             .filter(|p| matches!(p, Precheck::NameTaken { .. }))
             .collect();
         assert_eq!(asked.len(), 1, "{asked:?}");
         // The database has `old_code_ukey` now: the rename frees it
-        let found = PrecheckResults(asked.into_iter().map(|p| (p, 1)).collect());
+        let found = names_found(&[(asked[0].clone(), &["old_code_ukey"])]);
         assert!(finalize::<PgDialect>(out, &found, &Decisions::default(), Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn a_name_another_table_holds_stays_taken_for_a_postgres_rename() {
+        // `other` has a key named `players_league_fkey` by hand; the database answers
+        // that name for the renamed table's foreign key
+        let mut other = plain("other", &[("id", Int, false), ("league", Int, true)]);
+        other.foreign_keys.push(ForeignKey {
+            name: Some(id("players_league_fkey")),
+            ..ForeignKey::new(vec![id("league")], q("league"), vec![id("id")])
+        });
+        let have = models(vec![
+            introspected(league()),
+            introspected(player()),
+            introspected(other.clone()),
+        ]);
+        let want = models(vec![league(), player_with("players", Int), other]);
+        let asked = Precheck::NameTaken {
+            schema: None,
+            table: q("player"),
+            names: KeyNames::Canyon(fk_names(&q("players"), &[id("league")])),
+            foreign_key: true,
+        };
+        let found = names_found(&[(asked, &["players_league_fkey"])]);
+        let taken = |plan: Plan| {
+            (plan.ops.into_iter())
+                .find_map(|p| match p.op {
+                    Op::RenameTable { names_taken, .. } => Some(names_taken),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let d = Decisions::default();
+        // PostgreSQL: a foreign key's name is per table, so it's a name the rename
+        // can't take (a CHECK of `player`, say)
+        let out = diff_of(&want, &have, &table_renamed());
+        let plan = finalize::<PgDialect>(out, &found, &d, Vec::new()).unwrap();
+        assert_eq!(taken(plan), [id("players_league_fkey")]);
+        // SQL Server: names per schema, `other`'s key holds it already
+        let out = diff_of(&want, &have, &table_renamed());
+        let plan = finalize::<MsSql>(out, &found, &d, Vec::new()).unwrap();
+        assert_eq!(taken(plan), Vec::<Ident>::new());
+    }
+
+    #[test]
+    fn numbered_unique_names_follow_a_rename_and_skip_names_the_database_has() {
+        // `details_code_2_ukey` (its first name was taken when it was added); `details`
+        // becomes `ledger` and the UNIQUE goes, after the rename
+        let have = models(vec![hand_unique(
+            introspected(details(false)),
+            "details_code_2_ukey",
+            &["code"],
+        )]);
+        let mut ledger = details(false);
+        ledger.name = q("ledger");
+        let want = models(vec![ledger]);
+        let renames = Renames {
+            tables: vec![(q("details"), q("ledger"))],
+            ..Renames::default()
+        };
+        let asked = Precheck::NameTaken {
+            schema: None,
+            table: q("details"),
+            names: KeyNames::Canyon(uq_names(&q("ledger"), &[id("code")])),
+            foreign_key: false,
+        };
+        let out = diff_of(&want, &have, &renames);
+        let rename = (out.changes.iter())
+            .find(|c| matches!(c.op, Op::RenameTable { .. }))
+            .unwrap();
+        assert_eq!(rename.prechecks, std::slice::from_ref(&asked));
+        let d = Decisions::default();
+        let plan = finalize::<PgDialect>(out, &PrecheckResults::default(), &d, Vec::new()).unwrap();
+        assert!(
+            lines(&plan)
+                .contains(&"6 drop unique constraint ledger_code_ukey of ledger".to_owned()),
+            "{:?}",
+            lines(&plan)
+        );
+        // The database has `ledger_code_ukey` (an index Canyon can't see): the next number
+        let out = diff_of(&want, &have, &renames);
+        let found = names_found(&[(asked, &["ledger_code_ukey", "details_code_2_ukey"])]);
+        let plan = finalize::<PgDialect>(out, &found, &d, Vec::new()).unwrap();
+        assert!(
+            lines(&plan)
+                .contains(&"6 drop unique constraint ledger_code_2_ukey of ledger".to_owned()),
+            "{:?}",
+            lines(&plan)
+        );
+        // Only the name the model doesn't know is kept for the rename
+        let rename = (plan.ops.iter())
+            .find(|p| matches!(p.op, Op::RenameTable { .. }))
+            .unwrap();
+        assert_eq!(
+            rename.op,
+            Op::RenameTable {
+                from: q("details"),
+                to: id("ledger"),
+                names_taken: vec![id("ledger_code_ukey")],
+            }
+        );
+        let sql = crate::dialect::fixtures::render::<PgDialect>(&rename.op, &have, "public");
+        assert!(
+            sql.contains(r#"RENAME CONSTRAINT "details_code_2_ukey" TO "ledger_code_2_ukey""#),
+            "{sql}"
+        );
     }
 
     #[test]
@@ -2639,6 +2982,7 @@ mod tests {
                 Op::RenameTable {
                     from: t.clone(),
                     to: c.clone(),
+                    names_taken: Vec::new(),
                 },
                 2,
             ),
@@ -2647,6 +2991,7 @@ mod tests {
                     table: t.clone(),
                     from: c.clone(),
                     to: c.clone(),
+                    names_taken: Vec::new(),
                 },
                 2,
             ),
@@ -3208,7 +3553,7 @@ mod tests {
         let name = Precheck::NameTaken {
             schema: None,
             table: q("league"),
-            names: fk_names(&q("league"), &[id("team")]),
+            names: KeyNames::Canyon(fk_names(&q("league"), &[id("team")])),
             foreign_key: true,
         };
         assert_eq!(add.prechecks, [missing.clone(), name]);
@@ -3300,7 +3645,7 @@ mod tests {
         let name = Precheck::NameTaken {
             schema: None,
             table: q("league"),
-            names: fk_names(&q("league"), &[id("team")]),
+            names: KeyNames::Canyon(fk_names(&q("league"), &[id("team")])),
             foreign_key: true,
         };
         assert_eq!(add.prechecks, [missing.clone(), name]);
@@ -3720,7 +4065,7 @@ mod tests {
         );
         // The existing column still has to be unique
         let mut dup = rows(1);
-        dup.0.insert(
+        dup.counts.insert(
             Precheck::Duplicates {
                 table: q("t"),
                 columns: vec![id("a")],
@@ -4029,6 +4374,65 @@ mod tests {
         let mut d = Decisions::default();
         d.confirmed.insert(ConfirmKey::rebuild(&q("league")));
         assert!(run::<MsSql>(&desired, &actual, &big, &d).is_ok());
+    }
+
+    #[test]
+    fn a_rebuild_stops_on_masked_columns_the_login_cant_read() {
+        let (desired, actual) = identity_added();
+        let found = |names: &[&str]| names_found(&[(Precheck::MaskedColumns(q("league")), names)]);
+        let d = Decisions::default();
+        // Only the columns the login can't read are named
+        assert_eq!(
+            run::<MsSql>(&desired, &actual, &found(&["-name", "+code"]), &d).unwrap_err(),
+            [Conflict::RebuildCopiesMasks {
+                table: q("league"),
+                columns: vec![id("name")],
+            }]
+        );
+        // The login can read them: the rebuild goes on and says the masks go
+        let plan = run::<MsSql>(&desired, &actual, &found(&["+name"]), &d).unwrap();
+        assert!(
+            plan.warnings.contains(&Warning::RebuildDropsMasks {
+                table: q("league"),
+                columns: vec![id("name")],
+            }),
+            "{:?}",
+            plan.warnings
+        );
+        // No masks
+        let plan = run::<MsSql>(&desired, &actual, &found(&[]), &d).unwrap();
+        assert!(
+            !(plan.warnings.iter()).any(|w| matches!(w, Warning::RebuildDropsMasks { .. })),
+            "{:?}",
+            plan.warnings
+        );
+        // No rebuild, no question
+        let prepared = prepare::<PgDialect>(
+            &desired,
+            &actual,
+            &Previous::Synthesized(actual.clone()),
+            &Decisions::default(),
+            "public",
+            &[],
+        );
+        assert!(
+            !(prepared.prechecks.iter()).any(|p| matches!(p, Precheck::MaskedColumns(_))),
+            "{:?}",
+            prepared.prechecks
+        );
+        let prepared = prepare::<MsSql>(
+            &desired,
+            &actual,
+            &Previous::Synthesized(actual.clone()),
+            &Decisions::default(),
+            "dbo",
+            &[],
+        );
+        assert!(
+            prepared
+                .prechecks
+                .contains(&Precheck::MaskedColumns(q("league")))
+        );
     }
 
     #[test]

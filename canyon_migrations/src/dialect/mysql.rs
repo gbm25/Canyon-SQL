@@ -2,10 +2,10 @@
 //! A schema is a database.
 
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
-use super::{SNAPSHOT_TABLE, exists_body, length_param, name_candidates};
+use super::{SNAPSHOT_TABLE, exists_body, length_param, names_match};
 use super::{actual_column, actual_type, add_foreign_key, desired_type, fk_name, one};
-use super::{add_unique, inline_uniques, renamed_column_uniques};
-use super::{is_current_timestamp, known, renamed_constraints, restated, rewritable};
+use super::{add_unique, followed_by, inline_uniques};
+use super::{is_current_timestamp, known, restated, rewritable};
 use crate::model::NativeType;
 use crate::model::{ColumnDef, ColumnDefault, ForeignKey, Ident, Length, Logical};
 use crate::model::{QualifiedName, TableDef};
@@ -135,21 +135,27 @@ impl DdlDialect for MySql {
                 foreign_key,
             } => {
                 let schema = schema.as_ref().map_or(default_schema, Ident::as_str);
-                w.raw("SELECT CAST(COALESCE(SUM(canyon_n.bit), 0) AS SIGNED) FROM ");
-                name_candidates(&mut w, names, None);
                 if *foreign_key {
-                    w.raw(" WHERE EXISTS (SELECT 1 FROM information_schema.TABLE_CONSTRAINTS ")
-                        .raw("WHERE CONSTRAINT_SCHEMA = ")
-                        .param(Param::Text(schema.to_owned()))
-                        .raw(" AND CONSTRAINT_TYPE = 'FOREIGN KEY' AND CONSTRAINT_NAME = canyon_n.name)");
+                    w.raw(
+                        "SELECT CONSTRAINT_NAME AS name FROM information_schema.TABLE_CONSTRAINTS ",
+                    )
+                    .raw("WHERE CONSTRAINT_SCHEMA = ")
+                    .param(Param::Text(schema.to_owned()))
+                    .raw(" AND CONSTRAINT_TYPE = 'FOREIGN KEY' AND ");
+                    names_match(&mut w, "CONSTRAINT_NAME", names, None);
                 } else {
-                    w.raw(" WHERE EXISTS (SELECT 1 FROM information_schema.STATISTICS ")
+                    w.raw("SELECT DISTINCT INDEX_NAME AS name FROM information_schema.STATISTICS ")
                         .raw("WHERE TABLE_SCHEMA = ")
                         .param(Param::Text(schema.to_owned()))
                         .raw(" AND TABLE_NAME = ")
                         .param(Param::Text(table.name.as_str().to_owned()))
-                        .raw(" AND INDEX_NAME = canyon_n.name)");
+                        .raw(" AND ");
+                    names_match(&mut w, "INDEX_NAME", names, None);
                 }
+            }
+            // Never asked: `prepare` keeps it only where a table is rebuilt (SQL Server)
+            Precheck::MaskedColumns(_) => {
+                w.raw("SELECT NULL AS name FROM DUAL WHERE FALSE");
             }
             // With NO_AUTO_VALUE_ON_ZERO the session keeps a 0 as it is
             Precheck::ZeroInKey { .. } => {
@@ -215,7 +221,7 @@ impl DdlDialect for MySql {
     fn lower(op: &Op, ctx: &Ctx<'_>) -> Result<Vec<Statement>, LowerError> {
         match op {
             Op::CreateTable(table) => one(create_table(table)?),
-            Op::RenameTable { from, to } => {
+            Op::RenameTable { from, to, .. } => {
                 let renamed = QualifiedName {
                     schema: from.schema.clone(),
                     name: to.clone(),
@@ -230,8 +236,7 @@ impl DdlDialect for MySql {
                 // the plan drops the ones Canyon named before the renames and adds them
                 // back after (`RENAMES_RECREATE_FOREIGN_KEYS`). A UNIQUE is an index;
                 // renaming it doesn't touch the keys that use it
-                let constraints = renamed_constraints(ctx.actual_table(from), from, &renamed);
-                for (old, new) in constraints.uniques {
+                for (_, old, new) in followed_by::<Self>(ctx.actual, op) {
                     let mut w = W::new();
                     w.raw("ALTER TABLE ")
                         .qualified(&renamed)
@@ -254,7 +259,9 @@ impl DdlDialect for MySql {
                 column_def(&mut w, column, false)?;
                 one(w)
             }
-            Op::RenameColumn { table, from, to } => {
+            Op::RenameColumn {
+                table, from, to, ..
+            } => {
                 let mut w = W::new();
                 w.raw("ALTER TABLE ")
                     .qualified(table)
@@ -264,7 +271,7 @@ impl DdlDialect for MySql {
                     .ident(to);
                 let mut out = vec![w.finish()];
                 // A UNIQUE Canyon named after the column follows it
-                for (old, new) in renamed_column_uniques(ctx.actual_table(table), table, from, to) {
+                for (_, old, new) in followed_by::<Self>(ctx.actual, op) {
                     let mut w = W::new();
                     w.raw("ALTER TABLE ")
                         .qualified(table)

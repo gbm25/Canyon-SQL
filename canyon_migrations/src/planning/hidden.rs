@@ -37,7 +37,7 @@ impl InDatabase {
     /// Takes in the renames of `op`; run it after looking at `op`.
     fn follow(&mut self, op: &Op) {
         match op {
-            Op::RenameTable { from, to } => {
+            Op::RenameTable { from, to, .. } => {
                 let to = QualifiedName {
                     schema: from.schema.clone(),
                     name: to.clone(),
@@ -51,7 +51,9 @@ impl InDatabase {
                 };
                 self.moved(from, to);
             }
-            Op::RenameColumn { table, from, to } => {
+            Op::RenameColumn {
+                table, from, to, ..
+            } => {
                 let t = self.table(table);
                 let was = (self.columns.remove(&(t.clone(), from.clone())))
                     .unwrap_or_else(|| from.clone());
@@ -389,11 +391,13 @@ mod tests {
         let rename_table = Op::RenameTable {
             from: q("t0"),
             to: id("t0_new"),
+            names_taken: Vec::new(),
         };
         let rename_column = Op::RenameColumn {
             table: q("t0_new"),
             from: id("id_old"),
             to: id("key"),
+            names_taken: Vec::new(),
         };
         let ops = [rename_table, rename_column, alter("t0_new", "key")];
         assert_eq!(check(false, &ops), [conflict()]);
@@ -404,11 +408,13 @@ mod tests {
                 table: q("t0"),
                 from: id("id_old"),
                 to: id("key"),
+                names_taken: Vec::new(),
             },
             Op::RenameColumn {
                 table: q("t0"),
                 from: id("id"),
                 to: id("id_old"),
+                names_taken: Vec::new(),
             },
             alter("t0", "id_old"),
         ];

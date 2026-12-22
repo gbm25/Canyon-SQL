@@ -2,6 +2,6 @@
 source: canyon_migrations/src/dialect/mssql.rs
 expression: show(&st)
 ---
-SELECT CAST(COALESCE(SUM(canyon_n.bit), 0) AS BIGINT) FROM (SELECT @P1 AS name, 1 AS bit UNION ALL SELECT @P2 AS name, 2 AS bit) AS canyon_n WHERE EXISTS (SELECT 1 FROM sys.objects WHERE name = canyon_n.name AND schema_id = SCHEMA_ID(@P3))
-  params: [Text("player_league_fkey"), Text("player_league_2_fkey"), Text("main")]
+SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID(@P1) AND (name IN (@P2) OR name LIKE @P3 ESCAPE '!')
+  params: [Text("main"), Text("player_league_fkey"), Text("player!_league!_%!_fkey")]
   transactional: true

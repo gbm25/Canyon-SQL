@@ -623,8 +623,8 @@ pub(crate) async fn a_guessed_rename_at_startup(datasource: &str) -> CanyonResul
         app.assert_ok("started");
         assert!(
             app.stderr().contains(
-                "info: table `startup_clubs` becomes `startup_leagues`, a guess from the columns \
-                 they share (1 of 4 besides the key; `allow_inferred_renames = true`)."
+                "info: rename `startup_clubs` → `startup_leagues` (inferred: 1 of 4 non-key \
+                 columns match; `allow_inferred_renames` is enabled for this datasource)."
             ),
             "stderr: {}",
             app.stderr()

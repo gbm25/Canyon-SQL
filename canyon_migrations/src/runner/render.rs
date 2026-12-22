@@ -117,6 +117,7 @@ mod tests {
             planned(Op::RenameTable {
                 from: q("player"),
                 to: id("gamer"),
+                names_taken: Vec::new(),
             }),
         ];
         let rendered = render_ops::<PgDialect>(&ops, &catalog(model.clone()), "ds").unwrap();

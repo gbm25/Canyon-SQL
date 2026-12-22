@@ -142,6 +142,7 @@ pub fn questions(
             | Conflict::ForeignKeyNotRestorable { .. }
             | Conflict::HiddenForeignKey { .. }
             | Conflict::RebuildLosesKey { .. }
+            | Conflict::RebuildCopiesMasks { .. }
             | Conflict::OrphanRows { .. }
             | Conflict::GeneratedColumn { .. }
             | Conflict::GeneratedColumnDependency { .. }
@@ -674,6 +675,10 @@ mod tests {
                 table: q("a"),
                 columns: vec![id("x")],
                 referenced_by: q("b"),
+            },
+            Conflict::RebuildCopiesMasks {
+                table: q("a"),
+                columns: vec![id("x")],
             },
             Conflict::OrphanRows {
                 table: q("a"),

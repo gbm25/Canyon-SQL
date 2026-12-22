@@ -420,10 +420,10 @@ impl Reader for MysqlReader {
             .collect()
     }
 
-    fn schema_names(result: &CanyonRows) -> Result<Vec<String>, IntrospectError> {
-        rows(result, "schemas")?
+    fn names(result: &CanyonRows, stage: &'static str) -> Result<Vec<String>, IntrospectError> {
+        rows(result, stage)?
             .iter()
-            .map(|row| required(row, "schemas", 0))
+            .map(|row| required(row, stage, 0))
             .collect()
     }
 }

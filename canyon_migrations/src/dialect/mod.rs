@@ -13,14 +13,20 @@ mod pg;
 #[cfg(test)]
 pub(crate) mod fixtures;
 
-pub use naming::{NAME_TRIES, fk_name, fk_names, is_canyon_unique, pk_name, uq_name, uq_names};
+pub(crate) use naming::{
+    Follow, FollowedKey, Renamed, follow_series, followed_keys, key_names, same_ignoring_case,
+};
+pub use naming::{
+    KeyKind, NAME_TRIES, NameSeries, fk_name, fk_names, is_canyon_unique, pk_name, uq_name,
+    uq_names,
+};
 pub use writer::{DdlWriter, TypeSql};
 
 use crate::model::{CatalogSql, ColumnDef, ColumnDefault, ForeignKey, Ident, Logical};
 use crate::model::{NativeType, PrimaryKey, UniqueKey};
-use crate::model::{QualifiedName, TableDef};
+use crate::model::{QualifiedName, SchemaModel, TableDef};
 use crate::op::{Ctx, Op, Param, Statement};
-use crate::planning::diff::{KeyValue, Precheck};
+use crate::planning::diff::{KeyNames, KeyValue, Precheck};
 use canyon_core::query::querybuilder::syntax::dialect::SqlDialect;
 use canyon_core::types::SqlType;
 use std::fmt;
@@ -331,47 +337,54 @@ pub(crate) fn exists_body<D: DdlDialect>(w: &mut DdlWriter<D>, p: &Precheck) -> 
         Precheck::LongerThan { .. }
         | Precheck::RowCount(_)
         | Precheck::RowEstimate(_)
-        | Precheck::NameTaken { .. } => {
+        | Precheck::NameTaken { .. }
+        | Precheck::MaskedColumns(_) => {
             return false;
         }
     }
     true
 }
 
-/// The names of a `NameTaken` as a derived table `canyon_n (name, bit)`, bit `2^i` for
-/// `names[i]`: the precheck sums the bits of the ones it finds. `cast` wraps each name
-/// (PostgreSQL wants a type for a bare parameter).
-pub(crate) fn name_candidates<D: DdlDialect>(
+/// `(<column> IN (<names>) OR <column> LIKE <pattern> ESCAPE '!')`, the names a
+/// `NameTaken` asks about (the `LIKE` part when they're numbered without a hash). `cast`
+/// wraps the column and each name (PostgreSQL's catalogs use the type `name`).
+pub(crate) fn names_match<D: DdlDialect>(
     w: &mut DdlWriter<D>,
-    names: &[Ident],
+    column: &'static str,
+    names: &KeyNames,
     cast: Option<&'static str>,
 ) {
-    debug_assert!(
-        !names.is_empty() && names.len() < 63,
-        "one name at least, and a bit for each"
-    );
-    w.raw("(");
-    for (i, name) in names.iter().enumerate() {
-        w.raw(if i == 0 {
-            "SELECT "
-        } else {
-            " UNION ALL SELECT "
-        });
-        match cast {
-            Some(ty) => {
-                w.raw("CAST(")
-                    .param(Param::Text(name.to_string()))
-                    .raw(" AS ")
-                    .raw(ty)
-                    .raw(")");
-            }
-            None => {
-                w.param(Param::Text(name.to_string()));
-            }
+    // The column (`None`) or a bound value, cast when asked
+    let text = |w: &mut DdlWriter<D>, value: Option<Param>| {
+        if cast.is_some() {
+            w.raw("CAST(");
         }
-        w.raw(" AS name, ").number(1u64 << i).raw(" AS bit");
+        match value {
+            Some(value) => w.param(value),
+            None => w.raw(column),
+        };
+        if let Some(ty) = cast {
+            w.raw(" AS ").raw(ty).raw(")");
+        }
+    };
+    w.raw("(");
+    text(w, None);
+    w.raw(" IN (");
+    for (i, name) in names.exact().iter().enumerate() {
+        if i > 0 {
+            w.raw(", ");
+        }
+        text(w, Some(Param::Text(name.to_string())));
     }
-    w.raw(") AS canyon_n");
+    w.raw(")");
+    if let Some(pattern) = names.like_pattern() {
+        w.raw(" OR ");
+        text(w, None);
+        w.raw(" LIKE ");
+        text(w, Some(Param::Text(pattern)));
+        w.raw(" ESCAPE '!'");
+    }
+    w.raw(")");
 }
 
 /// A fill value compared with a target column, which may be of another integer width.
@@ -631,111 +644,54 @@ pub(crate) fn drop_constraint<D: DdlDialect>(table: &QualifiedName, name: &Ident
     w
 }
 
-/// The UNIQUEs of `actual` (the table `table`) that carry the name Canyon gives them and
-/// use column `from`, with the name they get once it is called `to`.
-pub(crate) fn renamed_column_uniques(
+/// The name the primary key of `actual` (the table `from`) gets once the table is called
+/// `to`, when it has the name Canyon gives it: (name now, new name).
+#[cfg_attr(not(any(feature = "postgres", feature = "mssql")), allow(dead_code))]
+pub(crate) fn renamed_primary_key(
     actual: Option<&TableDef>,
-    table: &QualifiedName,
-    from: &Ident,
-    to: &Ident,
-) -> Vec<(Ident, Ident)> {
-    let keys = actual.into_iter().flat_map(|a| &a.unique_keys);
-    renamed_column_names(
-        keys.map(|u| (&u.name, &u.columns[..])),
-        uq_name,
-        table,
-        from,
-        to,
-    )
-}
-
-/// The same for its foreign keys.
-pub(crate) fn renamed_column_foreign_keys(
-    actual: Option<&TableDef>,
-    table: &QualifiedName,
-    from: &Ident,
-    to: &Ident,
-) -> Vec<(Ident, Ident)> {
-    let keys = actual.into_iter().flat_map(|a| &a.foreign_keys);
-    renamed_column_names(
-        keys.map(|k| (&k.name, &k.columns[..])),
-        fk_name,
-        table,
-        from,
-        to,
-    )
-}
-
-/// The keys (name, columns) named `canyon(table, columns)` that use `from`, with the
-/// name they get once it is called `to`.
-fn renamed_column_names<'k>(
-    keys: impl Iterator<Item = (&'k Option<Ident>, &'k [Ident])>,
-    canyon: fn(&QualifiedName, &[Ident]) -> Ident,
-    table: &QualifiedName,
-    from: &Ident,
-    to: &Ident,
-) -> Vec<(Ident, Ident)> {
-    keys.filter_map(|(name, columns)| {
-        let name = name.clone()?;
-        if !columns.contains(from) || name != canyon(table, columns) {
-            return None;
-        }
-        let renamed: Vec<Ident> = (columns.iter())
-            .map(|c| if c == from { to.clone() } else { c.clone() })
-            .collect();
-        Some((name, canyon(table, &renamed)))
-    })
-    .collect()
-}
-
-/// The constraints of `actual` that carry the name Canyon gives them, with the name
-/// they get once the table is called `to`. Constraints named by hand keep their name.
-pub(crate) struct RenamedConstraints<'a> {
-    #[cfg_attr(not(any(feature = "postgres", feature = "mssql")), allow(dead_code))]
-    pub primary_key: Option<(Ident, Ident)>,
-    #[cfg_attr(not(any(feature = "postgres", feature = "mssql")), allow(dead_code))]
-    pub foreign_keys: Vec<(&'a ForeignKey, Ident, Ident)>,
-    pub uniques: Vec<(Ident, Ident)>,
-}
-
-pub(crate) fn renamed_constraints<'a>(
-    actual: Option<&'a TableDef>,
     from: &QualifiedName,
     to: &QualifiedName,
-) -> RenamedConstraints<'a> {
-    let Some(actual) = actual else {
-        return RenamedConstraints {
-            primary_key: None,
-            foreign_keys: Vec::new(),
-            uniques: Vec::new(),
-        };
-    };
-    let primary_key = actual
-        .primary_key
-        .as_ref()
+) -> Option<(Ident, Ident)> {
+    (actual?.primary_key.as_ref())
         .and_then(|pk| pk.name.clone())
         .filter(|name| *name == pk_name(from))
-        .map(|name| (name, pk_name(to)));
-    let foreign_keys = actual
-        .foreign_keys
-        .iter()
-        .filter_map(|fk| {
-            let name = fk.name.clone()?;
-            (name == fk_name(from, &fk.columns)).then(|| (fk, name, fk_name(to, &fk.columns)))
-        })
-        .collect();
-    let uniques = actual
-        .unique_keys
-        .iter()
-        .filter_map(|u| {
-            let name = u.name.clone()?;
-            (name == uq_name(from, &u.columns)).then(|| (name, uq_name(to, &u.columns)))
-        })
-        .collect();
-    RenamedConstraints {
-        primary_key,
-        foreign_keys,
-        uniques,
+        .map(|name| (name, pk_name(to)))
+}
+
+/// The keys of `table` a rename gives a new name as the dialect `D` renames them, the
+/// rename being `op` (a `RenameTable` or a `RenameColumn`; anything else renames none).
+/// `actual` is the database as it is when the op runs.
+pub(crate) fn followed_by<D: DdlDialect>(actual: &SchemaModel, op: &Op) -> Vec<FollowedKey> {
+    followed_with(actual, op, Follow::of::<D>())
+}
+
+/// [`followed_by`] with the dialect's rules spelled out.
+pub(crate) fn followed_with(actual: &SchemaModel, op: &Op, follow: Follow) -> Vec<FollowedKey> {
+    match op {
+        Op::RenameTable {
+            from,
+            to,
+            names_taken,
+        } => {
+            let to = QualifiedName {
+                schema: from.schema.clone(),
+                name: to.clone(),
+            };
+            followed_keys(actual, from, Renamed::Table(&to), follow, names_taken)
+        }
+        Op::RenameColumn {
+            table,
+            from,
+            to,
+            names_taken,
+        } => followed_keys(
+            actual,
+            table,
+            Renamed::Column { from, to },
+            follow,
+            names_taken,
+        ),
+        _ => Vec::new(),
     }
 }
 

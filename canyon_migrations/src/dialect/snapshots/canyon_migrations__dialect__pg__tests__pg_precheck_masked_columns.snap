@@ -1,0 +1,7 @@
+---
+source: canyon_migrations/src/dialect/pg.rs
+expression: show(&st)
+---
+SELECT CAST(NULL AS text) AS name WHERE false
+  params: []
+  transactional: true

@@ -169,6 +169,27 @@ pub async fn introspect(
     }
 }
 
+/// Runs `statement`, a query whose rows are one text column `name`, and returns them.
+///
+/// # Errors
+/// The query fails, or its rows can't be read as text.
+pub(crate) async fn read_names(
+    conn: &impl DbConnection,
+    db_type: DatabaseType,
+    statement: &Statement,
+    stage: &'static str,
+) -> Result<Vec<String>, IntrospectError> {
+    let rows = run(conn, statement, stage).await?;
+    match db_type {
+        #[cfg(feature = "postgres")]
+        DatabaseType::PostgreSql => pg::PgReader::names(&rows, stage),
+        #[cfg(feature = "mssql")]
+        DatabaseType::SqlServer => mssql::MssqlReader::names(&rows, stage),
+        #[cfg(feature = "mysql")]
+        DatabaseType::MySQL => mysql::MysqlReader::names(&rows, stage),
+    }
+}
+
 /// MySQL: the foreign keys into `tables` (database names) that the database has and
 /// `catalog` doesn't show, the ones on tables the login has no right on, read from
 /// `INNODB_FOREIGN`. Empty on the other backends, which show those keys or roll back.
@@ -314,7 +335,8 @@ pub(crate) trait Reader {
         schemas: &[String],
         keys: &[RawKey],
     );
-    fn schema_names(rows: &CanyonRows) -> Result<Vec<String>, IntrospectError>;
+    /// The rows of a query of one text column `name` (the schemas query's, a precheck's).
+    fn names(rows: &CanyonRows, stage: &'static str) -> Result<Vec<String>, IntrospectError>;
 }
 
 // Each stage decodes in its own block, so its rows are gone before the next query
@@ -369,7 +391,7 @@ async fn read<R: Reader>(
         let mut w = DdlWriter::<R::Dialect>::new();
         w.raw(R::SCHEMAS);
         bind_list(&mut w, &wanted[1..]);
-        R::schema_names(&run(conn, &w.finish(), "schemas").await?)?
+        R::names(&run(conn, &w.finish(), "schemas").await?, "schemas")?
             .iter()
             .map(|name| Ident::from_catalog(name))
             .collect()

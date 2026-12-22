@@ -130,6 +130,7 @@ pub fn all_ops() -> Vec<(&'static str, Op)> {
             Op::RenameTable {
                 from: t.clone(),
                 to: id("players"),
+                names_taken: Vec::new(),
             },
         ),
         ("drop_table", Op::DropTable(t.clone())),
@@ -146,6 +147,7 @@ pub fn all_ops() -> Vec<(&'static str, Op)> {
                 table: t.clone(),
                 from: id("name"),
                 to: id("full_name"),
+                names_taken: Vec::new(),
             },
         ),
         (
@@ -366,6 +368,7 @@ pub fn edge_cases(
                     name: Ident::from_catalog("we.ird]`\""),
                 },
                 to: id("players"),
+                names_taken: Vec::new(),
             },
             SchemaModel::default(),
         ),
@@ -378,6 +381,7 @@ pub fn edge_cases(
                 },
                 from: Ident::from_catalog("c]1"),
                 to: id("c2"),
+                names_taken: Vec::new(),
             },
             SchemaModel::default(),
         ),
@@ -490,6 +494,7 @@ pub fn edge_cases(
             Op::RenameTable {
                 from: q("player"),
                 to: id("players"),
+                names_taken: Vec::new(),
             },
             model(with_uniques(actual_player(raw_int, raw_text, None))),
         ),
@@ -499,6 +504,7 @@ pub fn edge_cases(
                 table: q("player"),
                 from: id("name"),
                 to: id("nick"),
+                names_taken: Vec::new(),
             },
             model(with_uniques(actual_player(raw_int, raw_text, None))),
         ),
@@ -547,6 +553,7 @@ pub fn edge_cases(
             Op::RenameTable {
                 from: q("player"),
                 to: id("players"),
+                names_taken: Vec::new(),
             },
             model(with_captain(actual_player(raw_int, raw_text, None))),
         ),
@@ -555,6 +562,7 @@ pub fn edge_cases(
             Op::RenameTable {
                 from: q("player"),
                 to: id("players"),
+                names_taken: Vec::new(),
             },
             model({
                 let mut t = actual_player(raw_int, raw_text, None);
@@ -568,6 +576,7 @@ pub fn edge_cases(
                 table: q("player"),
                 from: id("league"),
                 to: id("division"),
+                names_taken: Vec::new(),
             },
             model(actual_player(raw_int, raw_text, None)),
         ),
@@ -631,8 +640,9 @@ fn desired(name: &str, ty: SqlType) -> ColumnDef {
 
 /// One of each precheck, on `player`.
 pub fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Precheck)> {
-    use crate::planning::diff::KeyValue;
+    use crate::dialect::{fk_names, uq_names};
     use crate::planning::diff::Precheck::*;
+    use crate::planning::diff::{KeyNames, KeyValue};
     vec![
         ("table_has_rows", TableHasRows(q("player"))),
         (
@@ -709,7 +719,7 @@ pub fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Precheck)> {
             NameTaken {
                 schema: None,
                 table: q("player"),
-                names: vec![id("player_name_ukey"), id("player_name_2_ukey")],
+                names: KeyNames::Canyon(uq_names(&q("player"), &[id("name")])),
                 foreign_key: false,
             },
         ),
@@ -718,7 +728,7 @@ pub fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Precheck)> {
             NameTaken {
                 schema: Some(id("sports")),
                 table: q("sports.player"),
-                names: vec![id("player_name_ukey")],
+                names: KeyNames::Own(id("player_name_ukey")),
                 foreign_key: false,
             },
         ),
@@ -727,10 +737,20 @@ pub fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Precheck)> {
             NameTaken {
                 schema: None,
                 table: q("player"),
-                names: vec![id("player_league_fkey"), id("player_league_2_fkey")],
+                names: KeyNames::Canyon(fk_names(&q("player"), &[id("league")])),
                 foreign_key: true,
             },
         ),
+        (
+            "name_taken_cut_with_a_hash",
+            NameTaken {
+                schema: None,
+                table: q("player"),
+                names: KeyNames::Canyon(fk_names(&q(&"t".repeat(60)), &[id("league")])),
+                foreign_key: true,
+            },
+        ),
+        ("masked_columns", MaskedColumns(q("player"))),
         (
             "zero_in_key",
             ZeroInKey {

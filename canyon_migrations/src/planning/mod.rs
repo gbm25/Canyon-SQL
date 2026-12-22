@@ -40,7 +40,7 @@ pub use conflict::{
     Conflict, ConflictReport, Info, Limit, ModelIssue, NotRestorable, ShownType, Warning,
 };
 pub use decisions::Decisions;
-pub use diff::{Change, DiffOutput, KeyValue, Precheck, Risk, diff};
+pub use diff::{Change, DiffOutput, KeyNames, KeyValue, Precheck, Risk, diff};
 pub use plan::{Plan, PlannedOp, PrecheckResults, finalize, phase};
 pub use rename::{Guess, LegacyRow, Previous, Renames, previous_from_database, resolve};
 pub use simulate::{apply_in_memory, apply_in_memory_for, satisfies};
@@ -131,11 +131,18 @@ pub fn prepare<D: DdlDialect>(
         .collect();
     diff.changes.splice(0..0, create);
     push_new(&mut conflicts, std::mem::take(&mut diff.conflicts));
-    // Only where an identity renumbers a 0; and a new table's foreign key names can't
-    // be taken where they are per table
+    // Only where an identity renumbers a 0, and masks only where the table is rebuilt; a
+    // new table's foreign key names can't be taken where they are per table, and a
+    // rename's foreign keys keep their names where they don't follow (MySQL)
     for change in &mut diff.changes {
+        let rebuilds = D::needs_rebuild(&change.op);
+        let rename = matches!(change.op, Op::RenameTable { .. } | Op::RenameColumn { .. });
         change.prechecks.retain(|p| match p {
             Precheck::ZeroInKey { .. } => D::IDENTITY_RENUMBERS_ZERO,
+            Precheck::MaskedColumns(_) => rebuilds,
+            Precheck::NameTaken {
+                foreign_key: true, ..
+            } if rename => !D::RENAMES_RECREATE_FOREIGN_KEYS,
             Precheck::NameTaken {
                 table,
                 foreign_key: true,
@@ -292,7 +299,10 @@ mod tests {
         // `match` is new: on PostgreSQL its foreign key's name can't be taken
         assert_eq!(prepared.prechecks, [Precheck::TableHasRows(q("player"))]);
 
-        let results = PrecheckResults([(Precheck::TableHasRows(q("player")), 3)].into());
+        let results = PrecheckResults::from(std::collections::BTreeMap::from([(
+            Precheck::TableHasRows(q("player")),
+            3,
+        )]));
         let conflicts = prepared.conflicts.clone();
         let err = finalize::<PgDialect>(prepared.diff, &results, &prepared.decisions, conflicts)
             .unwrap_err();

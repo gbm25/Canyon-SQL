@@ -429,10 +429,10 @@ fn run<D: DdlDialect>(
         if not_renames(&prepared.conflicts, &mut decisions) {
             continue;
         }
-        let results = PrecheckResults(
+        let results = PrecheckResults::from(
             (prepared.prechecks.iter())
                 .map(|p| (p.clone(), results(p)))
-                .collect(),
+                .collect::<std::collections::BTreeMap<_, _>>(),
         );
         return finalize::<D>(
             prepared.diff,

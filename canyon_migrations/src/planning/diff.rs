@@ -4,6 +4,8 @@ use super::conflict::{Conflict, Info, Warning};
 use super::decisions::Decisions;
 use super::plan::fits;
 use super::rename::{Previous, Renames};
+use super::simulate::apply_in_memory_with;
+use crate::dialect::{Follow, KeyKind, NameSeries, Renamed, follow_series};
 use crate::dialect::{fk_name, fk_names, is_canyon_unique, pk_name, uq_name, uq_names};
 use crate::model::{
     ColumnDef, Compat, ForeignKey, Ident, Logical, PrimaryKey, QualifiedName, SchemaModel,
@@ -65,14 +67,15 @@ pub enum Precheck {
         target: QualifiedName,
         target_columns: Vec<Ident>,
     },
-    /// Which of `names`, the names Canyon tries in turn for a new UNIQUE or foreign key
-    /// of `table` (the table as the database has it now; it may not exist yet), the
-    /// database has already in `schema` (where the table ends up, `None` = the default
-    /// one): bit `i` of the result is `names[i]`.
+    /// The names the database has already in `schema` (where the table ends up, `None`
+    /// = the default one) among `names`, the names a UNIQUE or foreign key of `table`
+    /// (the table as the database has it now; it may not exist yet) may get: a new key's,
+    /// or the ones a key renamed with its table or column may take. One catalog query;
+    /// the planner picks the first free one.
     NameTaken {
         schema: Option<Ident>,
         table: QualifiedName,
-        names: Vec<Ident>,
+        names: KeyNames,
         /// For a foreign key (what takes its name differs: a key isn't an index on
         /// PostgreSQL and SQL Server, MySQL reuses an index of the same name).
         foreign_key: bool,
@@ -96,6 +99,63 @@ pub enum Precheck {
     /// The rows of the table, counted up to 2 (2 = two or more).
     RowCount(QualifiedName),
     RowEstimate(QualifiedName),
+    /// The masked columns of the table (SQL Server), each as `-<name>` when this login
+    /// can't read its real values (no `UNMASK` on it: a rebuild would copy the masks'
+    /// values) and `+<name>` when it can (a rebuild still loses the mask).
+    MaskedColumns(QualifiedName),
+}
+
+impl Precheck {
+    /// The database answers with names (`NameTaken`, `MaskedColumns`), not a number.
+    pub fn finds_names(&self) -> bool {
+        matches!(self, Self::NameTaken { .. } | Self::MaskedColumns(_))
+    }
+}
+
+/// The names a [`Precheck::NameTaken`] asks about.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KeyNames {
+    /// A name given by hand: only it.
+    Own(Ident),
+    /// The names Canyon gives, in the order it tries them.
+    Canyon(NameSeries),
+}
+
+impl KeyNames {
+    /// The name tried first: the key's own, or Canyon's first.
+    pub fn first(&self) -> Ident {
+        match self {
+            Self::Own(name) => name.clone(),
+            Self::Canyon(series) => series.first(),
+        }
+    }
+
+    /// The `n`th name tried (1 = the first), `None` past the last one.
+    pub fn nth(&self, n: u32) -> Option<Ident> {
+        match self {
+            Self::Own(name) => (n == 1).then(|| name.clone()),
+            Self::Canyon(series) => series.nth(n),
+        }
+    }
+
+    /// The names the query asks for as they are: every one but the numbered names
+    /// [`Self::like_pattern`] finds.
+    pub fn exact(&self) -> Vec<Ident> {
+        match self {
+            Self::Own(name) => vec![name.clone()],
+            Self::Canyon(series) if series.like_pattern().is_some() => vec![series.first()],
+            Self::Canyon(series) => series.names().collect(),
+        }
+    }
+
+    /// A `LIKE` pattern (escape `!`) for the numbered names, when they aren't cut with a
+    /// hash.
+    pub fn like_pattern(&self) -> Option<String> {
+        match self {
+            Self::Own(_) => None,
+            Self::Canyon(series) => series.like_pattern(),
+        }
+    }
 }
 
 /// Where a key column of a [`Precheck::FilledOrphans`] row gets its value.
@@ -156,6 +216,11 @@ pub struct DiffOutput {
     /// Name after the moves and renames to name in the database, for every table
     /// moved or renamed.
     pub old_names: BTreeMap<QualifiedName, QualifiedName>,
+    /// `actual` with the moves and renames applied, and, unlike `after_renames`, the keys
+    /// renamed with their table and columns, by the strictest rule (`Follow::STRICTEST`)
+    /// whatever the backend. Right for the UNIQUEs, the only names the diff reads from it;
+    /// `finalize` redoes it with the backend's rule and the names the database has.
+    pub renamed: SchemaModel,
     /// Renames the diff can't apply (`RenameCycle`, `RenameTargetTaken`,
     /// `ColumnRenameTargetTaken`). Like any conflict, they stop the plan.
     pub conflicts: Vec<Conflict>,
@@ -209,12 +274,15 @@ pub fn diff(
                 table: table.clone(),
                 from: old.clone(),
                 to: new.clone(),
+                names_taken: Vec::new(),
             }));
         }
     }
+    out.renamed = follow_renames(actual, &mut out.changes);
 
     let ctx = Ctx {
         actual,
+        renamed: &out.renamed,
         old_tables: &out.old_names,
         old_columns: &old_columns,
         kept_columns: &kept_columns,
@@ -366,35 +434,79 @@ pub(crate) fn rename_column_in_model(
     true
 }
 
-/// The name `u`, a UNIQUE of `t` (`old_t` in the database now; its columns after the
-/// renames), has once the renames ran: the dialect renames a name Canyon gave with its
-/// table and with its columns.
+/// The name `u`, a UNIQUE of `have` (a table of `after_renames`: the names the database
+/// has now, the columns renamed), has once phase 2 ran: its name in `renamed` (the keys
+/// keep their order through the renames).
 pub(crate) fn unique_name_after_renames(
-    actual: &SchemaModel,
-    old_t: &QualifiedName,
-    t: &QualifiedName,
+    renamed: &SchemaModel,
+    have: &TableDef,
     u: &UniqueKey,
 ) -> Ident {
-    let Some(name) = &u.name else {
-        return uq_name(t, &u.columns);
+    let own = || (u.name.clone()).unwrap_or_else(|| uq_name(&have.name, &u.columns));
+    let Some(i) = have.unique_keys.iter().position(|k| k == u) else {
+        return own();
     };
-    let before = (actual.table(old_t))
-        .and_then(|a| a.unique_keys.iter().find(|k| k.name.as_ref() == Some(name)));
-    let Some(k) = before else {
-        return name.clone();
-    };
-    // Phase 2 renames the table first (a Canyon name follows it), then the columns (a
-    // name that is Canyon's for the table then follows them)
-    let after_table = if *name == uq_name(old_t, &k.columns) {
-        uq_name(t, &k.columns)
-    } else {
-        name.clone()
-    };
-    if after_table == uq_name(t, &k.columns) {
-        uq_name(t, &u.columns)
-    } else {
-        after_table
+    (renamed.table(&have.name))
+        .and_then(|t| super::plan::same_key(&have.unique_keys, &t.unique_keys, i))
+        .and_then(|k| k.name.clone())
+        .unwrap_or_else(own)
+}
+
+/// Phase 2 (the first changes) applied to `actual` as the database does it, the keys
+/// renamed with their table and columns. Each rename asks which names its keys may take
+/// the database has already (`NameTaken`): the planner skips those. A foreign key is
+/// asked about everywhere; the planner drops the question where it doesn't follow (MySQL).
+fn follow_renames(actual: &SchemaModel, changes: &mut [Change]) -> SchemaModel {
+    let follow = Follow::STRICTEST;
+    let mut state = actual.clone();
+    // Name so far to name in the database
+    let mut in_db: BTreeMap<QualifiedName, QualifiedName> = BTreeMap::new();
+    for change in changes.iter_mut() {
+        let (table, renamed, new) = match &change.op {
+            Op::RenameTable { from, to, .. } => {
+                let new = QualifiedName {
+                    schema: from.schema.clone(),
+                    name: to.clone(),
+                };
+                (from.clone(), None, Some(new))
+            }
+            Op::RenameColumn {
+                table, from, to, ..
+            } => (table.clone(), Some((from.clone(), to.clone())), None),
+            Op::MoveTable { from, to_schema } => {
+                let new = QualifiedName {
+                    schema: to_schema.clone(),
+                    name: from.name.clone(),
+                };
+                (from.clone(), None, Some(new))
+            }
+            _ => continue,
+        };
+        let db_table = in_db.get(&table).cloned().unwrap_or_else(|| table.clone());
+        let how = match (&change.op, &renamed, &new) {
+            (Op::RenameColumn { .. }, Some((from, to)), _) => Some(Renamed::Column { from, to }),
+            (Op::RenameTable { .. }, _, Some(new)) => Some(Renamed::Table(new)),
+            _ => None,
+        };
+        if let Some(how) = how {
+            for series in follow_series(&state, &table, how, follow) {
+                change.prechecks.push(Precheck::NameTaken {
+                    schema: table.schema.clone(),
+                    table: db_table.clone(),
+                    foreign_key: series.kind() == KeyKind::ForeignKey,
+                    names: KeyNames::Canyon(series),
+                });
+            }
+        }
+        if let Some(new) = new {
+            in_db.remove(&table);
+            in_db.insert(new, db_table);
+        }
+        if let Ok(next) = apply_in_memory_with(&state, std::slice::from_ref(&change.op), follow) {
+            state = next;
+        }
     }
+    state
 }
 
 /// Asks which of the names a new UNIQUE `u` of `t` (`old_t` in the database now) may
@@ -404,8 +516,8 @@ fn name_taken(t: &QualifiedName, old_t: &QualifiedName, u: &UniqueKey) -> Preche
         schema: t.schema.clone(),
         table: old_t.clone(),
         names: match &u.name {
-            Some(name) => vec![name.clone()],
-            None => uq_names(t, &u.columns),
+            Some(name) => KeyNames::Own(name.clone()),
+            None => KeyNames::Canyon(uq_names(t, &u.columns)),
         },
         foreign_key: false,
     }
@@ -417,8 +529,8 @@ fn fk_name_taken(t: &QualifiedName, old_t: &QualifiedName, fk: &ForeignKey) -> P
         schema: t.schema.clone(),
         table: old_t.clone(),
         names: match &fk.name {
-            Some(name) => vec![name.clone()],
-            None => fk_names(t, &fk.columns),
+            Some(name) => KeyNames::Own(name.clone()),
+            None => KeyNames::Canyon(fk_names(t, &fk.columns)),
         },
         foreign_key: true,
     }
@@ -442,6 +554,8 @@ struct Found {
 
 struct Ctx<'a> {
     actual: &'a SchemaModel,
+    /// `actual` once phase 2 ran, the keys renamed with their table and columns.
+    renamed: &'a SchemaModel,
     /// After the moves and renames to before, for the ones that were applied.
     old_tables: &'a BTreeMap<QualifiedName, QualifiedName>,
     /// (table after, column after) to the column before.
@@ -704,14 +818,18 @@ impl Ctx<'_> {
         (old_t, columns)
     }
 
-    /// `RowEstimate` is only used where the change rebuilds the table (SQL Server),
+    /// `RowEstimate` and `MaskedColumns` are only used where the change rebuilds the
+    /// table (SQL Server),
     /// `ZeroInKey` where an identity renumbers a 0 (MySQL). Only a single-column key can
     /// be an identity.
     fn identity(&self, t: &QualifiedName, key: &[Ident], add: bool) -> Option<Change> {
         let [column] = key else {
             return None;
         };
-        let mut prechecks = vec![Precheck::RowEstimate(self.old_table(t))];
+        let mut prechecks = vec![
+            Precheck::RowEstimate(self.old_table(t)),
+            Precheck::MaskedColumns(self.old_table(t)),
+        ];
         let (old_t, existing) = self.existing_part(t, key);
         if let (true, [old_column]) = (add, existing.as_slice()) {
             prechecks.push(Precheck::ZeroInKey {
@@ -789,7 +907,7 @@ impl Ctx<'_> {
             if h.columns.iter().any(goes) || (canyon && !declared) {
                 out.changes.push(Change::safe(Op::DropUnique {
                     table: t.clone(),
-                    name: unique_name_after_renames(self.actual, &self.old_table(t), t, h),
+                    name: unique_name_after_renames(self.renamed, have, h),
                 }));
             } else {
                 kept.push(h);
@@ -936,6 +1054,7 @@ fn rename_tables<'a>(
     let not_renamed = in_order(current, pairs, out, |from, to| Op::RenameTable {
         from: from.clone(),
         to: to.name.clone(),
+        names_taken: Vec::new(),
     });
     skipped.extend(not_renamed);
     skipped
@@ -1418,23 +1537,21 @@ mod tests {
         Precheck::NameTaken {
             schema: None,
             table: q("player"),
-            names: fk_names(&q("player"), &[id("league")]),
+            names: KeyNames::Canyon(fk_names(&q("player"), &[id("league")])),
             foreign_key: true,
         }
     }
-    /// The names tried for a UNIQUE of `t` whose first name is `name`.
+    /// The names tried for a UNIQUE of `t` whose first name is `name` (one column).
     fn name_taken(name: &str) -> Precheck {
-        let stem = name.strip_suffix("_ukey").unwrap();
-        let names = (1..=crate::dialect::NAME_TRIES)
-            .map(|n| match n {
-                1 => Ident::from_catalog(name),
-                n => Ident::from_catalog(&format!("{stem}_{n}_ukey")),
-            })
-            .collect();
+        let column = name
+            .strip_prefix("t_")
+            .unwrap()
+            .strip_suffix("_ukey")
+            .unwrap();
         Precheck::NameTaken {
             schema: None,
             table: q("t"),
-            names,
+            names: KeyNames::Canyon(uq_names(&q("t"), &[id(column)])),
             foreign_key: false,
         }
     }
@@ -1719,7 +1836,11 @@ mod tests {
                         column: id("id")
                     },
                     Risk::Checked,
-                    vec![Precheck::RowEstimate(q("t")), zero_in_id()]
+                    vec![
+                        Precheck::RowEstimate(q("t")),
+                        Precheck::MaskedColumns(q("t")),
+                        zero_in_id()
+                    ]
                 ),
             ]
         );
@@ -1740,7 +1861,10 @@ mod tests {
                         column: id("id")
                     },
                     Risk::Checked,
-                    vec![Precheck::RowEstimate(q("t"))]
+                    vec![
+                        Precheck::RowEstimate(q("t")),
+                        Precheck::MaskedColumns(q("t"))
+                    ]
                 ),
                 change(
                     Op::DropPrimaryKey {
@@ -1804,7 +1928,11 @@ mod tests {
                     column: id("id")
                 },
                 Risk::Checked,
-                vec![Precheck::RowEstimate(q("t")), zero_in_id()]
+                vec![
+                    Precheck::RowEstimate(q("t")),
+                    Precheck::MaskedColumns(q("t")),
+                    zero_in_id()
+                ]
             )
         );
         let off = run(&model(plain), &model(generated));
@@ -1816,7 +1944,10 @@ mod tests {
                     column: id("id")
                 },
                 Risk::Checked,
-                vec![Precheck::RowEstimate(q("t"))]
+                vec![
+                    Precheck::RowEstimate(q("t")),
+                    Precheck::MaskedColumns(q("t"))
+                ]
             )
         );
     }
@@ -1839,7 +1970,11 @@ mod tests {
                     column: id("id")
                 },
                 Risk::Checked,
-                vec![Precheck::RowEstimate(q("t")), zero_in_id()]
+                vec![
+                    Precheck::RowEstimate(q("t")),
+                    Precheck::MaskedColumns(q("t")),
+                    zero_in_id()
+                ]
             )
         );
     }
@@ -2431,10 +2566,17 @@ mod tests {
                 change(
                     Op::RenameTable {
                         from: q("player"),
-                        to: id("gamer")
+                        to: id("gamer"),
+                        names_taken: Vec::new(),
                     },
                     Risk::Safe,
-                    vec![]
+                    // What the key would be called after the rename (it's dropped first)
+                    vec![Precheck::NameTaken {
+                        schema: None,
+                        table: q("player"),
+                        names: KeyNames::Canyon(fk_names(&q("gamer"), &[id("league")])),
+                        foreign_key: true,
+                    }]
                 ),
                 change(
                     Op::DropForeignKey {

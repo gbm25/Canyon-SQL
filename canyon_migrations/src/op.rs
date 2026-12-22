@@ -14,20 +14,28 @@ pub enum Op {
         schema: Ident,
     },
     CreateTable(TableDef),
-    /// A new name in the same schema (`MoveTable` changes the schema).
+    /// A new name in the same schema (`MoveTable` changes the schema). The keys Canyon
+    /// named after the table get the names of the new one (see `names_taken`).
     RenameTable {
         from: QualifiedName,
         to: Ident,
+        /// Names the database has that the model doesn't (an index, a CHECK, another
+        /// object of the schema) and a key renamed with the table could take: a key
+        /// skips them for the next free number. Filled by the planner.
+        names_taken: Vec<Ident>,
     },
     DropTable(QualifiedName),
     AddColumn {
         table: QualifiedName,
         column: ColumnDef,
     },
+    /// The keys Canyon named after the column follow it, like a table rename's.
     RenameColumn {
         table: QualifiedName,
         from: Ident,
         to: Ident,
+        /// As in `RenameTable`.
+        names_taken: Vec<Ident>,
     },
     DropColumn {
         table: QualifiedName,
@@ -192,14 +200,16 @@ impl Op {
         match self {
             Self::CreateSchema { schema } => format!("create schema {schema}"),
             Self::CreateTable(t) => format!("create table {}", t.name),
-            Self::RenameTable { from, to } => format!("rename table {from} to {to}"),
+            Self::RenameTable { from, to, .. } => format!("rename table {from} to {to}"),
             Self::DropTable(t) => format!("drop table {t}"),
             Self::AddColumn { table, column } => format!(
                 "add column {table}.{} ({})",
                 column.name,
                 type_words(&column.ty)
             ),
-            Self::RenameColumn { table, from, to } => {
+            Self::RenameColumn {
+                table, from, to, ..
+            } => {
                 format!("rename column {table}.{from} to {to}")
             }
             Self::DropColumn { table, column } => format!("drop column {table}.{column}"),

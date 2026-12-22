@@ -234,10 +234,10 @@ impl Reader for PgReader {
         Ok(keys)
     }
 
-    fn schema_names(result: &CanyonRows) -> Result<Vec<String>, IntrospectError> {
-        rows(result, "schemas")?
+    fn names(result: &CanyonRows, stage: &'static str) -> Result<Vec<String>, IntrospectError> {
+        rows(result, stage)?
             .iter()
-            .map(|row| get(row, "schemas", "name"))
+            .map(|row| get(row, stage, "name"))
             .collect()
     }
 }

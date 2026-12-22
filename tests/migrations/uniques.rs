@@ -1993,6 +1993,173 @@ db_test!(foreign_key_name_taken_outside_the_model, async |db| {
     Ok(())
 });
 
+// ---- no limit at the ninth name: the smallest free number wins
+
+db_test!(key_names_past_the_ninth, async |db| {
+    let d = decisions(false);
+    exec(
+        db,
+        &[
+            "CREATE TABLE details (id INT NOT NULL PRIMARY KEY, code BIGINT NOT NULL)",
+            "CREATE TABLE entries (id INT NOT NULL PRIMARY KEY, details INT NULL)",
+            "CREATE TABLE o (id INT NOT NULL PRIMARY KEY, x INT NULL)",
+        ],
+    )
+    .await?;
+    // `entries_details_fkey` and `_2_` to `_11_` taken by objects outside the model; on
+    // the servers that ignore case one of them in capitals
+    for n in 1..=11 {
+        let name = match n {
+            1 => "entries_details_fkey".to_owned(),
+            7 if backend(db) != Backend::Pg => "ENTRIES_DETAILS_7_FKEY".to_owned(),
+            n => format!("entries_details_{n}_fkey"),
+        };
+        let taker = match backend(db) {
+            Backend::Pg => {
+                format!("ALTER TABLE entries ADD CONSTRAINT {name} CHECK (details > {n})")
+            }
+            Backend::Mssql => format!("ALTER TABLE o ADD CONSTRAINT {name} CHECK (x > {n})"),
+            Backend::Mysql => format!(
+                "ALTER TABLE o ADD CONSTRAINT {name} FOREIGN KEY (x) REFERENCES details (id)"
+            ),
+        };
+        exec(db, &[&taker]).await?;
+    }
+    let desired = [
+        b("Details", "details")
+            .column("id", INT, false)
+            .primary_key(None)
+            .column("code", BIG, false)
+            .build()
+            .unwrap(),
+        b("Entries", "entries")
+            .column("id", INT, false)
+            .primary_key(None)
+            .column("details", INT, true)
+            .foreign_key("details", "id")
+            .build()
+            .unwrap(),
+    ];
+    assert_eq!(
+        plan_warnings(db, &desired, &d).await?,
+        [Warning::NameTaken {
+            table: q("entries"),
+            wanted: id("entries_details_fkey"),
+            used: id("entries_details_12_fkey"),
+        }]
+    );
+    applies(
+        db,
+        &desired,
+        &d,
+        &["11 add foreign key entries (details) to details"],
+    )
+    .await?;
+    assert_eq!(fk_names(db, "entries").await, ["entries_details_12_fkey"]);
+    Ok(())
+});
+
+// ---- a numbered name follows a rename like the first one: the new table's first
+// ---- name, or the next free number (MySQL: foreign keys keep their names)
+
+db_test!(numbered_names_follow_renames, async |db| {
+    let d = decisions(false);
+    exec(
+        db,
+        &[
+            "CREATE TABLE details (id INT NOT NULL PRIMARY KEY)",
+            "CREATE TABLE entries (id INT NOT NULL PRIMARY KEY, details INT NULL, code BIGINT NOT NULL)",
+            "CREATE TABLE o (id INT NOT NULL PRIMARY KEY, x INT NULL)",
+        ],
+    )
+    .await?;
+    // Objects outside the model holding the names `table` would give the keys
+    let takers = |table: &str| -> Vec<String> {
+        let (fk, uk) = (
+            format!("{table}_details_fkey"),
+            format!("{table}_code_ukey"),
+        );
+        match backend(db) {
+            Backend::Pg => vec![
+                format!("ALTER TABLE entries ADD CONSTRAINT {fk} CHECK (details > 0)"),
+                format!("CREATE INDEX {uk} ON o (x)"),
+            ],
+            Backend::Mssql => vec![
+                format!("ALTER TABLE o ADD CONSTRAINT {fk} CHECK (x > 0)"),
+                format!("ALTER TABLE o ADD CONSTRAINT {uk} CHECK (x > 1)"),
+            ],
+            Backend::Mysql => vec![
+                format!(
+                    "ALTER TABLE o ADD CONSTRAINT {fk} FOREIGN KEY (x) REFERENCES details (id)"
+                ),
+                format!("CREATE INDEX {uk} ON entries (code)"),
+            ],
+        }
+    };
+    let run_sql = async |statements: Vec<String>| -> CanyonResult<()> {
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        exec(db, &refs).await
+    };
+    let details = || {
+        b("Details", "details")
+            .column("id", INT, false)
+            .primary_key(None)
+            .build()
+            .unwrap()
+    };
+    let entries = |table: &str, code: &str| {
+        b("Entries", table)
+            .column("id", INT, false)
+            .primary_key(None)
+            .column("details", INT, true)
+            .foreign_key("details", "id")
+            .column(code, BIG, false)
+            .unique()
+            .build()
+            .unwrap()
+    };
+    run_sql(takers("entries")).await?;
+    run(db, &[details(), entries("entries", "code")], &d).await?;
+    assert_eq!(fk_names(db, "entries").await, ["entries_details_2_fkey"]);
+    assert_eq!(
+        uniques(db, "entries").await,
+        [uq("entries_code_2_ukey", &["code"])]
+    );
+
+    // The new table's first names are taken too: the next free number
+    run_sql(takers("entry_lines")).await?;
+    applies(
+        db,
+        &[details(), entries("entry_lines", "code")],
+        &d,
+        &["2 rename table entries to entry_lines"],
+    )
+    .await?;
+    let fk = match backend(db) {
+        Backend::Mysql => "entries_details_2_fkey",
+        _ => "entry_lines_details_2_fkey",
+    };
+    assert_eq!(fk_names(db, "entry_lines").await, [fk]);
+    assert_eq!(
+        uniques(db, "entry_lines").await,
+        [uq("entry_lines_code_2_ukey", &["code"])]
+    );
+
+    // A column rename: the first name is free, so the key gets it
+    applies(
+        db,
+        &[details(), entries("entry_lines", "ref_code")],
+        &d,
+        &["2 rename column entry_lines.code to ref_code"],
+    )
+    .await?;
+    assert_eq!(
+        uniques(db, "entry_lines").await,
+        [uq("entry_lines_ref_code_ukey", &["ref_code"])]
+    );
+    Ok(())
+});
+
 // ---- MySQL names an unnamed UNIQUE after its column, even one ending in `_ukey`
 
 db_test_on!(

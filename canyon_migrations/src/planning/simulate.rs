@@ -3,7 +3,7 @@
 use super::diff::{rename_column_in_model, rename_table_in, retarget_references};
 use crate::dialect::DdlDialect;
 use crate::dialect::{
-    fk_name, pk_name, renamed_column_foreign_keys, renamed_column_uniques, restated, uq_name,
+    Follow, FollowedKey, KeyKind, fk_name, followed_with, pk_name, restated, uq_name,
 };
 use crate::model::{
     Compat, ForeignKey, Generated, Ident, Logical, QualifiedName, SchemaModel, TableDef, UniqueKey,
@@ -11,10 +11,11 @@ use crate::model::{
 };
 use crate::op::Op;
 
-/// Applies `ops` in order, the way PostgreSQL and SQL Server would. `Err` names the op
-/// that failed.
+/// Applies `ops` in order, the way PostgreSQL and SQL Server would (foreign keys follow
+/// renames; their names per schema, the stricter of the two). `Err` names the op that
+/// failed.
 pub fn apply_in_memory(model: &SchemaModel, ops: &[Op]) -> Result<SchemaModel, String> {
-    apply_in_memory_with(model, ops, true)
+    apply_in_memory_with(model, ops, Follow::STRICTEST)
 }
 
 /// [`apply_in_memory`] the way `D` does it.
@@ -22,44 +23,46 @@ pub fn apply_in_memory_for<D: DdlDialect>(
     model: &SchemaModel,
     ops: &[Op],
 ) -> Result<SchemaModel, String> {
-    apply_in_memory_with(model, ops, !D::RENAMES_RECREATE_FOREIGN_KEYS)
+    apply_in_memory_with(model, ops, Follow::of::<D>())
 }
 
-/// `rename_fks`: a table or column rename renames the foreign keys Canyon named after
-/// them (PostgreSQL, SQL Server). MySQL can't: the plan drops the ones it renames before
-/// the renames, and any other keeps its name.
+/// `follow`: what a table or column rename does to the names of the keys Canyon named
+/// after them (MySQL can't rename a foreign key: the plan drops the ones it renames
+/// before the renames, and any other keeps its name).
 pub(crate) fn apply_in_memory_with(
     model: &SchemaModel,
     ops: &[Op],
-    rename_fks: bool,
+    follow: Follow,
 ) -> Result<SchemaModel, String> {
     let mut m = model.clone();
     for op in ops {
-        apply_one(&mut m, op, rename_fks).map_err(|e| format!("{}: {e}", op.describe()))?;
+        apply_one(&mut m, op, follow).map_err(|e| format!("{}: {e}", op.describe()))?;
     }
     Ok(m)
 }
 
-/// The constraints named after `from` get the names the dialect gives them for `to`.
-fn rename_constraints_like_the_dialect(
-    t: &mut TableDef,
-    from: &QualifiedName,
-    to: &QualifiedName,
-    rename_fks: bool,
-) {
-    if let Some(pk) = t.primary_key.as_mut()
+/// Gives the keys of `t` the names a rename gave them (`followed_keys`), and the
+/// primary key named after `from` the one for `to`.
+fn rename_keys(t: &mut TableDef, renamed: &[FollowedKey], from: Option<&QualifiedName>) {
+    if let Some(from) = from
+        && let Some(pk) = t.primary_key.as_mut()
         && pk.name.as_ref() == Some(&pk_name(from))
     {
-        pk.name = Some(pk_name(to));
+        pk.name = Some(pk_name(&t.name));
     }
-    for fk in t.foreign_keys.iter_mut().filter(|_| rename_fks) {
-        if fk.name.as_ref() == Some(&fk_name(from, &fk.columns)) {
-            fk.name = Some(fk_name(to, &fk.columns));
+    let new_name = |kind: KeyKind, name: &Option<Ident>| {
+        (renamed.iter())
+            .find(|(k, old, _)| *k == kind && name.as_ref() == Some(old))
+            .map(|(_, _, new)| new.clone())
+    };
+    for fk in &mut t.foreign_keys {
+        if let Some(new) = new_name(KeyKind::ForeignKey, &fk.name) {
+            fk.name = Some(new);
         }
     }
     for u in &mut t.unique_keys {
-        if u.name.as_ref() == Some(&uq_name(from, &u.columns)) {
-            u.name = Some(uq_name(to, &u.columns));
+        if let Some(new) = new_name(KeyKind::Unique, &u.name) {
+            u.name = Some(new);
         }
     }
 }
@@ -87,7 +90,7 @@ fn check_target(m: &SchemaModel, fk: &ForeignKey) -> Result<(), String> {
     }
 }
 
-fn apply_one(m: &mut SchemaModel, op: &Op, rename_fks: bool) -> Result<(), String> {
+fn apply_one(m: &mut SchemaModel, op: &Op, follow: Follow) -> Result<(), String> {
     match op {
         Op::CreateSchema { .. } | Op::FillColumn { .. } => {}
         Op::CreateTable(t) => {
@@ -96,7 +99,7 @@ fn apply_one(m: &mut SchemaModel, op: &Op, rename_fks: bool) -> Result<(), Strin
             }
             m.tables.insert(t.name.clone(), t.clone());
         }
-        Op::RenameTable { from, to } => {
+        Op::RenameTable { from, to, .. } => {
             let new = QualifiedName {
                 schema: from.schema.clone(),
                 name: to.clone(),
@@ -104,11 +107,12 @@ fn apply_one(m: &mut SchemaModel, op: &Op, rename_fks: bool) -> Result<(), Strin
             if m.tables.contains_key(&new) {
                 return Err("table exists".into());
             }
+            let renamed = followed_with(m, op, follow);
             if !rename_table_in(m, from, &new) {
                 return Err("no such table".into());
             }
             if let Some(t) = m.tables.get_mut(&new) {
-                rename_constraints_like_the_dialect(t, from, &new, rename_fks);
+                rename_keys(t, &renamed, Some(from));
             }
         }
         Op::MoveTable { from, to_schema } => {
@@ -135,31 +139,15 @@ fn apply_one(m: &mut SchemaModel, op: &Op, rename_fks: bool) -> Result<(), Strin
         }
         // A Canyon name follows the column, as the dialects rename it (not a MySQL
         // foreign key)
-        Op::RenameColumn { table, from, to } => {
-            let uniques = renamed_column_uniques(m.table(table), table, from, to);
-            let keys = match rename_fks {
-                true => renamed_column_foreign_keys(m.table(table), table, from, to),
-                false => Vec::new(),
-            };
+        Op::RenameColumn {
+            table, from, to, ..
+        } => {
+            let renamed = followed_with(m, op, follow);
             if !rename_column_in_model(m, table, from, to) {
                 return Err("no such column, or the new name is taken".into());
             }
-            let new_name = |names: &[(Ident, Ident)], name: &Option<Ident>| {
-                (names.iter())
-                    .find(|(old, _)| name.as_ref() == Some(old))
-                    .map(|(_, new)| new.clone())
-            };
             if let Some(t) = m.tables.get_mut(table) {
-                for u in &mut t.unique_keys {
-                    if let Some(new) = new_name(&uniques, &u.name) {
-                        u.name = Some(new);
-                    }
-                }
-                for fk in &mut t.foreign_keys {
-                    if let Some(new) = new_name(&keys, &fk.name) {
-                        fk.name = Some(new);
-                    }
-                }
+                rename_keys(t, &renamed, None);
             }
         }
         // A foreign key needs a key on its target; no database drops one it uses
@@ -488,11 +476,13 @@ mod tests {
                 Op::RenameTable {
                     from: q("child"),
                     to: id("kid"),
+                    names_taken: Vec::new(),
                 },
                 Op::RenameColumn {
                     table: q("kid"),
                     from: id("pid"),
                     to: id("parent"),
+                    names_taken: Vec::new(),
                 },
             ],
         )
@@ -567,6 +557,7 @@ mod tests {
             Op::RenameTable {
                 from: q("child"),
                 to: id("kid"),
+                names_taken: Vec::new(),
             },
         )
         .unwrap();
@@ -585,6 +576,7 @@ mod tests {
             Op::RenameTable {
                 from: q("parent"),
                 to: id("mother"),
+                names_taken: Vec::new(),
             },
         )
         .unwrap();
@@ -592,6 +584,7 @@ mod tests {
         let clash = Op::RenameTable {
             from: q("child"),
             to: id("parent"),
+            names_taken: Vec::new(),
         };
         assert!(apply(&base(), clash).is_err());
     }
@@ -658,6 +651,7 @@ mod tests {
                 table: q("child"),
                 from: id("pid"),
                 to: id("parent_id"),
+                names_taken: Vec::new(),
             },
         )
         .unwrap();
@@ -686,6 +680,7 @@ mod tests {
                 table: q("parent"),
                 from: id("id"),
                 to: id("key"),
+                names_taken: Vec::new(),
             },
         )
         .unwrap();

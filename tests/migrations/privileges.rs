@@ -1390,7 +1390,13 @@ db_test_on!(
             let report = report_on(db.conn(), &[player_table("player", true)], &d).await?;
             assert_eq!(
                 report.datasources[0].warnings,
-                [Warning::RebuildDropsGrants { table: q("player") }]
+                [
+                    Warning::RebuildDropsMasks {
+                        table: q("player"),
+                        columns: vec![id("name")],
+                    },
+                    Warning::RebuildDropsGrants { table: q("player") }
+                ]
             );
             assert_eq!(
                 read_all().await?,
@@ -1416,10 +1422,11 @@ db_test_on!(
     }
 );
 
-// A login without `UNMASK` reads a masked column as the mask, and the rebuild copies the
-// rows with a plain `INSERT … SELECT`: the new table gets the masked values for good
+// A login without `UNMASK` reads a masked column as the mask, and a rebuild copies the
+// rows with a plain `INSERT … SELECT`: the new table would get the masked values for
+// good. The plan stops before anything runs
 db_test_on!(
-    mssql_a_rebuild_without_unmask_keeps_the_masked_values,
+    mssql_a_rebuild_stops_when_the_login_cant_unmask,
     "mssql",
     crate::constants::SQL_SERVER_DS,
     async |db| {
@@ -1435,20 +1442,113 @@ db_test_on!(
         .await?;
         let grants = Grants::own_database_only(db);
         as_login(db, &grants, async |conn| {
-            let report = report_on(conn, &[player_table("player", true)], &d).await?;
-            assert_eq!(
-                report.datasources[0].warnings,
-                [Warning::RebuildDropsGrants { table: q("player") }]
-            );
-            Ok(())
+            refuses_on(
+                conn,
+                db,
+                &[player_table("player", true)],
+                &d,
+                &[Conflict::RebuildCopiesMasks {
+                    table: q("player"),
+                    columns: vec![id("name")],
+                }],
+            )
+            .await
         })
         .await?;
         let rows = texts(db, "SELECT name FROM player").await?;
-        assert_eq!(
-            rows,
-            some(&["xxxx"]),
-            "the new table stores the mask's value"
-        );
+        assert_eq!(rows, some(&["secret"]), "the values stay");
+        Ok(())
+    }
+);
+
+// A login that can read the real values rebuilds the table: `UNMASK` on the database
+// (every version), or on 2022 and later on the column, the table or the schema
+db_test_on!(
+    mssql_a_rebuild_goes_on_when_the_login_can_unmask,
+    "mssql",
+    crate::constants::SQL_SERVER_DS,
+    async |db| {
+        let d = decisions(false);
+        let major: Vec<Option<String>> = texts(
+            db,
+            "SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS nvarchar(10))",
+        )
+        .await?;
+        let major: u32 = major[0].as_deref().unwrap_or("0").parse().unwrap_or(0);
+        let mut grants_to: Vec<&str> = vec!["TO"];
+        if major >= 16 {
+            grants_to.extend([
+                "ON dbo.player(name) TO",
+                "ON dbo.player TO",
+                "ON SCHEMA::dbo TO",
+            ]);
+        }
+        for grant in grants_to {
+            run_on(db.conn(), &[player_table("player", false)], &d).await?;
+            exec(
+                db,
+                &[
+                    "INSERT INTO player (id, name) VALUES (1, N'secret')",
+                    "ALTER TABLE player ALTER COLUMN name ADD MASKED WITH (FUNCTION = 'default()')",
+                ],
+            )
+            .await?;
+            let mut grants = Grants::own_database_only(db);
+            let user = grants.user.clone();
+            grants.setup.push(format!("GRANT UNMASK {grant} [{user}]"));
+            as_login(db, &grants, async |conn| {
+                let report = report_on(conn, &[player_table("player", true)], &d).await?;
+                assert_eq!(
+                    report.datasources[0].warnings,
+                    [
+                        Warning::RebuildDropsMasks {
+                            table: q("player"),
+                            columns: vec![id("name")],
+                        },
+                        Warning::RebuildDropsGrants { table: q("player") }
+                    ],
+                    "GRANT UNMASK {grant}"
+                );
+                Ok(())
+            })
+            .await?;
+            let rows = texts(db, "SELECT name FROM player").await?;
+            assert_eq!(
+                rows,
+                some(&["secret"]),
+                "GRANT UNMASK {grant}: the real values"
+            );
+            exec(db, &["DROP TABLE player"]).await?;
+        }
+        // A denied column stops it even with `UNMASK` on the database (2022 and later)
+        if major >= 16 {
+            run_on(db.conn(), &[player_table("player", false)], &d).await?;
+            exec(
+                db,
+                &["ALTER TABLE player ALTER COLUMN name ADD MASKED WITH (FUNCTION = 'default()')"],
+            )
+            .await?;
+            let mut grants = Grants::own_database_only(db);
+            let user = grants.user.clone();
+            grants.setup.push(format!("GRANT UNMASK TO [{user}]"));
+            grants
+                .setup
+                .push(format!("DENY UNMASK ON dbo.player(name) TO [{user}]"));
+            as_login(db, &grants, async |conn| {
+                refuses_on(
+                    conn,
+                    db,
+                    &[player_table("player", true)],
+                    &d,
+                    &[Conflict::RebuildCopiesMasks {
+                        table: q("player"),
+                        columns: vec![id("name")],
+                    }],
+                )
+                .await
+            })
+            .await?;
+        }
         Ok(())
     }
 );

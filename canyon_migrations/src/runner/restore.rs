@@ -7,7 +7,7 @@
 //! This only works when the run sees the failure. A run that stops before that is a
 //! MySQL limitation: see [`Staged::apply`](super::Staged::apply).
 
-use crate::dialect::fk_name;
+use crate::dialect::{Follow, fk_name};
 use crate::model::{ForeignKey, QualifiedName, SchemaModel, same_columns};
 use crate::op::Op;
 use crate::planning::PlannedOp;
@@ -48,7 +48,7 @@ fn follow(table: &mut QualifiedName, fk: &mut ForeignKey, op: &Op) -> Option<()>
         }
     };
     match op {
-        Op::RenameTable { from, to } => {
+        Op::RenameTable { from, to, .. } => {
             let to = QualifiedName {
                 schema: from.schema.clone(),
                 name: to.clone(),
@@ -64,7 +64,9 @@ fn follow(table: &mut QualifiedName, fk: &mut ForeignKey, op: &Op) -> Option<()>
             rename(table, from, to.clone());
             rename(&mut fk.ref_table, from, to);
         }
-        Op::RenameColumn { table: t, from, to } => {
+        Op::RenameColumn {
+            table: t, from, to, ..
+        } => {
             let columns = (t == table).then_some(&mut fk.columns).into_iter();
             let refs = (*t == fk.ref_table).then_some(&mut fk.ref_columns);
             for list in columns.chain(refs) {
@@ -211,7 +213,11 @@ pub(super) fn to_restore(
             found.extend(entry);
         }
         // MySQL: foreign keys don't follow renames by name
-        state = apply_in_memory_with(&state, std::slice::from_ref(&planned.op), false)?;
+        state = apply_in_memory_with(
+            &state,
+            std::slice::from_ref(&planned.op),
+            Follow::NO_FOREIGN_KEYS,
+        )?;
     }
     found.retain(|r| match r.kind {
         Kind::Planned { .. } => true,
@@ -410,11 +416,13 @@ mod tests {
                 table: q("t0"),
                 from: id(from),
                 to: id(to),
+                names_taken: Vec::new(),
             })
         };
         let rename_table = planned(Op::RenameTable {
             from: q("t0"),
             to: id("t9"),
+            names_taken: Vec::new(),
         });
         let ops = [
             drop_key(),
@@ -438,6 +446,7 @@ mod tests {
         let rename = planned(Op::RenameTable {
             from: q("s1.t1"),
             to: id("t2"),
+            names_taken: Vec::new(),
         });
         let mut back = fk("r", "t0", "id");
         back.name = Some(id("t2_r_2_fkey"));

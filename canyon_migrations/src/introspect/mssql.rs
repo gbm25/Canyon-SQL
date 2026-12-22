@@ -247,10 +247,10 @@ impl Reader for MssqlReader {
             .collect()
     }
 
-    fn schema_names(result: &CanyonRows) -> Result<Vec<String>, IntrospectError> {
-        rows(result, "schemas")?
+    fn names(result: &CanyonRows, stage: &'static str) -> Result<Vec<String>, IntrospectError> {
+        rows(result, stage)?
             .iter()
-            .map(|row| required(row, "schemas", "name"))
+            .map(|row| required(row, stage, "name"))
             .collect()
     }
 }

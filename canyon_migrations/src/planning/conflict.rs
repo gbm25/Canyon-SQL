@@ -1,6 +1,7 @@
 //! Everything that stops a plan, plus the lines a plan shows without stopping.
 
 use crate::dialect::NAME_TRIES;
+use crate::model::MAX_IDENT_LEN;
 use crate::model::{
     ColumnDef, Ident, Logical, ModelError, QualifiedName, sql_type_words, type_words,
 };
@@ -410,17 +411,18 @@ pub enum Conflict {
         columns: Vec<Ident>,
         referenced_by: QualifiedName,
     },
-    /// The name of a new UNIQUE, and every name Canyon tries after it (`_2_ukey` up to
-    /// `_9_ukey`), are taken in the database: by another key, or by an object the model
-    /// can't see (PostgreSQL: any relation of the schema; SQL Server: any object of the
-    /// schema; any backend: an index of the table).
+    /// The name of a new UNIQUE, and every name Canyon tries after it (`_2_ukey`,
+    /// `_3_ukey`, … up to the identifier limit; up to `_9_ukey` for names cut with a hash),
+    /// are taken in the database: by another key, or by an object the model can't see
+    /// (PostgreSQL: any relation of the schema; SQL Server: any object of the schema; any
+    /// backend: an index of the table).
     UniqueNameTaken {
         table: QualifiedName,
         name: Ident,
     },
-    /// The same for a new foreign key: `name` and every name Canyon tries after it
-    /// (`_2_fkey` up to `_9_fkey`) are taken by other constraints (PostgreSQL: of the
-    /// table; SQL Server: any object of the schema; MySQL: foreign keys of the database).
+    /// The same for a new foreign key: `name` and every name Canyon tries after it are
+    /// taken by other constraints (PostgreSQL: of the table; SQL Server: any object of
+    /// the schema; MySQL: foreign keys of the database).
     ForeignKeyNameTaken {
         table: QualifiedName,
         name: Ident,
@@ -455,6 +457,13 @@ pub enum Conflict {
         table: QualifiedName,
         columns: Vec<Ident>,
         referenced_by: QualifiedName,
+    },
+    /// SQL Server rebuilds `table` (a new table, the rows copied), and Canyon's login
+    /// can't read the real values of its masked `columns` (no `UNMASK` on them): the copy
+    /// would keep the masks' values for good.
+    RebuildCopiesMasks {
+        table: QualifiedName,
+        columns: Vec<Ident>,
     },
     OrphanRows {
         table: QualifiedName,
@@ -603,11 +612,11 @@ impl fmt::Display for Conflict {
             ),
             Self::UniqueNameTaken { table, name } => write!(
                 f,
-                "{table}: the new UNIQUE constraint's name `{name}` is taken in the database, and so is every name Canyon tries after it (up to `_{NAME_TRIES}_ukey`): by indexes, tables or other constraints.\n     Rename or drop some of them by hand first, or rename the table or column the name comes from."
+                "{table}: the new UNIQUE constraint's name `{name}` is taken in the database, and so is every name Canyon tries after it (`_2_ukey`, `_3_ukey`, … while they fit in {MAX_IDENT_LEN} bytes; up to `_{NAME_TRIES}_ukey` for names cut short): by indexes, tables or other constraints.\n     Rename or drop some of them by hand first, or rename the table or column the name comes from."
             ),
             Self::ForeignKeyNameTaken { table, name } => write!(
                 f,
-                "{table}: the new foreign key's name `{name}` is taken in the database, and so is every name Canyon tries after it (up to `_{NAME_TRIES}_fkey`): by other constraints (SQL Server: any object of the schema; MySQL: another foreign key of the database).\n     Rename or drop some of them by hand first, or rename the table or column the name comes from."
+                "{table}: the new foreign key's name `{name}` is taken in the database, and so is every name Canyon tries after it (`_2_fkey`, `_3_fkey`, … while they fit in {MAX_IDENT_LEN} bytes; up to `_{NAME_TRIES}_fkey` for names cut short): by other constraints (SQL Server: any object of the schema; MySQL: another foreign key of the database).\n     Rename or drop some of them by hand first, or rename the table or column the name comes from."
             ),
             Self::UniqueReferenced {
                 table,
@@ -674,6 +683,16 @@ impl fmt::Display for Conflict {
             } => write!(
                 f,
                 "{table}: SQL Server has to rebuild the table, and a foreign key of `{referenced_by}` references ({}), which is neither its primary key nor a UNIQUE constraint (a unique index?). The rebuild would lose it.\n     Make it a UNIQUE constraint, or drop that foreign key by hand first.",
+                names(columns)
+            ),
+            Self::RebuildCopiesMasks { table, columns } => write!(
+                f,
+                "{table}: SQL Server has to rebuild the table, and Canyon's login can't read the real values of its masked {} {}: it has no `UNMASK`, so the new table would keep the masked values for good.\n     Run the migrations with a login that has `UNMASK` (db_owner has it), or drop the masks by hand before the run. Either way the rebuild loses the masks: add them back after the run.",
+                if columns.len() == 1 {
+                    "column"
+                } else {
+                    "columns"
+                },
                 names(columns)
             ),
             Self::OrphanRows {
@@ -825,7 +844,7 @@ impl fmt::Display for Info {
                 counted,
             } => write!(
                 f,
-                "info: table `{from}` becomes `{to}`, a guess from the columns they share ({shared} of {counted} besides the key; `allow_inferred_renames = true`)."
+                "info: rename `{from}` → `{to}` (inferred: {shared} of {counted} non-key columns match; `allow_inferred_renames` is enabled for this datasource)."
             ),
         }
     }
@@ -859,8 +878,16 @@ pub enum Warning {
     /// dropped), and every permission on it goes with the old table, DENY too. A table
     /// the run also moves or renames gets a `GrantsDontFollow` instead, under its final name.
     RebuildDropsGrants { table: QualifiedName },
+    /// The plan rebuilds `table` (SQL Server) and the new table has no masks: `columns`
+    /// were masked, and every login that can read the table sees their real values until
+    /// the masks are added back. Only when Canyon's login can read those values (it has
+    /// `UNMASK`); otherwise the plan stops (`Conflict::RebuildCopiesMasks`).
+    RebuildDropsMasks {
+        table: QualifiedName,
+        columns: Vec<Ident>,
+    },
     /// The name Canyon gives a new key of `table` (`wanted`) is taken, so the key gets
-    /// the next free one Canyon tries (`used`: `<table>_<columns>_2_fkey`, …).
+    /// the next free one Canyon tries (`used`: `<table>_<columns>_2_fkey`, `_3_`, …).
     NameTaken {
         table: QualifiedName,
         wanted: Ident,
@@ -910,6 +937,11 @@ impl fmt::Display for Warning {
             Self::GrantsDontFollow { from, to, .. } => write!(
                 f,
                 "warning: `{from}` becomes `{to}` and the database drops every permission on it, DENY too. Grant and deny them again on `{to}` after the run."
+            ),
+            Self::RebuildDropsMasks { table, columns } => write!(
+                f,
+                "warning: `{table}` is rebuilt and the new table has no masks on {}: every login that can read it sees the real values. Add the masks back after the run.",
+                names(columns)
             ),
             Self::RebuildDropsGrants { table } => write!(
                 f,
@@ -1122,6 +1154,10 @@ mod tests {
                 columns: vec![id("code")],
                 referenced_by: q("player"),
             },
+            Conflict::RebuildCopiesMasks {
+                table: q("player"),
+                columns: vec![id("email")],
+            },
             Conflict::OrphanRows {
                 table: q("player"),
                 columns: vec![id("league")],
@@ -1242,8 +1278,12 @@ mod tests {
             counted: 3,
         };
         let rebuilt = Warning::RebuildDropsGrants { table: q("league") };
+        let masks = Warning::RebuildDropsMasks {
+            table: q("player"),
+            columns: vec![id("email"), id("phone")],
+        };
         insta::assert_snapshot!(format!(
-            "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}\n{name}\n{guess}\n{rebuilt}",
+            "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}\n{name}\n{guess}\n{rebuilt}\n{masks}",
             Info::Unmanaged { table: q("old_t") }
         ));
     }
