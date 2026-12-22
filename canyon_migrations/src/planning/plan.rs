@@ -178,11 +178,15 @@ pub fn finalize<D: DdlDialect>(
     })
 }
 
-/// One warning per table a move (SQL Server, MySQL) or a rename (MySQL) takes the grants
-/// from, named as before the run and after it: a move and a rename of one table are two ops.
+/// One warning per table a move (SQL Server, MySQL), a rename (MySQL) or a rebuild (SQL
+/// Server) takes the grants from. A table that changes name gets `GrantsDontFollow`, named
+/// as before the run and after it (a move and a rename of one table are two ops, and a
+/// rebuild comes after both); one only rebuilt gets `RebuildDropsGrants`.
 fn grants_dropped<D: DdlDialect>(ops: &[(Op, Risk)]) -> Vec<Warning> {
-    // (name before the run, name so far); in phase 2 a name is held by one table at a time
-    let mut lost: Vec<(QualifiedName, QualifiedName)> = Vec::new();
+    // (name before the run, name so far, grants dropped); in phase 2 a name is held by one
+    // table at a time, and ops come sorted by phase
+    let mut renamed: Vec<(QualifiedName, QualifiedName, bool)> = Vec::new();
+    let mut rebuilt: Vec<QualifiedName> = Vec::new();
     for (op, _) in ops {
         let (from, to, drops) = match op {
             Op::RenameTable { from, to } => {
@@ -199,21 +203,32 @@ fn grants_dropped<D: DdlDialect>(ops: &[(Op, Risk)]) -> Vec<Warning> {
                 };
                 (from, to, D::MOVE_DROPS_GRANTS)
             }
+            Op::RebuildTable { from, .. } if D::REBUILD_DROPS_GRANTS => {
+                match renamed.iter_mut().find(|(_, now, _)| *now == from.name) {
+                    Some((_, _, dropped)) => *dropped = true,
+                    None => rebuilt.push(from.name.clone()),
+                }
+                continue;
+            }
             _ => continue,
         };
-        match lost.iter_mut().find(|(_, now)| now == from) {
-            Some((_, now)) => *now = to,
-            None if drops => lost.push((from.clone(), to)),
-            None => {}
+        match renamed.iter_mut().find(|(_, now, _)| now == from) {
+            Some((_, now, dropped)) => {
+                *now = to;
+                *dropped |= drops;
+            }
+            None => renamed.push((from.clone(), to, drops)),
         }
     }
-    lost.into_iter()
-        .map(|(from, to)| Warning::GrantsDontFollow {
+    let moved = (renamed.into_iter())
+        .filter(|(_, _, dropped)| *dropped)
+        .map(|(from, to, _)| Warning::GrantsDontFollow {
             from,
             to,
             left_on_old_name: D::GRANTS_STAY_ON_OLD_NAME,
-        })
-        .collect()
+        });
+    let rebuilt = (rebuilt.into_iter()).map(|table| Warning::RebuildDropsGrants { table });
+    moved.chain(rebuilt).collect()
 }
 
 /// Step 1: each change and its precheck results become ops or conflicts.
@@ -4164,6 +4179,119 @@ mod tests {
         );
     }
 
+    /// The warnings of the plan from `actual` to `desired` on `dialect` (`pg`, `mssql`,
+    /// anything else = MySQL).
+    fn plan_warnings(
+        desired: &SchemaModel,
+        actual: &SchemaModel,
+        renames: &Renames,
+        dialect: &str,
+    ) -> Vec<Warning> {
+        let out = diff_of(desired, actual, renames);
+        let (found, d) = (PrecheckResults::default(), Decisions::default());
+        let plan = match dialect {
+            "pg" => finalize::<PgDialect>(out, &found, &d, Vec::new()),
+            "mssql" => finalize::<MsSql>(out, &found, &d, Vec::new()),
+            _ => finalize::<MySql>(out, &found, &d, Vec::new()),
+        };
+        plan.unwrap_or_else(|c| panic!("{c:?}")).warnings
+    }
+
+    #[test]
+    fn a_sql_server_rebuild_warns_that_the_grants_go() {
+        // `player` loses its identity: SQL Server rebuilds it, the others change it in place
+        let named = |name: &str| {
+            let mut t = player();
+            t.name = q(name);
+            t
+        };
+        let mut have = player();
+        have.primary_key.as_mut().unwrap().generated = None;
+        let actual = models(vec![introspected(league()), introspected(have)]);
+        let warnings = |want: &str, renames: Renames, dialect: &str| {
+            plan_warnings(
+                &models(vec![league(), named(want)]),
+                &actual,
+                &renames,
+                dialect,
+            )
+        };
+        let grants = |to: &str| {
+            vec![Warning::GrantsDontFollow {
+                from: q("player"),
+                to: q(to),
+                left_on_old_name: false,
+            }]
+        };
+        assert_eq!(warnings("player", Renames::default(), "pg"), []);
+        assert_eq!(warnings("player", Renames::default(), "mysql"), []);
+        assert_eq!(
+            warnings("player", Renames::default(), "mssql"),
+            [Warning::RebuildDropsGrants { table: q("player") }]
+        );
+        // `sp_rename` keeps them, the rebuild after it doesn't: one warning, final name
+        let renamed = Renames {
+            tables: vec![(q("player"), q("players"))],
+            ..Renames::default()
+        };
+        assert_eq!(warnings("players", renamed, "mssql"), grants("players"));
+        let moved = Renames {
+            moves: vec![(q("player"), q("stats.player"))],
+            ..Renames::default()
+        };
+        assert_eq!(
+            warnings("stats.player", moved, "mssql"),
+            grants("stats.player")
+        );
+        let both = Renames {
+            moves: vec![(q("player"), q("stats.player"))],
+            tables: vec![(q("stats.player"), q("stats.players"))],
+            ..Renames::default()
+        };
+        assert_eq!(
+            warnings("stats.players", both, "mssql"),
+            grants("stats.players")
+        );
+    }
+
+    #[test]
+    fn a_rebuild_warns_for_its_own_table_only() {
+        // `league` is rebuilt; `player` is renamed and keeps its grants, or moved and
+        // loses them: one warning per table, the moves first
+        let actual = models(vec![
+            introspected(league_with(Int, None)),
+            introspected(player()),
+        ]);
+        let renamed = Renames {
+            tables: vec![(q("player"), q("gamer"))],
+            ..Renames::default()
+        };
+        let desired = models(vec![league(), player_with("gamer", Int)]);
+        let rebuilt = Warning::RebuildDropsGrants { table: q("league") };
+        assert_eq!(
+            plan_warnings(&desired, &actual, &renamed, "mssql"),
+            std::slice::from_ref(&rebuilt)
+        );
+        let moved = Renames {
+            moves: vec![(q("player"), q("stats.player"))],
+            ..Renames::default()
+        };
+        let mut player = player();
+        player.name = q("stats.player");
+        let desired = models(vec![league(), player]);
+        assert_eq!(
+            plan_warnings(&desired, &actual, &moved, "mssql"),
+            [
+                Warning::GrantsDontFollow {
+                    from: q("player"),
+                    to: q("stats.player"),
+                    left_on_old_name: false,
+                },
+                rebuilt,
+            ]
+        );
+    }
+
     // --- MySQL identity under a foreign key ---
 
     #[test]
@@ -4635,14 +4763,7 @@ mod tests {
         };
         let have = models(vec![introspected(table("player"))]);
         let warnings = |want: &str, renames: Renames, dialect: &str| {
-            let out = diff_of(&models(vec![table(want)]), &have, &renames);
-            let (found, d) = (PrecheckResults::default(), Decisions::default());
-            let plan = match dialect {
-                "pg" => finalize::<PgDialect>(out, &found, &d, Vec::new()),
-                "mssql" => finalize::<MsSql>(out, &found, &d, Vec::new()),
-                _ => finalize::<MySql>(out, &found, &d, Vec::new()),
-            };
-            plan.unwrap_or_else(|c| panic!("{c:?}")).warnings
+            plan_warnings(&models(vec![table(want)]), &have, &renames, dialect)
         };
         let renamed = || Renames {
             tables: vec![(q("player"), q("players"))],

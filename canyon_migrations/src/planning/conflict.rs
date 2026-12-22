@@ -847,14 +847,18 @@ pub enum Warning {
         tables: Vec<QualifiedName>,
         no_view: bool,
     },
-    /// The plan moves (SQL Server, MySQL) or renames (MySQL) the table `from` to `to`,
-    /// and the database drops its grants when it does. With `left_on_old_name` (MySQL)
-    /// they stay on `from`.
+    /// The table `from` ends the run as `to` and loses its grants on the way: a move
+    /// (SQL Server, MySQL), a rename (MySQL), or a rename or move followed by a rebuild
+    /// (SQL Server). With `left_on_old_name` (MySQL) they stay on `from`.
     GrantsDontFollow {
         from: QualifiedName,
         to: QualifiedName,
         left_on_old_name: bool,
     },
+    /// The plan rebuilds `table` (SQL Server: a new table, the rows copied, the old one
+    /// dropped), and every permission on it goes with the old table, DENY too. A table
+    /// the run also moves or renames gets a `GrantsDontFollow` instead, under its final name.
+    RebuildDropsGrants { table: QualifiedName },
     /// The name Canyon gives a new key of `table` (`wanted`) is taken, so the key gets
     /// the next free one Canyon tries (`used`: `<table>_<columns>_2_fkey`, …).
     NameTaken {
@@ -906,6 +910,10 @@ impl fmt::Display for Warning {
             Self::GrantsDontFollow { from, to, .. } => write!(
                 f,
                 "warning: `{from}` becomes `{to}` and the database drops every permission on it, DENY too. Grant and deny them again on `{to}` after the run."
+            ),
+            Self::RebuildDropsGrants { table } => write!(
+                f,
+                "warning: `{table}` is rebuilt (a new table takes its rows and its name) and the database drops every permission on it, DENY too. Grant and deny them again on `{table}` after the run."
             ),
             Self::NameTaken {
                 table,
@@ -1233,8 +1241,9 @@ mod tests {
             shared: 2,
             counted: 3,
         };
+        let rebuilt = Warning::RebuildDropsGrants { table: q("league") };
         insta::assert_snapshot!(format!(
-            "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}\n{name}\n{guess}",
+            "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}\n{name}\n{guess}\n{rebuilt}",
             Info::Unmanaged { table: q("old_t") }
         ));
     }

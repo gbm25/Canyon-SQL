@@ -1,6 +1,6 @@
 ---
 source: canyon_migrations/src/planning/conflict.rs
-expression: "format!(\"{i}\\n{w}\\n{}\\n{unchecked}\\n{no_view}\\n{dropped}\\n{left}\\n{name}\\n{guess}\",\nInfo::Unmanaged { table: q(\"old_t\") })"
+expression: "format!(\"{i}\\n{w}\\n{}\\n{unchecked}\\n{no_view}\\n{dropped}\\n{left}\\n{name}\\n{guess}\\n{rebuilt}\",\nInfo::Unmanaged { table: q(\"old_t\") })"
 ---
 info: t.c is text, the field needs text(10). It works; run the app with `--canyon-interactive` to tighten it.
 warning: t.c is text(100), smaller than text for the field. Values that don't fit will fail on insert.
@@ -11,3 +11,4 @@ warning: `player` becomes `league.player` and the database drops every permissio
 warning: `player` becomes `league.player` and MySQL leaves its grants on `player`. Revoke them on `player` and grant them again on `league.player` after the run: any table named `player`, in this run or later, gets them.
 warning: player: the name `player_league_fkey` is taken in the database, so the new key is called `player_league_2_fkey`.
 info: table `player` becomes `gamer`, a guess from the columns they share (2 of 3 besides the key; `allow_inferred_renames = true`).
+warning: `league` is rebuilt (a new table takes its rows and its name) and the database drops every permission on it, DENY too. Grant and deny them again on `league` after the run.

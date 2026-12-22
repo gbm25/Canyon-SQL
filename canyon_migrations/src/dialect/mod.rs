@@ -43,6 +43,10 @@ pub trait DdlDialect: SqlDialect + Sized {
     /// name gets them, also one renamed to it in the same run (MySQL).
     const GRANTS_STAY_ON_OLD_NAME: bool = false;
 
+    /// Rebuilding a table drops the grants on it (SQL Server `RebuildTable`: `DROP TABLE`,
+    /// then `sp_rename` of the new one).
+    const REBUILD_DROPS_GRANTS: bool = false;
+
     /// A text column in a key needs a `length`.
     const TEXT_KEY_NEEDS_LENGTH: bool = false;
 
