@@ -44,12 +44,11 @@ pub struct Staged {
     pub(crate) datasource: String,
     /// The database as it was read: rendering starts from it.
     pub(crate) catalog: Catalog,
-    /// The model to store in the snapshot (default schema as `None`).
-    pub(crate) desired: SchemaModel,
+    /// What the run stores in the snapshot, built once: the model (default schema as
+    /// `None`) and the tighten offers the user said no to.
+    pub(crate) doc: SnapshotDoc,
     /// The newest snapshot, `None` on a first run.
     pub(crate) previous: Option<SnapshotDoc>,
-    /// Tighten offers the user said no to, written to the next snapshot.
-    pub(crate) declined: Vec<Declined>,
     pub(crate) outcome: Result<Vec<PlannedOp>, Vec<Conflict>>,
     pub(crate) infos: Vec<Info>,
     pub(crate) warnings: Vec<Warning>,
@@ -89,9 +88,8 @@ pub async fn prepare_one<D: DdlDialect>(
             unlock,
             datasource: datasource.to_owned(),
             catalog: planned.catalog,
-            desired: planned.desired,
+            doc: planned.doc,
             previous: planned.previous,
-            declined: planned.declined,
             outcome: planned.outcome,
             infos: planned.infos,
             warnings: planned.warnings,
@@ -116,9 +114,7 @@ impl Staged {
     /// offers: applying writes nothing.
     pub(crate) fn is_up_to_date(&self) -> bool {
         matches!(&self.outcome, Ok(ops) if ops.is_empty())
-            && (self.previous.as_ref()).is_some_and(|p| {
-                *p == SnapshotDoc::new(self.desired.clone(), self.declined.clone())
-            })
+            && self.previous.as_ref() == Some(&self.doc)
     }
 
     /// Everything that stops this datasource's plan; empty when it can be applied.
@@ -149,9 +145,8 @@ impl Staged {
 
 struct Planned {
     catalog: Catalog,
-    desired: SchemaModel,
+    doc: SnapshotDoc,
     previous: Option<SnapshotDoc>,
-    declined: Vec<Declined>,
     outcome: Result<Vec<PlannedOp>, Vec<Conflict>>,
     infos: Vec<Info>,
     warnings: Vec<Warning>,
@@ -213,9 +208,8 @@ async fn plan<D: DdlDialect>(
         Err(e) => {
             return Ok(Planned {
                 catalog,
-                desired: SchemaModel::default(),
+                doc: SnapshotDoc::new(SchemaModel::default(), Vec::new()),
                 previous,
-                declined: Vec::new(),
                 outcome: Err(vec![Conflict::InvalidModel(ModelIssue::Model(e))]),
                 infos: Vec::new(),
                 warnings: Vec::new(),
@@ -264,9 +258,8 @@ async fn plan<D: DdlDialect>(
     let infos = without_declined_tighten(infos, &declined);
     Ok(Planned {
         catalog,
-        desired: prepared.desired,
+        doc: SnapshotDoc::new(prepared.desired, declined),
         previous,
-        declined,
         outcome,
         infos,
         warnings,

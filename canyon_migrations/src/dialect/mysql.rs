@@ -1,9 +1,10 @@
 //! MySQL: DDL commits implicitly, so statements run one by one, outside a transaction.
 //! A schema is a database.
 
+use super::fk_name_of;
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
 use super::{SNAPSHOT_TABLE, exists_body, length_param, names_match};
-use super::{actual_column, actual_type, add_foreign_key, desired_type, fk_name, one};
+use super::{actual_column, actual_type, add_foreign_key, desired_type, one};
 use super::{add_unique, followed_by, inline_uniques};
 use super::{is_current_timestamp, known, restated, rewritable};
 use crate::model::NativeType;
@@ -337,10 +338,7 @@ impl DdlDialect for MySql {
                 one(w)
             }
             Op::AddForeignKey { table, key } => {
-                let name = key
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| fk_name(table, &key.columns));
+                let name = fk_name_of(table, key);
                 one(add_fk(table, &name, key, ctx))
             }
             Op::DropForeignKey { table, name } => {

@@ -4,14 +4,15 @@ use super::conflict::{Conflict, Info, Warning};
 use super::decisions::Decisions;
 use super::plan::fits;
 use super::rename::{Previous, Renames};
-use super::simulate::apply_in_memory_with;
-use crate::dialect::{Follow, KeyKind, NameSeries, Renamed, follow_series};
-use crate::dialect::{fk_name, fk_names, is_canyon_unique, pk_name, uq_name, uq_names};
+use super::simulate::{Rules, apply_op};
+use crate::dialect::{KeyKind, NameSeries, Renamed, follow_series};
+use crate::dialect::{fk_name, fk_names, is_canyon_unique, pk_name, uq_names};
+use crate::dialect::{pk_name_after, uq_name_of};
 use crate::model::{
     ColumnDef, Compat, ForeignKey, Ident, Logical, PrimaryKey, QualifiedName, SchemaModel,
     TableDef, UniqueKey, compat, same_columns,
 };
-use crate::op::{Op, Param};
+use crate::op::{NameChange, Op, Param};
 use canyon_core::types::SqlType;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -442,7 +443,7 @@ pub(crate) fn unique_name_after_renames(
     have: &TableDef,
     u: &UniqueKey,
 ) -> Ident {
-    let own = || (u.name.clone()).unwrap_or_else(|| uq_name(&have.name, &u.columns));
+    let own = || uq_name_of(&have.name, u);
     let Some(i) = have.unique_keys.iter().position(|k| k == u) else {
         return own();
     };
@@ -457,30 +458,17 @@ pub(crate) fn unique_name_after_renames(
 /// the database has already (`NameTaken`): the planner skips those. A foreign key is
 /// asked about everywhere; the planner drops the question where it doesn't follow (MySQL).
 fn follow_renames(actual: &SchemaModel, changes: &mut [Change]) -> SchemaModel {
-    let follow = Follow::STRICTEST;
+    let rules = Rules::STRICTEST;
     let mut state = actual.clone();
     // Name so far to name in the database
     let mut in_db: BTreeMap<QualifiedName, QualifiedName> = BTreeMap::new();
     for change in changes.iter_mut() {
-        let (table, renamed, new) = match &change.op {
-            Op::RenameTable { from, to, .. } => {
-                let new = QualifiedName {
-                    schema: from.schema.clone(),
-                    name: to.clone(),
-                };
-                (from.clone(), None, Some(new))
+        let (table, renamed, new) = match change.op.name_change() {
+            Some(NameChange::Table { from, to }) => (from.clone(), None, Some(to)),
+            Some(NameChange::Column { table, from, to }) => {
+                (table.clone(), Some((from.clone(), to.clone())), None)
             }
-            Op::RenameColumn {
-                table, from, to, ..
-            } => (table.clone(), Some((from.clone(), to.clone())), None),
-            Op::MoveTable { from, to_schema } => {
-                let new = QualifiedName {
-                    schema: to_schema.clone(),
-                    name: from.name.clone(),
-                };
-                (from.clone(), None, Some(new))
-            }
-            _ => continue,
+            None => continue,
         };
         let db_table = in_db.get(&table).cloned().unwrap_or_else(|| table.clone());
         let how = match (&change.op, &renamed, &new) {
@@ -489,7 +477,7 @@ fn follow_renames(actual: &SchemaModel, changes: &mut [Change]) -> SchemaModel {
             _ => None,
         };
         if let Some(how) = how {
-            for series in follow_series(&state, &table, how, follow) {
+            for series in follow_series(&state, &table, how, rules.follow) {
                 change.prechecks.push(Precheck::NameTaken {
                     schema: table.schema.clone(),
                     table: db_table.clone(),
@@ -502,9 +490,8 @@ fn follow_renames(actual: &SchemaModel, changes: &mut [Change]) -> SchemaModel {
             in_db.remove(&table);
             in_db.insert(new, db_table);
         }
-        if let Ok(next) = apply_in_memory_with(&state, std::slice::from_ref(&change.op), follow) {
-            state = next;
-        }
+        // A rename that doesn't apply leaves the state as it was
+        let _ = apply_op(&mut state, &change.op, rules);
     }
     state
 }
@@ -749,8 +736,7 @@ impl Ctx<'_> {
     fn drop_primary_key(&self, t: &QualifiedName, hp: &PrimaryKey) -> Op {
         let old_t = self.old_table(t);
         let name = match &hp.name {
-            Some(name) if old_t != *t && *name == pk_name(&old_t) => pk_name(t),
-            Some(name) => name.clone(),
+            Some(name) => pk_name_after(name, &old_t, t),
             None => pk_name(t),
         };
         Op::DropPrimaryKey {

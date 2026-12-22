@@ -330,6 +330,12 @@ pub enum NotRestorable {
         target: QualifiedName,
         target_column: Ident,
     },
+    /// It points at `target (columns)`, the left part of a key (MySQL 8.0 takes that), and
+    /// MySQL adds a foreign key back only on a whole key, its columns in the same order.
+    NotOnAWholeKey {
+        target: QualifiedName,
+        columns: Vec<Ident>,
+    },
 }
 
 /// Something that stops a plan until the user decides or fixes it.
@@ -662,6 +668,11 @@ impl fmt::Display for Conflict {
                     } => write!(
                         f,
                         "`{target}.{target_column}` changes type and `{table}.{column}`, on a table Canyon doesn't manage, keeps its own, so the database wouldn't take the key back.{BY_HAND}"
+                    ),
+                    NotRestorable::NotOnAWholeKey { target, columns } => write!(
+                        f,
+                        "it points at `{target}` ({}), the left part of a key, and MySQL adds a foreign key back only on a whole key, its columns in the same order.\n     Drop that foreign key by hand before the run and add it back on a whole key after, or keep what it uses as it is.",
+                        names(columns)
                     ),
                 }
             }
@@ -1220,6 +1231,14 @@ mod tests {
                     column: id("league"),
                     target: q("league"),
                     target_column: id("id"),
+                },
+            },
+            Conflict::ForeignKeyNotRestorable {
+                table: q("s1.player"),
+                name: id("player_league_fkey"),
+                reason: NotRestorable::NotOnAWholeKey {
+                    target: q("league"),
+                    columns: vec![id("code")],
                 },
             },
             Conflict::Internal("no such table `league`".into()),

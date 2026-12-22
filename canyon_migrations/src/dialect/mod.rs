@@ -14,7 +14,8 @@ mod pg;
 pub(crate) mod fixtures;
 
 pub(crate) use naming::{
-    Follow, FollowedKey, Renamed, follow_series, followed_keys, key_names, same_ignoring_case,
+    Follow, FollowedKey, Renamed, fk_name_of, follow_series, followed_keys, key_names,
+    pk_name_after, pk_name_of, same_ignoring_case, uq_name_of,
 };
 pub use naming::{
     KeyKind, NAME_TRIES, NameSeries, fk_name, fk_names, is_canyon_unique, pk_name, uq_name,
@@ -551,7 +552,7 @@ pub(crate) fn add_primary_key<D: DdlDialect>(
     table: &QualifiedName,
     key: &PrimaryKey,
 ) -> DdlWriter<D> {
-    let name = key.name.clone().unwrap_or_else(|| pk_name(table));
+    let name = pk_name_of(table, key);
     let mut w = DdlWriter::new();
     w.raw("ALTER TABLE ")
         .qualified(table)
@@ -569,7 +570,7 @@ pub(crate) fn add_unique<D: DdlDialect>(table: &QualifiedName, key: &UniqueKey) 
     w.raw("ALTER TABLE ")
         .qualified(table)
         .raw(" ADD CONSTRAINT ")
-        .ident(&unique_name(table, key))
+        .ident(&uq_name_of(table, key))
         .raw(" UNIQUE (")
         .idents(&key.columns)
         .raw(")");
@@ -580,18 +581,11 @@ pub(crate) fn add_unique<D: DdlDialect>(table: &QualifiedName, key: &UniqueKey) 
 pub(crate) fn inline_uniques<D: DdlDialect>(w: &mut DdlWriter<D>, table: &TableDef) {
     for key in &table.unique_keys {
         w.raw(", CONSTRAINT ")
-            .ident(&unique_name(&table.name, key))
+            .ident(&uq_name_of(&table.name, key))
             .raw(" UNIQUE (")
             .idents(&key.columns)
             .raw(")");
     }
-}
-
-/// The name a UNIQUE has, or the one Canyon gives it.
-pub(crate) fn unique_name(table: &QualifiedName, key: &UniqueKey) -> Ident {
-    key.name
-        .clone()
-        .unwrap_or_else(|| uq_name(table, &key.columns))
 }
 
 /// `UPDATE … SET column = value WHERE column IS NULL`, the value bound.
@@ -652,10 +646,30 @@ pub(crate) fn renamed_primary_key(
     from: &QualifiedName,
     to: &QualifiedName,
 ) -> Option<(Ident, Ident)> {
-    (actual?.primary_key.as_ref())
-        .and_then(|pk| pk.name.clone())
-        .filter(|name| *name == pk_name(from))
-        .map(|name| (name, pk_name(to)))
+    let name = actual?.primary_key.as_ref()?.name.clone()?;
+    let new = pk_name_after(&name, from, to);
+    (new != name).then_some((name, new))
+}
+
+impl crate::model::Backs {
+    /// The keys a new foreign key can be added on, on the dialect `D`.
+    pub(crate) fn adding<D: DdlDialect>() -> Self {
+        if D::FK_MAY_REFERENCE_INDEX_PREFIX {
+            Self::Ordered
+        } else {
+            Self::Exact
+        }
+    }
+
+    /// The keys a foreign key the database has may be using, on the dialect `D`: a drop
+    /// of one of them needs the foreign key gone first.
+    pub(crate) fn dropping<D: DdlDialect>() -> Self {
+        if D::FK_MAY_REFERENCE_INDEX_PREFIX {
+            Self::OrderedPrefix
+        } else {
+            Self::Exact
+        }
+    }
 }
 
 /// The keys of `table` a rename gives a new name as the dialect `D` renames them, the
@@ -699,6 +713,30 @@ pub(crate) fn followed_with(actual: &SchemaModel, op: &Op, follow: Follow) -> Ve
 mod tests {
     use super::*;
     use crate::model::{CatalogSql, ColumnExtra, TableDef};
+
+    #[test]
+    fn which_keys_hold_a_foreign_key_per_backend() {
+        use crate::model::Backs;
+        use canyon_core::query::querybuilder::syntax::dialect as d;
+        #[cfg(feature = "postgres")]
+        assert_eq!(
+            (
+                Backs::adding::<d::PgDialect>(),
+                Backs::dropping::<d::PgDialect>()
+            ),
+            (Backs::Exact, Backs::Exact)
+        );
+        #[cfg(feature = "mssql")]
+        assert_eq!(
+            (Backs::adding::<d::MsSql>(), Backs::dropping::<d::MsSql>()),
+            (Backs::Exact, Backs::Exact)
+        );
+        #[cfg(feature = "mysql")]
+        assert_eq!(
+            (Backs::adding::<d::MySql>(), Backs::dropping::<d::MySql>()),
+            (Backs::Ordered, Backs::OrderedPrefix)
+        );
+    }
 
     /// `#[canyon_entity]` checks the same limits at compile time, from its own copy.
     fn limits_agree<D: DdlDialect>(limits: canyon_entities::schema_codegen::BackendLimits) {

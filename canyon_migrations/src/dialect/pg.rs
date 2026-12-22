@@ -3,9 +3,10 @@
 use super::names_match;
 use super::restated;
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
-use super::{SNAPSHOT_TABLE, exists_body, followed_by, known, length_param, pk_name};
-use super::{add_foreign_key, add_primary_key, desired_type, drop_constraint, fk_name, one};
+use super::{SNAPSHOT_TABLE, exists_body, followed_by, known, length_param};
+use super::{add_foreign_key, add_primary_key, desired_type, drop_constraint, one};
 use super::{add_unique, inline_uniques, renamed_primary_key};
+use super::{fk_name_of, pk_name_of};
 use crate::model::{ColumnDef, Ident, Length, Logical, NativeType, QualifiedName, TableDef};
 use crate::op::{Ctx, Op, Param, Statement};
 use crate::planning::diff::Precheck;
@@ -345,10 +346,7 @@ impl DdlDialect for PgDialect {
                 one(w)
             }
             Op::AddForeignKey { table, key } => {
-                let name = key
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| fk_name(table, &key.columns));
+                let name = fk_name_of(table, key);
                 one(add_foreign_key::<Self>(table, &name, key, &key.ref_table))
             }
             Op::RebuildTable { .. } => Err(LowerError::NotForThisDialect(op.kind())),
@@ -398,7 +396,7 @@ fn create_table(table: &TableDef) -> Result<W, LowerError> {
         column_def(&mut w, column, table.is_identity(&column.name))?;
     }
     if let Some(pk) = &table.primary_key {
-        let name = pk.name.clone().unwrap_or_else(|| pk_name(&table.name));
+        let name = pk_name_of(&table.name, pk);
         w.raw(", CONSTRAINT ")
             .ident(&name)
             .raw(" PRIMARY KEY (")

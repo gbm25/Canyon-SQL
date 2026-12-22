@@ -7,12 +7,13 @@ use super::diff::{
 };
 use super::simulate::apply_in_memory_for;
 use crate::dialect::{DdlDialect, KeyKind, NameSeries, fk_name, key_names, pk_name};
+use crate::dialect::{fk_name_of, pk_name_after, uq_name_of};
 use crate::dialect::{same_ignoring_case, uq_name};
 use crate::model::{
-    ColumnDef, ForeignKey, Generated, Ident, Length, Logical, PrimaryKey, QualifiedName,
-    SchemaModel, TableDef, UniqueKey, same_columns,
+    Backs, ColumnDef, ForeignKey, Generated, Ident, Length, Logical, PrimaryKey, QualifiedName,
+    SchemaModel, TableDef, UniqueKey,
 };
-use crate::op::{ConfirmKey, Op, Param, rebuild_description};
+use crate::op::{ConfirmKey, NameChange, Op, Param, rebuild_description};
 use canyon_core::types::SqlType;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -164,6 +165,8 @@ pub fn finalize<D: DdlDialect>(
         model: &after_renames,
         names,
         managed: &managed,
+        adds: Backs::adding::<D>(),
+        drops: Backs::dropping::<D>(),
     };
     add_key_dependents::<D>(keys, &mut ops, &mut conflicts);
     // With the dependents in: a drop they make valid may be what frees a name
@@ -190,8 +193,7 @@ pub fn finalize<D: DdlDialect>(
     ops.sort_by(|(a, _), (b, _)| order(a).cmp(&order(b)));
     warnings.extend(grants_dropped::<D>(&ops));
     // Every op has to be valid when it runs
-    let plan: Vec<Op> = ops.iter().map(|(op, _)| op.clone()).collect();
-    if let Err(detail) = apply_in_memory_for::<D>(&actual, &plan) {
+    if let Err(detail) = apply_in_memory_for::<D>(&actual, ops.iter().map(|(op, _)| op)) {
         return Err(vec![Conflict::Internal(detail)]);
     }
     let ops = ops
@@ -219,22 +221,14 @@ fn grants_dropped<D: DdlDialect>(ops: &[(Op, Risk)]) -> Vec<Warning> {
     let mut renamed: Vec<(QualifiedName, QualifiedName, bool)> = Vec::new();
     let mut rebuilt: Vec<QualifiedName> = Vec::new();
     for (op, _) in ops {
-        let (from, to, drops) = match op {
-            Op::RenameTable { from, to, .. } => {
-                let to = QualifiedName {
-                    schema: from.schema.clone(),
-                    name: to.clone(),
-                };
+        let (from, to, drops) = match (op, op.name_change()) {
+            (Op::RenameTable { .. }, Some(NameChange::Table { from, to })) => {
                 (from, to, D::RENAME_DROPS_GRANTS)
             }
-            Op::MoveTable { from, to_schema } => {
-                let to = QualifiedName {
-                    schema: to_schema.clone(),
-                    name: from.name.clone(),
-                };
+            (Op::MoveTable { .. }, Some(NameChange::Table { from, to })) => {
                 (from, to, D::MOVE_DROPS_GRANTS)
             }
-            Op::RebuildTable { from, .. } if D::REBUILD_DROPS_GRANTS => {
+            (Op::RebuildTable { from, .. }, _) if D::REBUILD_DROPS_GRANTS => {
                 match renamed.iter_mut().find(|(_, now, _)| *now == from.name) {
                     Some((_, _, dropped)) => *dropped = true,
                     None => rebuilt.push(from.name.clone()),
@@ -725,12 +719,8 @@ fn follow_names_taken<D: DdlDialect>(
     // table's lists (`same_key`). The SQL runs after phase 1 too, so where a dropped
     // foreign key frees a name, the database can give a renamed key a smaller number
     // than this model does; the plan reads only the names of keys it keeps from it
-    let phase_2: Vec<Op> = (changes.iter())
-        .map(|c| &c.op)
-        .filter(|op| phase(op) == 2)
-        .cloned()
-        .collect();
-    let Ok(renamed) = apply_in_memory_for::<D>(actual, &phase_2) else {
+    let phase_2 = (changes.iter()).map(|c| &c.op).filter(|op| phase(op) == 2);
+    let Ok(renamed) = apply_in_memory_for::<D>(actual, phase_2) else {
         return by_diff.clone();
     };
     for change in changes.iter_mut() {
@@ -816,10 +806,10 @@ impl Names<'_> {
             ..fk.clone()
         };
         ops.push((Op::DropForeignKey { table: old_t, name }, Risk::Safe));
-        let added = has(ops, |op| {
-            matches!(op, Op::AddForeignKey { table, key: k } if table == t
-                && k.columns == key.columns && k.ref_table == key.ref_table && k.ref_columns == key.ref_columns)
-        });
+        let added = has(
+            ops,
+            |op| matches!(op, Op::AddForeignKey { table, key: k } if table == t && k.same_structure(&key)),
+        );
         if !added {
             ops.push((
                 Op::AddForeignKey {
@@ -843,6 +833,10 @@ struct Keys<'a> {
     model: &'a SchemaModel,
     names: Names<'a>,
     managed: &'a BTreeSet<QualifiedName>,
+    /// The keys a foreign key can be added on (`Backs::adding`).
+    adds: Backs,
+    /// The keys a foreign key the database has may use (`Backs::dropping`).
+    drops: Backs,
 }
 
 /// Step 2. FK sides must keep equal types while they change (MySQL), MySQL won't add or
@@ -879,8 +873,8 @@ fn add_key_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut
             let canyon = |n: &Ident| *n == pk_name(&old_t) || *n == pk_name(table);
             // Phase 6 runs after the renames: a Canyon name followed the table
             let name = match &pk.name {
-                Some(n) if !canyon(n) => n.clone(),
-                _ => pk_name(table),
+                Some(n) => pk_name_after(n, &old_t, table),
+                None => pk_name(table),
             };
             ops.push((
                 Op::DropPrimaryKey {
@@ -908,6 +902,23 @@ fn add_key_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut
                 let to_it = fk.ref_table == *table && fk.ref_columns.contains(column);
                 if on_it || to_it {
                     let name = fk_ident(names, &t.name, fk);
+                    if k.on_left_part(ops, fk) {
+                        // A table with an entity is left to validation
+                        if !k.managed.contains(&t.name) {
+                            push_new(
+                                conflicts,
+                                [Conflict::ForeignKeyNotRestorable {
+                                    table: t.name.clone(),
+                                    name,
+                                    reason: NotRestorable::NotOnAWholeKey {
+                                        target: fk.ref_table.clone(),
+                                        columns: fk.ref_columns.clone(),
+                                    },
+                                }],
+                            );
+                        }
+                        continue;
+                    }
                     names.cycle_fk(&t.name, name, fk, ops);
                 }
             }
@@ -955,10 +966,27 @@ fn add_key_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut
 }
 
 impl Keys<'_> {
-    /// `fk` (named `name` in the database now) of `t` stays after the plan, and no key
-    /// on exactly the columns it points at is left once the plan ran: adding it back
-    /// would fail. MySQL 8.4+ refuses one on the left part of a key too (6125), so only
-    /// a whole key counts. A table with an entity is left to validation, which already
+    /// `fk` uses the left part of a key of its target (MySQL 8.0 takes that), and neither
+    /// the target nor a key `ops` add can take it back: dropped, it can't come back.
+    /// Never on a backend whose two rules are the same.
+    fn on_left_part(&self, ops: &Ops, fk: &ForeignKey) -> bool {
+        let takes = |key: &[Ident]| self.adds.covers(key, &fk.ref_columns);
+        let added = has(ops, |op| match op {
+            Op::AddPrimaryKey { table, key } => *table == fk.ref_table && takes(&key.columns),
+            Op::AddUnique { table, key } => *table == fk.ref_table && takes(&key.columns),
+            _ => false,
+        });
+        !added
+            && self.model.table(&fk.ref_table).is_some_and(|target| {
+                !target.backs(&fk.ref_columns, self.adds)
+                    && target.backs(&fk.ref_columns, self.drops)
+            })
+    }
+
+    /// `fk` (named `name` in the database now) of `t` stays after the plan, and no key it
+    /// can be added on (`adds`) is left once the plan ran: adding it back would fail.
+    /// On MySQL that's a whole key in the same order (1822; 8.4+ refuses the left part of
+    /// a key, 6125). A table with an entity is left to validation, which already
     /// says what to do; a table without one gets `conflict`. `true`: don't cycle it.
     fn blocks(
         &self,
@@ -970,7 +998,7 @@ impl Keys<'_> {
         conflict: impl FnOnce() -> Conflict,
     ) -> bool {
         if !stays(self.names, ops, &t.name, name, fk)
-            || key_after(self.model, self.names, ops, &fk.ref_table, &fk.ref_columns)
+            || key_after(self, ops, &fk.ref_table, &fk.ref_columns)
         {
             return false;
         }
@@ -985,7 +1013,7 @@ impl Keys<'_> {
 fn unique_name(names: Names<'_>, table: &QualifiedName, u: &UniqueKey) -> Ident {
     match names.after_renames.table(table) {
         Some(have) => unique_name_after_renames(names.renamed, have, u),
-        None => (u.name.clone()).unwrap_or_else(|| uq_name(table, &u.columns)),
+        None => uq_name_of(table, u),
     }
 }
 
@@ -1093,11 +1121,8 @@ fn unique_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut 
         for t in model.tables.values() {
             for fk in &t.foreign_keys {
                 // MySQL lets a key point at the left part of an index
-                let prefix = D::FK_MAY_REFERENCE_INDEX_PREFIX
-                    && fk.ref_columns.len() < u.columns.len()
-                    && u.columns.starts_with(&fk.ref_columns);
-                let to_it =
-                    fk.ref_table == *table && (same_columns(&fk.ref_columns, &u.columns) || prefix);
+                let to_it = fk.ref_table == *table
+                    && Backs::dropping::<D>().covers(&u.columns, &fk.ref_columns);
                 let on_it = D::UNIQUE_MAY_BACK_FOREIGN_KEYS
                     && t.name == *table
                     && fk.columns.iter().any(|c| u.columns.contains(c));
@@ -1126,22 +1151,18 @@ fn stays(names: Names<'_>, ops: &Ops, t: &QualifiedName, name: &Ident, fk: &Fore
         ops,
         |op| matches!(op, Op::DropForeignKey { table, name: n } if *table == old_t && n == name),
     );
-    let added = has(ops, |op| {
-        matches!(op, Op::AddForeignKey { table, key } if table == t
-            && key.columns == fk.columns && key.ref_table == fk.ref_table && key.ref_columns == fk.ref_columns)
-    });
+    let added = has(
+        ops,
+        |op| matches!(op, Op::AddForeignKey { table, key } if table == t && key.same_structure(fk)),
+    );
     !dropped || added
 }
 
-/// `table` has a primary key or a UNIQUE on exactly `columns` once the plan ran.
-fn key_after(
-    model: &SchemaModel,
-    names: Names<'_>,
-    ops: &Ops,
-    table: &QualifiedName,
-    columns: &[Ident],
-) -> bool {
-    let on = |key: &[Ident]| same_columns(key, columns);
+/// `table` has a primary key or a UNIQUE a key on `columns` can be added on
+/// (`k.adds`) once the plan ran.
+fn key_after(k: &Keys<'_>, ops: &Ops, table: &QualifiedName, columns: &[Ident]) -> bool {
+    let (model, names) = (k.model, k.names);
+    let on = |key: &[Ident]| k.adds.covers(key, columns);
     let t = model.table(table);
     let pk_now = (t.and_then(|t| t.primary_key.as_ref())).is_some_and(|pk| on(&pk.columns))
         && !has(
@@ -1202,6 +1223,7 @@ fn free_names<D: DdlDialect>(
     ops: &mut Ops,
     mut taken: Vec<Taken>,
 ) -> (Vec<Conflict>, Vec<Warning>) {
+    // Owned: the names below are written into `ops` while these are read
     let mut sorted: Vec<Op> = ops.iter().map(|(op, _)| op.clone()).collect();
     sorted.sort_by(|a, b| order(a).cmp(&order(b)));
     let after = apply_in_memory_for::<D>(actual, &sorted).ok();
@@ -1241,11 +1263,8 @@ fn free_names<D: DdlDialect>(
                 return false;
             }
             let before = before.get_or_init(|| {
-                let ops: Vec<Op> = (sorted.iter())
-                    .filter(|op| phase(op) < t.phase)
-                    .cloned()
-                    .collect();
-                apply_in_memory_for::<D>(actual, &ops).ok()
+                let ops = sorted.iter().filter(|op| phase(op) < t.phase);
+                apply_in_memory_for::<D>(actual, ops).ok()
             });
             before
                 .as_ref()
@@ -1327,9 +1346,7 @@ fn rename_key(op: &mut Op, table: &QualifiedName, first: &Ident, name: &Ident) {
 
 /// A key's name in the database now. `after_renames` keeps the real names.
 fn fk_ident(names: Names<'_>, t: &QualifiedName, fk: &ForeignKey) -> Ident {
-    fk.name
-        .clone()
-        .unwrap_or_else(|| fk_name(&names.old_table(t), &fk.columns))
+    fk_name_of(&names.old_table(t), fk)
 }
 
 /// Step 4: a foreign key the plan drops and adds back (a cycle: what it uses changes)
@@ -1345,7 +1362,7 @@ fn not_restorable(k: Keys<'_>, ops: &Ops) -> Vec<Conflict> {
         };
         let conflict = |reason| Conflict::ForeignKeyNotRestorable {
             table: table.clone(),
-            name: (key.name.clone()).unwrap_or_else(|| fk_name(table, &key.columns)),
+            name: fk_name_of(table, key),
             reason,
         };
         let managed = k.managed.contains(table);
@@ -1414,15 +1431,11 @@ fn substitute_rebuilds<D: DdlDialect>(
         .filter(|op| phase(op) <= 8)
         .collect();
     early.sort_by(|a, b| order(a).cmp(&order(b)));
-    let early: Vec<Op> = early.into_iter().cloned().collect();
     // From the database as it is: `after_renames` would apply the renames twice
-    let state = apply_in_memory_for::<D>(names.actual, &early)?;
+    let state = apply_in_memory_for::<D>(names.actual, early.iter().copied())?;
     // The database's keys under the names after the renames, before any key changes
-    let renamed: Vec<Op> = (early.iter())
-        .filter(|op| phase(op) <= 2)
-        .cloned()
-        .collect();
-    let renamed = apply_in_memory_for::<D>(names.actual, &renamed)?;
+    let renamed = (early.iter().copied()).filter(|op| phase(op) <= 2);
+    let renamed = apply_in_memory_for::<D>(names.actual, renamed)?;
     // The first table that can't be rebuilt; the others still are, for the conflicts
     let mut failed = None;
     for name in tables {
@@ -1432,10 +1445,7 @@ fn substitute_rebuilds<D: DdlDialect>(
         };
         // A key pointing at columns the catalog shows no key on uses a unique index
         let keyed = |t: Option<&TableDef>, columns: &[Ident]| {
-            t.is_some_and(|t| {
-                (t.primary_key.as_ref()).is_some_and(|pk| same_columns(&pk.columns, columns))
-                    || (t.unique_keys.iter()).any(|u| same_columns(&u.columns, columns))
-            })
+            t.is_some_and(|t| t.backs(columns, Backs::Exact))
         };
         // Every key still there after the plan, the ones cycled before this one too
         let pointing = (k.model.tables.values())
@@ -1463,11 +1473,7 @@ fn substitute_rebuilds<D: DdlDialect>(
                         .and_then(|m| m.foreign_keys.iter().find(|x| x.same_structure(fk)));
                     let actual_name = match in_db {
                         Some(x) => fk_ident(names, &t.name, x),
-                        None => {
-                            let state_name =
-                                (fk.name.clone()).unwrap_or_else(|| fk_name(&t.name, &fk.columns));
-                            names.actual_fk_name(&t.name, &state_name)
-                        }
+                        None => names.actual_fk_name(&t.name, &fk_name_of(&t.name, fk)),
                     };
                     names.cycle_fk(&t.name, actual_name, fk, ops);
                 }
@@ -2401,6 +2407,94 @@ mod tests {
         let want = models(vec![details(false)]);
         assert_eq!(
             run::<MySql>(&want, &have, &PrecheckResults::default(), &allow).unwrap_err(),
+            [Conflict::UniqueReferenced {
+                table: q("details"),
+                columns: vec![id("a"), id("b")],
+                referenced_by: q("x"),
+            }]
+        );
+    }
+
+    #[test]
+    fn mysql_a_type_change_cycles_a_key_on_a_left_part_only_if_it_comes_back() {
+        // `x.da` points at `details(a)` through `(a, c)` (MySQL 8.0 took it); `a` takes
+        // `x.da`'s type, so the key is dropped and added back: MySQL won't add it back on
+        // the left part of `(a, c)`
+        let details = |ty: SqlType| {
+            let t = plain(
+                "details",
+                &[("id", Int, false), ("a", ty, false), ("c", Int, false)],
+            );
+            hand_unique(t, "d_ac_hand", &["a", "c"])
+        };
+        let mut x = plain("x", &[("id", Int, false), ("da", BigInt, true)]);
+        x.foreign_keys.push(ForeignKey {
+            name: Some(id("x_da_hand")),
+            columns: vec![id("da")],
+            ref_table: q("details"),
+            ref_columns: vec![id("a")],
+            extra: ForeignKeyExtra::default(),
+        });
+        let allow = Decisions::from_config(true, u64::MAX);
+        let have = models(vec![introspected(details(Int)), introspected(x)]);
+        let want = models(vec![details(BigInt)]);
+        assert_eq!(
+            run::<MySql>(&want, &have, &PrecheckResults::default(), &allow).unwrap_err(),
+            [Conflict::ForeignKeyNotRestorable {
+                table: q("x"),
+                name: id("x_da_hand"),
+                reason: NotRestorable::NotOnAWholeKey {
+                    target: q("details"),
+                    columns: vec![id("a")],
+                },
+            }]
+        );
+        // The same plan adds a UNIQUE on `a` before the key comes back: it can
+        let mut with_unique = details(BigInt);
+        with_unique.unique_keys.push(UniqueKey {
+            name: None,
+            columns: vec![id("a")],
+        });
+        let want = models(vec![with_unique]);
+        assert!(run::<MySql>(&want, &have, &PrecheckResults::default(), &allow).is_ok());
+    }
+
+    #[test]
+    fn mysql_foreign_keys_come_back_only_on_a_key_in_the_same_order() {
+        // `x (da, db)` points at `details (a, b)`; Canyon's `(a, b)` goes and a hand-made
+        // `(b, a)` is left: PostgreSQL adds the key back on it, MySQL refuses (1822)
+        let details = |keys: bool| {
+            let t = plain(
+                "details",
+                &[("id", Int, false), ("a", Int, false), ("b", Int, false)],
+            );
+            match keys {
+                true => hand_unique(
+                    hand_unique(t, "d_ba_hand", &["b", "a"]),
+                    "details_a_b_ukey",
+                    &["a", "b"],
+                ),
+                false => t,
+            }
+        };
+        let mut x = plain(
+            "x",
+            &[("id", Int, false), ("da", Int, true), ("db", Int, true)],
+        );
+        x.foreign_keys.push(ForeignKey {
+            name: None,
+            columns: vec![id("da"), id("db")],
+            ref_table: q("details"),
+            ref_columns: vec![id("a"), id("b")],
+            extra: ForeignKeyExtra::default(),
+        });
+        let allow = Decisions::from_config(true, u64::MAX);
+        let have = models(vec![introspected(details(true)), introspected(x)]);
+        let want = models(vec![details(false)]);
+        let found = PrecheckResults::default();
+        assert!(run::<PgDialect>(&want, &have, &found, &allow).is_ok());
+        assert_eq!(
+            run::<MySql>(&want, &have, &found, &allow).unwrap_err(),
             [Conflict::UniqueReferenced {
                 table: q("details"),
                 columns: vec![id("a"), id("b")],

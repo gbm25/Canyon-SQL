@@ -7,7 +7,8 @@
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
 use super::{SNAPSHOT_TABLE, exists_body, length_param, restated, rewritable};
 use super::{actual_column, actual_type, add_foreign_key, add_primary_key, desired_type};
-use super::{add_unique, drop_constraint, fk_name, inline_uniques, known, one, pk_name};
+use super::{add_unique, drop_constraint, inline_uniques, known, one};
+use super::{fk_name_of, pk_name_of};
 use super::{followed_by, names_match, renamed_primary_key};
 use crate::model::{ColumnDef, ColumnDefault, Ident, Length, Logical, NativeType};
 use crate::model::{QualifiedName, TableDef};
@@ -318,10 +319,7 @@ impl DdlDialect for MsSql {
                 one(drop_constraint::<Self>(table, name))
             }
             Op::AddForeignKey { table, key } => {
-                let name = key
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| fk_name(table, &key.columns));
+                let name = fk_name_of(table, key);
                 one(add_foreign_key::<Self>(table, &name, key, &key.ref_table))
             }
             Op::RebuildTable {
@@ -397,7 +395,7 @@ fn create_table(table: &TableDef, name: &QualifiedName, with_keys: bool) -> Resu
         column_def(&mut w, column, table.is_identity(&column.name))?;
     }
     if let (true, Some(pk)) = (with_keys, &table.primary_key) {
-        let pk_ident = pk.name.clone().unwrap_or_else(|| pk_name(&table.name));
+        let pk_ident = pk_name_of(&table.name, pk);
         w.raw(", CONSTRAINT ")
             .ident(&pk_ident)
             .raw(" PRIMARY KEY (")

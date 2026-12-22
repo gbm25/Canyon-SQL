@@ -8,7 +8,7 @@ use super::Conflict;
 use crate::dialect::uq_name;
 use crate::introspect::InnodbForeignKey;
 use crate::model::{Ident, QualifiedName, SchemaModel, same_columns};
-use crate::op::Op;
+use crate::op::{NameChange, Op};
 use std::collections::BTreeMap;
 
 /// The names in the database of what the ops name, as the renames before them leave it.
@@ -36,47 +36,15 @@ impl InDatabase {
 
     /// Takes in the renames of `op`; run it after looking at `op`.
     fn follow(&mut self, op: &Op) {
-        match op {
-            Op::RenameTable { from, to, .. } => {
-                let to = QualifiedName {
-                    schema: from.schema.clone(),
-                    name: to.clone(),
-                };
-                self.moved(from, to);
-            }
-            Op::MoveTable { from, to_schema } => {
-                let to = QualifiedName {
-                    schema: to_schema.clone(),
-                    name: from.name.clone(),
-                };
-                self.moved(from, to);
-            }
-            Op::RenameColumn {
-                table, from, to, ..
-            } => {
+        match op.name_change() {
+            Some(NameChange::Table { from, to }) => self.moved(from, to),
+            Some(NameChange::Column { table, from, to }) => {
                 let t = self.table(table);
                 let was = (self.columns.remove(&(t.clone(), from.clone())))
                     .unwrap_or_else(|| from.clone());
                 self.columns.insert((t, to.clone()), was);
             }
-            Op::CreateSchema { .. }
-            | Op::CreateTable(_)
-            | Op::DropTable(_)
-            | Op::AddColumn { .. }
-            | Op::DropColumn { .. }
-            | Op::AlterColumnType { .. }
-            | Op::SetNotNull { .. }
-            | Op::DropNotNull { .. }
-            | Op::AddPrimaryKey { .. }
-            | Op::DropPrimaryKey { .. }
-            | Op::AddIdentity { .. }
-            | Op::DropIdentity { .. }
-            | Op::AddForeignKey { .. }
-            | Op::DropForeignKey { .. }
-            | Op::AddUnique { .. }
-            | Op::DropUnique { .. }
-            | Op::RebuildTable { .. }
-            | Op::FillColumn { .. } => {}
+            None => {}
         }
     }
 }

@@ -5,14 +5,16 @@
 use super::render::render_ops;
 use super::restore::{Kind, ToRestore, to_restore};
 use super::{Staged, quiet_release};
-use crate::dialect::{DdlDialect, fk_name};
+use crate::dialect::DdlDialect;
+use crate::dialect::fk_name_of;
 use crate::error::{
     ForeignKeyBack, KeyPlan, MigrationError, Restore, chain, history_error, is_lock_wait,
 };
-use crate::memory::{HISTORY_TABLE, HistoryRow, SnapshotDoc, insert_history, insert_snapshot};
+use crate::memory::{HISTORY_TABLE, HistoryRow, insert_history, insert_snapshot};
 use crate::model::QualifiedName;
 use crate::op::{Ctx, Op, Statement};
 use crate::planning::PlannedOp;
+use crate::planning::simulate::Rules;
 use crate::report::{DatasourceReport, warn_before_running};
 use canyon_core::connection::contracts::DbConnection;
 use canyon_core::error::CanyonError;
@@ -96,10 +98,9 @@ impl Staged {
         if self.is_up_to_date() {
             return Ok(self.report(run_id, 0, started, false));
         }
-        let doc = SnapshotDoc::new(self.desired.clone(), self.declined.clone());
         // Built before anything runs: a snapshot that can't be stored stops the run here
         let snapshot =
-            insert_snapshot::<D>(run_id, &doc).map_err(|source| MigrationError::Snapshot {
+            insert_snapshot::<D>(run_id, &self.doc).map_err(|source| MigrationError::Snapshot {
                 datasource: self.datasource.clone(),
                 source,
             })?;
@@ -362,8 +363,14 @@ impl Run<'_> {
         let staged = self.staged;
         let catalog = &staged.catalog;
         let managed =
-            |t: &QualifiedName| (staged.desired.table(t)).is_some_and(|t| t.entity.is_some());
-        let (keys, state) = match to_restore(&catalog.model, self.ops, self.done, failed_add) {
+            |t: &QualifiedName| (staged.doc.tables.table(t)).is_some_and(|t| t.entity.is_some());
+        let (keys, state) = match to_restore(
+            Rules::ran::<D>(),
+            &catalog.model,
+            self.ops,
+            self.done,
+            failed_add,
+        ) {
             Ok(found) => found,
             Err(detail) => {
                 tracing::warn!(datasource = %staged.datasource, run_id = self.run_id, %detail, "can't tell which foreign keys to add back");
@@ -406,7 +413,7 @@ impl Run<'_> {
             kind,
         } in keys
         {
-            let name = (key.name.clone()).unwrap_or_else(|| fk_name(&table, &key.columns));
+            let name = fk_name_of(&table, &key);
             let (plan, add_failed) = match kind {
                 Kind::Planned { add_failed } if managed(&final_table) => {
                     (KeyPlan::NextRun, add_failed)

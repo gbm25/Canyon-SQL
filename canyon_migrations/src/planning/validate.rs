@@ -1,9 +1,10 @@
 //! Checks on the desired model before anything is compared.
 
 use super::conflict::{Conflict, Limit, ModelIssue, ShownType};
-use crate::dialect::{DdlDialect, fk_name, is_canyon_unique, uq_name};
+use crate::dialect::{DdlDialect, is_canyon_unique};
+use crate::dialect::{fk_name_of, uq_name_of};
 use crate::model::{
-    ColumnDef, Ident, Logical, QualifiedName, SchemaModel, TableDef, UniqueKey, same_columns,
+    Backs, ColumnDef, Ident, Logical, QualifiedName, SchemaModel, TableDef, UniqueKey,
     sql_type_words,
 };
 use canyon_core::types::SqlType;
@@ -117,7 +118,7 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
                     .iter()
                     .all(|r| t.columns.iter().any(|c| &c.name == r))
             {
-                let on_ref = |columns: &[Ident]| same_columns(columns, &fk.ref_columns);
+                let on_ref = |columns: &[Ident]| Backs::Exact.covers(columns, &fk.ref_columns);
                 let is_key = (t.primary_key.as_ref()).is_some_and(|pk| on_ref(&pk.columns));
                 let declared = (desired.table(&fk.ref_table))
                     .is_some_and(|d| d.unique_keys.iter().any(|u| on_ref(&u.columns)));
@@ -174,10 +175,7 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
     let mut fk_names: BTreeMap<(Option<Ident>, Ident), QualifiedName> = BTreeMap::new();
     for table in &tables {
         for fk in &table.foreign_keys {
-            let name = fk
-                .name
-                .clone()
-                .unwrap_or_else(|| fk_name(&table.name, &fk.columns));
+            let name = fk_name_of(&table.name, fk);
             match fk_names.entry((table.name.schema.clone(), name.clone())) {
                 Entry::Vacant(slot) => {
                     slot.insert(table.name.clone());
@@ -195,10 +193,7 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
     let mut uq_names: BTreeMap<(Option<Ident>, Ident), QualifiedName> = BTreeMap::new();
     for table in &tables {
         for u in &table.unique_keys {
-            let name = u
-                .name
-                .clone()
-                .unwrap_or_else(|| uq_name(&table.name, &u.columns));
+            let name = uq_name_of(&table.name, u);
             match uq_names.entry((table.name.schema.clone(), name.clone())) {
                 Entry::Vacant(slot) => {
                     slot.insert(table.name.clone());

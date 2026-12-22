@@ -1,6 +1,8 @@
 //! Names of the constraints Canyon creates: the same on every backend.
 
-use crate::model::{Ident, MAX_IDENT_LEN, QualifiedName, SchemaModel, TableDef};
+use crate::model::{
+    ForeignKey, Ident, MAX_IDENT_LEN, PrimaryKey, QualifiedName, SchemaModel, TableDef, UniqueKey,
+};
 
 pub fn pk_name(table: &QualifiedName) -> Ident {
     fit(format!("{}_pkey", table.name))
@@ -13,6 +15,34 @@ pub fn fk_name(table: &QualifiedName, columns: &[Ident]) -> Ident {
 /// `<table>_<columns>_ukey`. Canyon owns every UNIQUE whose name ends in `_ukey`.
 pub fn uq_name(table: &QualifiedName, columns: &[Ident]) -> Ident {
     uq_names(table, columns).first()
+}
+
+/// The name of `pk`, the primary key of `table`: its own, or the one Canyon gives it.
+pub(crate) fn pk_name_of(table: &QualifiedName, pk: &PrimaryKey) -> Ident {
+    pk.name.clone().unwrap_or_else(|| pk_name(table))
+}
+
+/// The name a primary key called `name` has once its table `from` is called `to`: a
+/// Canyon name follows the table (PostgreSQL and SQL Server rename it with it), any
+/// other stays.
+pub(crate) fn pk_name_after(name: &Ident, from: &QualifiedName, to: &QualifiedName) -> Ident {
+    if *name == pk_name(from) {
+        pk_name(to)
+    } else {
+        name.clone()
+    }
+}
+
+/// The name of `fk`, a foreign key of `table`: its own, or the one Canyon gives it.
+pub(crate) fn fk_name_of(table: &QualifiedName, fk: &ForeignKey) -> Ident {
+    fk.name
+        .clone()
+        .unwrap_or_else(|| fk_name(table, &fk.columns))
+}
+
+/// The name of `u`, a UNIQUE of `table`: its own, or the one Canyon gives it.
+pub(crate) fn uq_name_of(table: &QualifiedName, u: &UniqueKey) -> Ident {
+    u.name.clone().unwrap_or_else(|| uq_name(table, &u.columns))
 }
 
 /// How many names Canyon tries for a new key whose numbered names don't fit the
@@ -212,7 +242,8 @@ impl Follow {
         foreign_keys: true,
         fk_names_per_table: false,
     };
-    /// MySQL: foreign keys keep their names.
+    /// MySQL: foreign keys keep their names. Tests only: the code asks `of::<D>()`.
+    #[cfg(test)]
     pub const NO_FOREIGN_KEYS: Self = Self {
         foreign_keys: false,
         fk_names_per_table: false,
@@ -359,11 +390,9 @@ fn following(
 
 /// Every key name of `t`: its own, or the one Canyon gives a key without one.
 pub(crate) fn key_names(t: &TableDef) -> impl Iterator<Item = Ident> + '_ {
-    let pk = (t.primary_key.iter()).map(|pk| pk.name.clone().unwrap_or_else(|| pk_name(&t.name)));
-    let fks = (t.foreign_keys.iter())
-        .map(|fk| (fk.name.clone()).unwrap_or_else(|| fk_name(&t.name, &fk.columns)));
-    let uniques = (t.unique_keys.iter())
-        .map(|u| (u.name.clone()).unwrap_or_else(|| uq_name(&t.name, &u.columns)));
+    let pk = (t.primary_key.iter()).map(|pk| pk_name_of(&t.name, pk));
+    let fks = (t.foreign_keys.iter()).map(|fk| fk_name_of(&t.name, fk));
+    let uniques = (t.unique_keys.iter()).map(|u| uq_name_of(&t.name, u));
     pk.chain(fks).chain(uniques)
 }
 
@@ -417,6 +446,11 @@ mod tests {
     fn short_names() {
         let t = QualifiedName::parse("player").unwrap();
         assert_eq!(pk_name(&t).as_str(), "player_pkey");
+        // Canyon's name follows a table rename, any other stays
+        let to = QualifiedName::parse("players").unwrap();
+        assert_eq!(pk_name_after(&pk_name(&t), &t, &to), pk_name(&to));
+        let own = Ident::new("pk_mine").unwrap();
+        assert_eq!(pk_name_after(&own, &t, &to), own);
         assert_eq!(
             fk_name(&t, &[Ident::new("league").unwrap()]).as_str(),
             "player_league_fkey"

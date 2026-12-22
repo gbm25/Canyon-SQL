@@ -686,8 +686,8 @@ pub async fn interactive_models(
         if locked && conflicts.is_empty() && asked.is_empty() {
             for (s, new) in staged.iter_mut().zip(&declined) {
                 for d in new {
-                    if !s.declined.contains(d) {
-                        s.declined.push(d.clone());
+                    if !s.doc.declined_tighten.contains(d) {
+                        s.doc.declined_tighten.push(d.clone());
                     }
                 }
             }
@@ -825,7 +825,7 @@ fn collect_questions(
     let mut out = Vec::new();
     let mut unfixable = false;
     for (i, s) in staged.iter().enumerate() {
-        let mut asked_before = s.declined.clone();
+        let mut asked_before = s.doc.declined_tighten.clone();
         asked_before.extend(declined[i].iter().cloned());
         match questions(s.datasource(), s.conflicts(), s.infos(), &asked_before) {
             Ok(qs) => out.extend(

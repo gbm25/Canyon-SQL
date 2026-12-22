@@ -258,6 +258,65 @@ impl Op {
     }
 }
 
+/// A new name an op gives a table or a column: what everything that follows names
+/// through a list of ops (keys to add back, hidden keys, grants) reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NameChange<'a> {
+    /// `RenameTable` (same schema) or `MoveTable` (another schema).
+    Table {
+        from: &'a QualifiedName,
+        to: QualifiedName,
+    },
+    Column {
+        table: &'a QualifiedName,
+        from: &'a Ident,
+        to: &'a Ident,
+    },
+}
+
+impl Op {
+    /// The new name the op gives a table or a column; `None` for any other op.
+    pub(crate) fn name_change(&self) -> Option<NameChange<'_>> {
+        match self {
+            Self::RenameTable { from, to, .. } => Some(NameChange::Table {
+                from,
+                to: QualifiedName {
+                    schema: from.schema.clone(),
+                    name: to.clone(),
+                },
+            }),
+            Self::MoveTable { from, to_schema } => Some(NameChange::Table {
+                from,
+                to: QualifiedName {
+                    schema: to_schema.clone(),
+                    name: from.name.clone(),
+                },
+            }),
+            Self::RenameColumn {
+                table, from, to, ..
+            } => Some(NameChange::Column { table, from, to }),
+            Self::CreateSchema { .. }
+            | Self::CreateTable(_)
+            | Self::DropTable(_)
+            | Self::AddColumn { .. }
+            | Self::DropColumn { .. }
+            | Self::AlterColumnType { .. }
+            | Self::SetNotNull { .. }
+            | Self::DropNotNull { .. }
+            | Self::AddPrimaryKey { .. }
+            | Self::DropPrimaryKey { .. }
+            | Self::AddIdentity { .. }
+            | Self::DropIdentity { .. }
+            | Self::AddForeignKey { .. }
+            | Self::DropForeignKey { .. }
+            | Self::AddUnique { .. }
+            | Self::DropUnique { .. }
+            | Self::RebuildTable { .. }
+            | Self::FillColumn { .. } => None,
+        }
+    }
+}
+
 /// `describe()` of a rebuild of `table`, for a rebuild not planned yet.
 pub(crate) fn rebuild_description(table: &QualifiedName) -> String {
     format!("rebuild table {table}")
@@ -376,6 +435,27 @@ impl Ctx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rename_and_a_move_give_the_table_s_new_name() {
+        let t = QualifiedName::parse("s1.player").unwrap();
+        let renamed = Op::RenameTable {
+            from: t.clone(),
+            to: Ident::new("players").unwrap(),
+            names_taken: Vec::new(),
+        };
+        let moved = Op::MoveTable {
+            from: t.clone(),
+            to_schema: None,
+        };
+        let to = |dotted| NameChange::Table {
+            from: &t,
+            to: QualifiedName::parse(dotted).unwrap(),
+        };
+        assert_eq!(renamed.name_change(), Some(to("s1.players")));
+        assert_eq!(moved.name_change(), Some(to("player")));
+        assert_eq!(Op::DropTable(t.clone()).name_change(), None);
+    }
 
     #[test]
     fn op_kind_and_table() {

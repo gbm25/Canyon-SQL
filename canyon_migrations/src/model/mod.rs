@@ -7,6 +7,7 @@ mod types;
 
 pub use error::ModelError;
 pub use ident::{Ident, MAX_IDENT_LEN, QualifiedName};
+pub(crate) use schema::Backs;
 pub use schema::{
     ColumnDef, ColumnDefault, ColumnExtra, ForeignKey, ForeignKeyExtra, Generated, PrimaryKey,
     SchemaModel, TableDef, TableDefBuilder, UniqueKey, same_columns,

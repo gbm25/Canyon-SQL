@@ -7,11 +7,11 @@
 //! This only works when the run sees the failure. A run that stops before that is a
 //! MySQL limitation: see [`Staged::apply`](super::Staged::apply).
 
-use crate::dialect::{Follow, fk_name};
-use crate::model::{ForeignKey, QualifiedName, SchemaModel, same_columns};
-use crate::op::Op;
+use crate::dialect::{fk_name, fk_name_of};
+use crate::model::{ForeignKey, QualifiedName, SchemaModel};
+use crate::op::{NameChange, Op};
 use crate::planning::PlannedOp;
-use crate::planning::simulate::apply_in_memory_with;
+use crate::planning::simulate::{Rules, apply_op};
 
 /// A key to add back, with the names the ops that ran left it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,31 +42,16 @@ pub(super) enum Kind {
 /// `fk` of `table` once `op` ran: renames followed, `None` once its table or one of its
 /// columns (or what it points at) is gone.
 fn follow(table: &mut QualifiedName, fk: &mut ForeignKey, op: &Op) -> Option<()> {
-    let rename = |name: &mut QualifiedName, from: &QualifiedName, to: QualifiedName| {
-        if name == from {
-            *name = to;
+    match op.name_change() {
+        Some(NameChange::Table { from, to }) => {
+            if fk.ref_table == *from {
+                fk.ref_table = to.clone();
+            }
+            if table == from {
+                *table = to;
+            }
         }
-    };
-    match op {
-        Op::RenameTable { from, to, .. } => {
-            let to = QualifiedName {
-                schema: from.schema.clone(),
-                name: to.clone(),
-            };
-            rename(table, from, to.clone());
-            rename(&mut fk.ref_table, from, to);
-        }
-        Op::MoveTable { from, to_schema } => {
-            let to = QualifiedName {
-                schema: to_schema.clone(),
-                name: from.name.clone(),
-            };
-            rename(table, from, to.clone());
-            rename(&mut fk.ref_table, from, to);
-        }
-        Op::RenameColumn {
-            table: t, from, to, ..
-        } => {
+        Some(NameChange::Column { table: t, from, to }) => {
             let columns = (t == table).then_some(&mut fk.columns).into_iter();
             let refs = (*t == fk.ref_table).then_some(&mut fk.ref_columns);
             for list in columns.chain(refs) {
@@ -75,20 +60,20 @@ fn follow(table: &mut QualifiedName, fk: &mut ForeignKey, op: &Op) -> Option<()>
                 }
             }
         }
-        Op::DropTable(t) if t == table || *t == fk.ref_table => return None,
-        Op::RebuildTable { from, .. } if from.name == *table || from.name == fk.ref_table => {
-            return None;
-        }
+        None => {}
+    }
+    let gone = match op {
+        Op::DropTable(t) => t == table || *t == fk.ref_table,
+        Op::RebuildTable { from, .. } => from.name == *table || from.name == fk.ref_table,
         Op::DropColumn { table: t, column } => {
-            let own = t == table && fk.columns.contains(column);
-            if own || (*t == fk.ref_table && fk.ref_columns.contains(column)) {
-                return None;
-            }
+            (t == table && fk.columns.contains(column))
+                || (*t == fk.ref_table && fk.ref_columns.contains(column))
         }
-        Op::DropTable(_)
-        | Op::RebuildTable { .. }
-        | Op::CreateSchema { .. }
+        Op::CreateSchema { .. }
         | Op::CreateTable(_)
+        | Op::RenameTable { .. }
+        | Op::MoveTable { .. }
+        | Op::RenameColumn { .. }
         | Op::AddColumn { .. }
         | Op::AlterColumnType { .. }
         | Op::SetNotNull { .. }
@@ -101,9 +86,9 @@ fn follow(table: &mut QualifiedName, fk: &mut ForeignKey, op: &Op) -> Option<()>
         | Op::DropForeignKey { .. }
         | Op::AddUnique { .. }
         | Op::DropUnique { .. }
-        | Op::FillColumn { .. } => {}
-    }
-    Some(())
+        | Op::FillColumn { .. } => false,
+    };
+    (!gone).then_some(())
 }
 
 /// What the ops that ran after its drop did to a key.
@@ -151,6 +136,7 @@ fn follow_all<'a>(
 /// # Errors
 /// An op can't be applied to the model (a bug: the plan was checked the same way).
 pub(super) fn to_restore(
+    rules: Rules,
     actual: &SchemaModel,
     ops: &[PlannedOp],
     done: usize,
@@ -212,12 +198,7 @@ pub(super) fn to_restore(
             };
             found.extend(entry);
         }
-        // MySQL: foreign keys don't follow renames by name
-        state = apply_in_memory_with(
-            &state,
-            std::slice::from_ref(&planned.op),
-            Follow::NO_FOREIGN_KEYS,
-        )?;
+        apply_op(&mut state, &planned.op, rules)?;
     }
     found.retain(|r| match r.kind {
         Kind::Planned { .. } => true,
@@ -227,9 +208,7 @@ pub(super) fn to_restore(
         // An op that ran made a key with this name (pointed elsewhere): adding this one
         // back would clash
         Kind::ForGood | Kind::ForGoodWithOptions(_) => {
-            let named = |fk: &ForeignKey| {
-                (fk.name.clone()).unwrap_or_else(|| fk_name(&r.table, &fk.columns))
-            };
+            let named = |fk: &ForeignKey| fk_name_of(&r.table, fk);
             let name = named(&r.key);
             !(state.table(&r.table))
                 .is_some_and(|t| t.foreign_keys.iter().any(|fk| named(fk) == name))
@@ -238,12 +217,9 @@ pub(super) fn to_restore(
     Ok((found, state))
 }
 
-/// `op` adds `key` of `table` back: same table, columns and target.
+/// `op` adds `key` of `table` back: same table, the same key whatever its name.
 fn adds(op: &Op, table: &QualifiedName, key: &ForeignKey) -> bool {
-    matches!(op, Op::AddForeignKey { table: t, key: k } if t == table
-        && same_columns(&k.columns, &key.columns)
-        && k.ref_table == key.ref_table
-        && same_columns(&k.ref_columns, &key.ref_columns))
+    matches!(op, Op::AddForeignKey { table: t, key: k } if t == table && k.same_structure(key))
 }
 
 #[cfg(test)]
@@ -253,6 +229,20 @@ mod tests {
     use crate::planning::test_support::{id, introspected, q};
     use crate::planning::{Risk, phase};
     use canyon_core::types::SqlType::Int;
+
+    /// MySQL's, the backend that restores keys.
+    const MYSQL: Rules = Rules {
+        follow: crate::dialect::Follow::NO_FOREIGN_KEYS,
+        adds: crate::model::Backs::OrderedPrefix,
+        drops: crate::model::Backs::OrderedPrefix,
+    };
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn the_rules_are_mysql_s() {
+        use canyon_core::query::querybuilder::syntax::dialect::MySql;
+        assert_eq!(Rules::ran::<MySql>(), MYSQL);
+    }
 
     fn planned(op: Op) -> PlannedOp {
         PlannedOp {
@@ -323,7 +313,7 @@ mod tests {
     }
 
     fn restored(ops: &[PlannedOp], done: usize) -> Vec<ToRestore> {
-        to_restore(&actual(), ops, done, false).unwrap().0
+        to_restore(MYSQL, &actual(), ops, done, false).unwrap().0
     }
 
     #[test]
@@ -339,10 +329,10 @@ mod tests {
         assert_eq!(restored(&ops, 1), std::slice::from_ref(&want));
         assert_eq!(restored(&ops, 2), std::slice::from_ref(&want));
         // The add itself failed: marked, so it isn't run again
-        let (found, _) = to_restore(&actual(), &ops, 2, true).unwrap();
+        let (found, _) = to_restore(MYSQL, &actual(), &ops, 2, true).unwrap();
         assert_eq!(found[0].kind, Kind::Planned { add_failed: true });
         // A failure at the type change isn't the add's
-        let (found, _) = to_restore(&actual(), &ops, 1, true).unwrap();
+        let (found, _) = to_restore(MYSQL, &actual(), &ops, 1, true).unwrap();
         assert_eq!(found[0].kind, Kind::Planned { add_failed: false });
         // Not dropped yet, or added back already
         assert_eq!(restored(&ops, 0), []);
@@ -368,18 +358,30 @@ mod tests {
     #[test]
     fn a_key_dropped_for_good_with_options_is_not_added_back() {
         let ops = [drop_key(), alter_n()];
-        let found = to_restore(&actual_with(Some("ON DELETE CASCADE")), &ops, 1, false)
-            .unwrap()
-            .0;
+        let found = to_restore(
+            MYSQL,
+            &actual_with(Some("ON DELETE CASCADE")),
+            &ops,
+            1,
+            false,
+        )
+        .unwrap()
+        .0;
         assert_eq!(
             found[0].kind,
             Kind::ForGoodWithOptions("ON DELETE CASCADE".into())
         );
         // A key the plan adds back: as the plan would
         let ops = [drop_key(), alter_n(), add_back("t0", "id")];
-        let found = to_restore(&actual_with(Some("ON DELETE CASCADE")), &ops, 1, false)
-            .unwrap()
-            .0;
+        let found = to_restore(
+            MYSQL,
+            &actual_with(Some("ON DELETE CASCADE")),
+            &ops,
+            1,
+            false,
+        )
+        .unwrap()
+        .0;
         assert_eq!(found[0].kind, Kind::Planned { add_failed: false });
     }
 
@@ -436,7 +438,7 @@ mod tests {
         // After them: the new ones
         assert_eq!(restored(&ops, 3)[0].key, fk("r", "t9", "key"));
         assert_eq!(restored(&ops, 1)[0].final_table, q("s1.t1"));
-        let (_, state) = to_restore(&actual(), &ops, 3, false).unwrap();
+        let (_, state) = to_restore(MYSQL, &actual(), &ops, 3, false).unwrap();
         assert!(state.table(&q("t9")).is_some());
     }
 
@@ -480,5 +482,19 @@ mod tests {
     fn a_key_added_back_by_a_later_op_that_ran_is_left_alone() {
         let ops = [drop_key(), add_back("t0", "id"), alter_n()];
         assert_eq!(restored(&ops, 2), []);
+    }
+
+    #[test]
+    fn an_add_back_pairs_each_column_with_its_target() {
+        let key = ForeignKey::new(vec![id("a"), id("b")], q("t0"), vec![id("x"), id("y")]);
+        let add = |refs: [&str; 2]| Op::AddForeignKey {
+            table: q("s1.t1"),
+            key: ForeignKey::new(vec![id("b"), id("a")], q("t0"), refs.map(id).to_vec()),
+        };
+        assert!(adds(&add(["y", "x"]), &q("s1.t1"), &key), "the same pairs");
+        assert!(
+            !adds(&add(["x", "y"]), &q("s1.t1"), &key),
+            "b → x is another key"
+        );
     }
 }

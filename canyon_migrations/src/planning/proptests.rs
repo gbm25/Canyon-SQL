@@ -2,6 +2,7 @@
 //! in random ways, and the plan has to bring it back.
 
 use super::*;
+use crate::dialect::uq_name_of;
 use crate::dialect::{DdlDialect, is_canyon_unique};
 use crate::model::same_columns;
 use crate::model::*;
@@ -530,7 +531,7 @@ fn ownership_kept<D: DdlDialect>(
             continue;
         };
         for u in &have.unique_keys {
-            let name = unique_name_of(&have.name, u);
+            let name = uq_name_of(&have.name, u);
             let declared = (want.unique_keys.iter()).any(|w| same_columns(&w.columns, &u.columns));
             prop_assert!(
                 declared || !is_canyon_unique(&name, &u.columns),
@@ -549,23 +550,17 @@ fn ownership_kept<D: DdlDialect>(
             continue;
         };
         for u in &t.unique_keys {
-            let name = unique_name_of(&t.name, u);
+            let name = uq_name_of(&t.name, u);
             let survives = (u.columns.iter()).all(|c| after.columns.iter().any(|x| x.name == *c));
             if is_canyon_unique(&name, &u.columns) || !survives {
                 continue;
             }
             let kept = (after.unique_keys.iter())
-                .any(|h| unique_name_of(&after.name, h) == name && h.columns == u.columns);
+                .any(|h| uq_name_of(&after.name, h) == name && h.columns == u.columns);
             prop_assert!(kept, "{}: hand-made `{name}` is gone", t.name);
         }
     }
     Ok(())
-}
-
-fn unique_name_of(table: &QualifiedName, u: &UniqueKey) -> Ident {
-    u.name
-        .clone()
-        .unwrap_or_else(|| crate::dialect::uq_name(table, &u.columns))
 }
 
 /// `None`: no plan can exist (`blocked_by_unmanaged`).

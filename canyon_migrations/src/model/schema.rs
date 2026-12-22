@@ -3,7 +3,7 @@
 use super::{CatalogSql, Ident, Logical, ModelError, QualifiedName};
 use canyon_core::types::SqlType;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A column default read from the database. `constraint` is set only on SQL Server,
 /// which names its default constraints.
@@ -101,11 +101,17 @@ pub struct ForeignKey {
 }
 
 impl ForeignKey {
-    /// Same columns and target, whatever the name.
+    /// The same key, whatever its name: same target, and each column pointing at the same
+    /// target column. The order of the pairs doesn't matter (`(a, b) → (x, y)` is
+    /// `(b, a) → (y, x)`); the pairing does (`(a, b) → (y, x)` is another key).
     pub fn same_structure(&self, other: &ForeignKey) -> bool {
-        self.columns == other.columns
-            && self.ref_table == other.ref_table
-            && self.ref_columns == other.ref_columns
+        fn pairs(k: &ForeignKey) -> BTreeSet<(&Ident, &Ident)> {
+            k.columns.iter().zip(&k.ref_columns).collect()
+        }
+        self.ref_table == other.ref_table
+            && self.columns.len() == other.columns.len()
+            && self.ref_columns.len() == other.ref_columns.len()
+            && pairs(self) == pairs(other)
     }
 
     pub fn new(columns: Vec<Ident>, ref_table: QualifiedName, ref_columns: Vec<Ident>) -> Self {
@@ -144,6 +150,38 @@ impl ForeignKeyExtra {
 /// The same columns, in any order: how keys are compared.
 pub fn same_columns(a: &[Ident], b: &[Ident]) -> bool {
     a.len() == b.len() && b.iter().all(|c| a.contains(c)) && a.iter().all(|c| b.contains(c))
+}
+
+/// Which keys of a table can hold a foreign key pointing at some of its columns. The
+/// one rule for the planner and the simulation; [`Backs::adding`] and
+/// [`Backs::dropping`] give a dialect's.
+///
+/// MySQL has two: a key may be added on a whole key, its columns in the same order (InnoDB
+/// matches index fields by position, 1822; 8.4+ refuses the left part of a key, 6125),
+/// while a key the database has may use the left part of an index (made on 8.0), so a
+/// drop of that index needs it gone first. MySQL's hidden keys (`planning/hidden.rs`)
+/// keep their own checks: `may_serve` is broader on purpose (any order), and `serves` is
+/// [`Backs::Ordered`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Backs {
+    /// A primary key or a UNIQUE on exactly those columns, in any order (PostgreSQL, SQL
+    /// Server).
+    Exact,
+    /// One on exactly those columns, in the same order (MySQL, adding a key).
+    Ordered,
+    /// One whose first columns they are, in the same order (MySQL, a key it has).
+    OrderedPrefix,
+}
+
+impl Backs {
+    /// A key on `key` can hold a foreign key pointing at `columns`.
+    pub(crate) fn covers(self, key: &[Ident], columns: &[Ident]) -> bool {
+        match self {
+            Self::Exact => same_columns(key, columns),
+            Self::Ordered => key == columns,
+            Self::OrderedPrefix => key.starts_with(columns),
+        }
+    }
 }
 
 /// A UNIQUE constraint. Canyon's own are single-column and named with `uq_name`; the
@@ -188,6 +226,13 @@ impl TableDef {
 
     pub fn column(&self, name: &str) -> Option<&ColumnDef> {
         self.columns.iter().find(|c| c.name.as_str() == name)
+    }
+
+    /// The primary key or a UNIQUE of the table can hold a foreign key pointing at
+    /// `columns`, by the rule `how`.
+    pub(crate) fn backs(&self, columns: &[Ident], how: Backs) -> bool {
+        (self.primary_key.as_ref()).is_some_and(|pk| how.covers(&pk.columns, columns))
+            || (self.unique_keys.iter()).any(|u| how.covers(&u.columns, columns))
     }
 
     pub fn is_identity(&self, column: &Ident) -> bool {
@@ -393,12 +438,62 @@ mod tests {
 
     #[test]
     fn same_columns_is_symmetric() {
-        let ids =
-            |cols: &[&str]| -> Vec<Ident> { cols.iter().map(|c| Ident::new(c).unwrap()).collect() };
         let (ab, aa) = (ids(&["a", "b"]), ids(&["a", "a"]));
         assert!(!same_columns(&ab, &aa));
         assert!(!same_columns(&aa, &ab));
         assert!(same_columns(&ab, &ids(&["b", "a"])));
+    }
+
+    fn ids(cols: &[&str]) -> Vec<Ident> {
+        cols.iter().map(|c| Ident::new(c).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_foreign_key_is_the_same_by_its_pairs_in_any_order() {
+        let key = |columns: &[&str], target: &str, refs: &[&str]| {
+            ForeignKey::new(
+                ids(columns),
+                QualifiedName::parse(target).unwrap(),
+                ids(refs),
+            )
+        };
+        let ab_xy = key(&["a", "b"], "t", &["x", "y"]);
+        assert!(ab_xy.same_structure(&key(&["b", "a"], "t", &["y", "x"])));
+        assert!(
+            !ab_xy.same_structure(&key(&["a", "b"], "t", &["y", "x"])),
+            "pairing"
+        );
+        assert!(
+            !ab_xy.same_structure(&key(&["a", "b"], "u", &["x", "y"])),
+            "target"
+        );
+        assert!(!ab_xy.same_structure(&key(&["a"], "t", &["x"])), "length");
+    }
+
+    #[test]
+    fn a_left_part_backs_a_foreign_key_only_by_the_prefix_rule() {
+        let mut t = TableDef::builder("T", "t")
+            .column("id", SqlType::Int, false)
+            .primary_key(None)
+            .column("a", SqlType::Int, false)
+            .column("b", SqlType::Int, false)
+            .build()
+            .unwrap();
+        t.unique_keys.push(UniqueKey {
+            name: None,
+            columns: ids(&["a", "b"]),
+        });
+        for how in [Backs::Exact, Backs::Ordered, Backs::OrderedPrefix] {
+            assert!(t.backs(&ids(&["id"]), how));
+            assert!(t.backs(&ids(&["a", "b"]), how));
+            assert!(!t.backs(&ids(&["b"]), how), "not the right part");
+        }
+        assert!(t.backs(&ids(&["b", "a"]), Backs::Exact), "any order");
+        assert!(!t.backs(&ids(&["b", "a"]), Backs::Ordered));
+        assert!(!t.backs(&ids(&["b", "a"]), Backs::OrderedPrefix));
+        assert!(!t.backs(&ids(&["a"]), Backs::Exact));
+        assert!(!t.backs(&ids(&["a"]), Backs::Ordered));
+        assert!(t.backs(&ids(&["a"]), Backs::OrderedPrefix));
     }
 
     fn player() -> TableDef {
