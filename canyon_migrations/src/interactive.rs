@@ -177,7 +177,7 @@ pub fn questions(
                     });
                 }
             }
-            Info::Unmanaged { .. } => {}
+            Info::Unmanaged { .. } | Info::InferredRename { .. } => {}
         }
     }
     Ok(out)

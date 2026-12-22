@@ -572,3 +572,81 @@ per_backend!(
     an_up_to_date_start_takes_no_lock,
     super::an_up_to_date_start_takes_no_lock
 );
+
+/// A guessed rename at startup: `startup_clubs` (`name`, `city`, `country`, `founded` besides the key) migrated
+/// with a row, then `startup_app`, whose `startup_leagues` has `name`: 1 of 4, a guess at
+/// `inferred_rename_threshold = 25`. Startup never asks: it stops and points at
+/// `--canyon-interactive`. With `allow_inferred_renames` it renames and says so. A
+/// threshold out of 1–100 is a config error.
+pub(crate) async fn a_guessed_rename_at_startup(datasource: &str) -> CanyonResult<()> {
+    const CLUBS: &str = env!("CARGO_BIN_EXE_startup_clubs");
+    TestDb::with(datasource, "startup_guess", async |db| {
+        let toml = |migrations: &str| startup_toml(datasource, db.name(), migrations, None);
+        let dir = AppDir::new(db.name(), &toml(ENABLED));
+        dir.run(CLUBS, None).await.assert_ok("started");
+        db.conn()
+            .execute(
+                "INSERT INTO startup_clubs (name, city, country, founded) \
+                 VALUES ('kept', 'Oviedo', 'Spain', 1926)",
+                &[],
+            )
+            .await?;
+
+        // the default threshold (50 → 2 of 4) doesn't guess; the lost-struct guard asks
+        let question = "table `startup_clubs` may have been renamed: `startup_leagues` could be its new name.\n     \
+                        Run the app with `--canyon-interactive` to choose, or do it in two runs.";
+        dir.run(APP, None).await.assert_failed(question);
+        dir.write(&toml(
+            "{ enabled = true, inferred_rename_threshold = 25 }",
+        ));
+        dir.run(APP, None).await.assert_failed(question);
+        assert_eq!(tables(&read(db, &[]).await), ["startup_clubs"]);
+
+        dir.write(&toml("{ enabled = true, inferred_rename_threshold = 0 }"));
+        let app = dir.run(APP, None).await;
+        assert_ne!(app.code(), Some(0), "stdout: {}", app.stdout());
+        assert!(
+            app.stderr()
+                .contains("inferred_rename_threshold is a percent from 1 to 100, not 0"),
+            "stderr: {}",
+            app.stderr()
+        );
+        assert!(app.stdout().is_empty(), "the body ran: {}", app.stdout());
+        assert_eq!(tables(&read(db, &[]).await), ["startup_clubs"]);
+
+        // the guess applies; the columns `startup_leagues` doesn't have are dropped
+        dir.write(&toml(
+            "{ enabled = true, inferred_rename_threshold = 25, allow_inferred_renames = true, \
+             allow_destructive = true }",
+        ));
+        let app = dir.run(APP, None).await;
+        app.assert_ok("started");
+        assert!(
+            app.stderr().contains(
+                "info: table `startup_clubs` becomes `startup_leagues`, a guess from the columns \
+                 they share (1 of 4 besides the key; `allow_inferred_renames = true`)."
+            ),
+            "stderr: {}",
+            app.stderr()
+        );
+        assert_eq!(
+            tables(&read(db, &[]).await),
+            ["startup_leagues", "startup_players"]
+        );
+        assert_eq!(
+            rows(db, "SELECT 1 FROM startup_leagues WHERE name = 'kept'").await?,
+            1,
+            "renamed, the row is kept"
+        );
+        // the snapshot knows it now: nothing to do, nothing said
+        let app = dir.run(APP, None).await;
+        app.assert_ok("started");
+        assert!(app.stderr().is_empty(), "stderr: {}", app.stderr());
+        Ok(())
+    })
+    .await
+}
+per_backend!(
+    a_guessed_rename_at_startup,
+    super::a_guessed_rename_at_startup
+);

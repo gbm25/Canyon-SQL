@@ -336,7 +336,7 @@ async fn run_unlocked_first(
     desired: &[TableDef],
 ) -> Result<Report, MigrationError> {
     let decisions: Vec<Decisions> = (targets.iter())
-        .map(|t| config_decisions(&t.settings))
+        .map(|t| Decisions::from_settings(&t.settings))
         .collect();
     let staged = stage_all(targets, desired, &decisions, false).await?;
     if staged.iter().all(Staged::is_up_to_date) {
@@ -580,7 +580,7 @@ pub async fn plan_models(
 ) -> Result<PlanReport, MigrationError> {
     let mut datasources = Vec::with_capacity(targets.len());
     for t in targets {
-        let staged = stage(t, desired, &config_decisions(&t.settings), false).await?;
+        let staged = stage(t, desired, &Decisions::from_settings(&t.settings), false).await?;
         let outcome = match staged.conflicts() {
             [] => with_dialect!(staged.db_type(), D => staged.render::<D>()).map(Ok),
             conflicts => Ok(Err(conflicts.to_vec())),
@@ -625,7 +625,7 @@ pub async fn run_models_with(
         .map(|t| {
             decisions
                 .cloned()
-                .unwrap_or_else(|| config_decisions(&t.settings))
+                .unwrap_or_else(|| Decisions::from_settings(&t.settings))
         })
         .collect();
     let staged = stage_all(targets, desired, &decisions, true).await?;
@@ -665,7 +665,7 @@ pub async fn interactive_models(
     prompt: Box<dyn Prompt + Send>,
 ) -> Result<Report, MigrationError> {
     let mut decisions: Vec<Decisions> = (targets.iter())
-        .map(|t| config_decisions(&t.settings))
+        .map(|t| Decisions::from_settings(&t.settings))
         .collect();
     let mut declined: Vec<Vec<Declined>> = vec![Vec::new(); targets.len()];
     let mut prompt = Some(prompt);
@@ -715,10 +715,6 @@ pub async fn interactive_models(
         staged = stage_all(targets, desired, &decisions, true).await?;
         locked = true;
     }
-}
-
-fn config_decisions(settings: &MigrationsConfig) -> Decisions {
-    Decisions::from_config(settings.allow_destructive, settings.rebuild_confirm_rows)
 }
 
 async fn stage(

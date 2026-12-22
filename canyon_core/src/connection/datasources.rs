@@ -458,6 +458,8 @@ pub enum MigrationsSwitch {
 /// enabled = true
 /// at_startup = true
 /// allow_destructive = false
+/// allow_inferred_renames = false
+/// inferred_rename_threshold = 50
 /// rebuild_confirm_rows = 100000
 /// lock_timeout_secs = 60
 /// ```
@@ -475,6 +477,19 @@ pub struct MigrationsConfig {
     /// migrations before any change.
     #[serde(default)]
     pub allow_destructive: bool,
+    /// Whether a table rename Canyon guesses from shared columns applies without asking
+    /// (it shows in the summary). Default `false`: the migrations stop before any change
+    /// and `--canyon-interactive` asks.
+    #[serde(default)]
+    pub allow_inferred_renames: bool,
+    /// Share of the old table's columns besides the key, in whole percent from 1 to 100,
+    /// that a new table must have (same name, a type the values fit) to be a guessed
+    /// rename of it. Rounded up. Default `50`.
+    #[serde(
+        default = "default_inferred_rename_threshold",
+        deserialize_with = "inferred_rename_threshold"
+    )]
+    pub inferred_rename_threshold: u8,
     /// SQL Server rebuilds a table to turn autoincrement (identity) on or off on a column.
     /// Over this many rows the migrations stop before any change; raise it to let the
     /// rebuild run. Default `100000`.
@@ -493,6 +508,8 @@ impl Default for MigrationsConfig {
             enabled: false,
             at_startup: default_at_startup(),
             allow_destructive: false,
+            allow_inferred_renames: false,
+            inferred_rename_threshold: default_inferred_rename_threshold(),
             rebuild_confirm_rows: default_rebuild_confirm_rows(),
             lock_timeout_secs: default_lock_timeout_secs(),
         }
@@ -501,6 +518,22 @@ impl Default for MigrationsConfig {
 
 fn default_at_startup() -> bool {
     true
+}
+
+fn default_inferred_rename_threshold() -> u8 {
+    50
+}
+
+fn inferred_rename_threshold<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u8, D::Error> {
+    let value = i64::deserialize(deserializer)?;
+    match u8::try_from(value) {
+        Ok(percent @ 1..=100) => Ok(percent),
+        _ => Err(serde::de::Error::custom(format!(
+            "inferred_rename_threshold is a percent from 1 to 100, not {value}"
+        ))),
+    }
 }
 
 fn default_rebuild_confirm_rows() -> u64 {
@@ -616,6 +649,36 @@ mod migrations_config_tests {
     fn missing_enabled_names_the_field() {
         let msg = error_of("[migrations]\nat_startup = true");
         assert!(msg.contains("enabled"), "{msg}");
+    }
+
+    #[test]
+    fn inferred_renames() {
+        let s = parse("[migrations]\nenabled = true").settings();
+        assert!(!s.allow_inferred_renames);
+        assert_eq!(s.inferred_rename_threshold, 50);
+        let s = parse(
+            "[migrations]\nenabled = true\nallow_inferred_renames = true\ninferred_rename_threshold = 1",
+        )
+        .settings();
+        assert!(s.allow_inferred_renames);
+        assert_eq!(s.inferred_rename_threshold, 1);
+        let s = parse("[migrations]\nenabled = true\ninferred_rename_threshold = 100").settings();
+        assert_eq!(s.inferred_rename_threshold, 100);
+    }
+
+    #[test]
+    fn inferred_rename_threshold_out_of_range_names_the_setting() {
+        for bad in ["0", "101", "-5", "300"] {
+            let msg = error_of(&format!(
+                "[migrations]\nenabled = true\ninferred_rename_threshold = {bad}"
+            ));
+            assert!(
+                msg.contains("inferred_rename_threshold") && msg.contains("1 to 100"),
+                "{msg}"
+            );
+        }
+        let msg = error_of("[migrations]\nenabled = true\ninferred_rename_threshold = 50.5");
+        assert!(msg.contains("inferred_rename_threshold"), "{msg}");
     }
 
     #[test]

@@ -2,13 +2,22 @@
 //!
 //! Tables, first match wins: same entity (the struct's path,
 //! [`EntitySchema::PATH`](crate::registry::EntitySchema::PATH)), one each way; same name;
-//! an old table sharing enough columns with exactly one new one (both ways), else
-//! `AmbiguousTableRename`. The struct goes first: two entities that swap their
+//! a guess from shared columns. The struct goes first: two entities that swap their
 //! `table_name` are two renames (a swap conflict), not one table each with the other's
 //! rows. When a struct with no history takes the name a known struct gives up, the model
 //! can't tell a renamed table from a new struct on the old name: `AmbiguousTableRename`.
+//!
+//! The guess only counts columns besides the key (no primary key: `id` is the key), and
+//! only pairs an old table still in the database with a new one not there yet (or what an
+//! earlier run left when it stopped partway through that rename). A new
+//! table is a candidate when it has at least `inferred_rename_threshold` percent of the old
+//! table's counted columns (rounded up, at least one), same name and a compatible type; a
+//! table with no counted column is never guessed. One candidate each way is the guess:
+//! applied with `allow_inferred_renames`, else asked (`AmbiguousTableRename`). More than
+//! one is always asked.
+//!
 //! An old table with no match is left alone, not dropped. If it's still in the database and
-//! a new entity table not there yet shares a column with it besides the key, the user says
+//! a new entity table not there yet shares a counted column with it, the user says
 //! whether it's that table renamed: `AmbiguousTableRename`.
 //! Columns of a matched pair: same name; else one compatible candidate each way, else
 //! `AmbiguousColumnRename`.
@@ -20,11 +29,6 @@ use crate::model::{
 };
 use std::collections::BTreeSet;
 
-/// An old table is a candidate for a new one when at least this share of its columns
-/// (numerator, denominator; rounded up) is in the new one, same name and a compatible
-/// type.
-pub const RENAME_TABLE_MIN_SHARED: (usize, usize) = (1, 2);
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Renames {
     /// Name to new name, same schema. For a moved table the name is the one after the move.
@@ -35,6 +39,20 @@ pub struct Renames {
     pub columns: Vec<(QualifiedName, Ident, Ident)>,
     /// Old tables with no match: no longer managed, not dropped.
     pub unmanaged: Vec<QualifiedName>,
+    /// Renames guessed from shared columns and applied without asking
+    /// (`allow_inferred_renames`).
+    pub inferred: Vec<Guess>,
+}
+
+/// A table rename guessed from shared columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guess {
+    pub from: QualifiedName,
+    pub to: QualifiedName,
+    /// Columns of `from` besides the key that `to` has.
+    pub shared: usize,
+    /// Columns of `from` besides the key.
+    pub counted: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -91,36 +109,40 @@ fn compatible(old: &Logical, new: &Logical) -> bool {
     }
 }
 
+/// `column` is `table`'s key: in its primary key, or named `id` when it has none.
+fn is_key(table: &TableDef, column: &Ident) -> bool {
+    match &table.primary_key {
+        Some(pk) => pk.columns.contains(column),
+        None => column.as_str() == "id",
+    }
+}
+
+/// The columns of `table` a guess counts: all but the key.
+fn counted(table: &TableDef) -> impl Iterator<Item = &ColumnDef> {
+    (table.columns.iter()).filter(|c| !is_key(table, &c.name))
+}
+
+/// How many counted columns of `old` are counted columns of `new` too (same name, a type
+/// that fits). Two unrelated tables that both have an `id` share nothing.
 fn shared(old: &TableDef, new: &TableDef) -> usize {
-    old.columns
-        .iter()
-        .filter(|o| {
-            new.columns
-                .iter()
-                .any(|n| n.name == o.name && compatible(&o.ty, &n.ty))
-        })
+    counted(old)
+        .filter(|o| counted(new).any(|n| n.name == o.name && compatible(&o.ty, &n.ty)))
         .count()
 }
 
-/// `old` and `new` share a column besides their primary keys (same name, a type that fits).
-/// A table without a primary key has `id` as its key: two unrelated keyless tables
-/// with an `id` field don't count as sharing a column.
-fn shares_a_non_key_column(old: &TableDef, new: &TableDef) -> bool {
-    let key = |t: &TableDef, c: &Ident| match &t.primary_key {
-        Some(pk) => pk.columns.contains(c),
-        None => c.as_str() == "id",
-    };
-    (old.columns.iter())
-        .filter(|o| !key(old, &o.name))
-        .any(|o| {
-            (new.columns.iter())
-                .any(|n| n.name == o.name && !key(new, &n.name) && compatible(&o.ty, &n.ty))
-        })
+/// The shared columns a new table needs to be a guessed rename of `old`: `threshold`
+/// percent of `old`'s counted columns, rounded up, at least one. `None` when `old` has no
+/// counted column: it's never guessed.
+fn needed(old: &TableDef, threshold: u8) -> Option<usize> {
+    match counted(old).count() {
+        0 => None,
+        n => Some((n * usize::from(threshold)).div_ceil(100).max(1)),
+    }
 }
 
-fn threshold(old: &TableDef) -> usize {
-    let (num, den) = RENAME_TABLE_MIN_SHARED;
-    (old.columns.len() * num).div_ceil(den).max(1)
+/// `new` has enough of `old`'s counted columns to be its guessed rename.
+fn fits(old: &TableDef, new: &TableDef, threshold: u8) -> bool {
+    needed(old, threshold).is_some_and(|n| shared(old, new) >= n)
 }
 
 /// Renames since the previous model. Only old tables with an `entity` can be renamed or
@@ -145,8 +167,7 @@ pub fn resolve(
     };
     // The user's answer for `old`: `Some(new name)`, or `None` ("not a rename")
     let answer = |old: &QualifiedName| decisions.table_renames.get(old);
-    // A struct with no history wants `name`, which a known struct gives up: renamed table,
-    // or a new struct on the old name? The model can't tell, so the user says
+    // Leaves the choice to the user: `AmbiguousTableRename` for `old` with these candidates
     // ("not a rename" keeps the table on its name)
     let mut ask = |old: &QualifiedName, candidates: &[&QualifiedName]| {
         conflicts.push(Conflict::AmbiguousTableRename {
@@ -259,52 +280,64 @@ pub fn resolve(
 
     // 3. shared columns, unique both ways. `back` counts over every leftover old table,
     // not just the ones not visited yet.
-    let rule3: BTreeSet<&QualifiedName> = old_left
-        .iter()
-        .copied()
+    // A rename needs the old table in the database and the new name free there, unless an
+    // earlier run (MySQL) stopped partway: the old name is gone and its move or rename
+    // already ran, so the pair lets the plan continue from there
+    let threshold = decisions.inferred_rename_threshold;
+    let in_db = |n: &QualifiedName| actual.table(n).is_some();
+    let halfway = |o: &QualifiedName, n: &QualifiedName| {
+        let moved = QualifiedName {
+            schema: n.schema.clone(),
+            name: o.name.clone(),
+        };
+        !in_db(o) && (in_db(n) || in_db(&moved))
+    };
+    let can_pair = |o: &QualifiedName, n: &QualifiedName| (in_db(o) && !in_db(n)) || halfway(o, n);
+    let rule3: BTreeSet<&QualifiedName> = (old_left.iter().copied())
         .filter(|o| previous.tables[*o].entity.is_some())
         .collect();
-    let candidates = |old: &TableDef, pool: &BTreeSet<&QualifiedName>| -> Vec<QualifiedName> {
-        pool.iter()
-            .filter(|n| shared(old, &desired.tables[**n]) >= threshold(old))
-            .map(|n| (*n).clone())
-            .collect()
-    };
     let mut lost: Vec<&QualifiedName> = Vec::new();
     for old in old_left.clone() {
         let old_table = &previous.tables[old];
+        old_left.remove(old);
         if old_table.entity.is_none() {
-            old_left.remove(old);
             continue;
         }
-        let cands = candidates(old_table, &new_left);
-        match cands.as_slice() {
-            [] => lost.push(old),
+        let cands: Vec<QualifiedName> = (new_left.iter())
+            .filter(|n| can_pair(old, n) && fits(old_table, &desired.tables[**n], threshold))
+            .map(|n| (*n).clone())
+            .collect();
+        let unique = match cands.as_slice() {
+            [] => {
+                lost.push(old);
+                continue;
+            }
             [new] => {
                 let new_table = &desired.tables[new];
-                let back: Vec<_> = rule3
-                    .iter()
+                let back = (rule3.iter())
                     .filter(|o| {
-                        shared(&previous.tables[**o], new_table) >= threshold(&previous.tables[**o])
+                        can_pair(o, new) && fits(&previous.tables[**o], new_table, threshold)
                     })
-                    .collect();
-                if back.len() == 1 {
-                    pairs.push((old_table, new_table));
-                    pair(old, new, &mut renames);
-                    new_left.remove(new);
-                } else {
-                    conflicts.push(Conflict::AmbiguousTableRename {
-                        old: old.clone(),
-                        candidates: cands.clone(),
-                    });
-                }
+                    .count();
+                (back == 1).then_some(new_table)
             }
-            _ => conflicts.push(Conflict::AmbiguousTableRename {
-                old: old.clone(),
-                candidates: cands,
-            }),
+            _ => None,
+        };
+        match unique {
+            Some(new_table) if decisions.allow_inferred_renames => {
+                let new = &new_table.name;
+                renames.inferred.push(Guess {
+                    from: old.clone(),
+                    to: new.clone(),
+                    shared: shared(old_table, new_table),
+                    counted: counted(old_table).count(),
+                });
+                pairs.push((old_table, new_table));
+                pair(old, new, &mut renames);
+                new_left.remove(new);
+            }
+            _ => ask(old, &cands.iter().collect::<Vec<_>>()),
         }
-        old_left.remove(old);
     }
 
     // 4. a table that lost its struct, still in the database, and a new entity table not
@@ -317,7 +350,7 @@ pub fn resolve(
     for old in lost {
         let old_table = &previous.tables[old];
         let candidates: Vec<QualifiedName> = (fresh.iter())
-            .filter(|n| shares_a_non_key_column(old_table, &desired.tables[**n]))
+            .filter(|n| shared(old_table, &desired.tables[**n]) > 0)
             .map(|n| (*n).clone())
             .collect();
         if candidates.is_empty() || actual.table(old).is_none() {
@@ -447,6 +480,19 @@ mod tests {
     fn none() -> Decisions {
         Decisions::default()
     }
+    /// `allow_inferred_renames = true`.
+    fn guessing() -> Decisions {
+        Decisions {
+            allow_inferred_renames: true,
+            ..Decisions::default()
+        }
+    }
+    fn asked(old: &str, candidates: &[&str]) -> Conflict {
+        Conflict::AmbiguousTableRename {
+            old: q(old),
+            candidates: candidates.iter().map(|c| q(c)).collect(),
+        }
+    }
 
     #[test]
     fn same_table_name_is_the_same_table() {
@@ -482,7 +528,23 @@ mod tests {
             &[("id", Int), ("name", Text { max_len: None }), ("age", Int)],
         )]);
         let (r, c) = res(&prev, &want, &none());
+        assert!(r.tables.is_empty() && r.inferred.is_empty(), "{r:?}");
+        assert_eq!(
+            c,
+            [asked("player", &["gamer"])],
+            "a guess is asked by default"
+        );
+        let (r, c) = res(&prev, &want, &guessing());
         assert_eq!(r.tables, [(q("player"), q("gamer"))]);
+        assert_eq!(
+            r.inferred,
+            [Guess {
+                from: q("player"),
+                to: q("gamer"),
+                shared: 1,
+                counted: 1,
+            }]
+        );
         assert!(c.is_empty());
     }
 
@@ -490,7 +552,7 @@ mod tests {
     fn exactly_half_the_columns_is_enough() {
         let prev = m(vec![t("A", "a", &[("x", Int), ("y", Int)])]);
         let want = m(vec![t("B", "b", &[("x", Int), ("z", Date)])]);
-        let (r, c) = res(&prev, &want, &none());
+        let (r, c) = res(&prev, &want, &guessing());
         assert_eq!(r.tables, [(q("a"), q("b"))]);
         assert!(
             matches!(c[..], [Conflict::AmbiguousColumnRename { .. }]),
@@ -678,13 +740,13 @@ mod tests {
         let want = m(vec![t(
             "Comment",
             "comment",
-            &[("id", Int), ("text", Date)],
+            &[("id", Int), ("body", Date)],
         )]);
-        let (r, c) = res(previous.model(), &want, &none());
+        let (r, c) = res(previous.model(), &want, &guessing());
         assert!(r.tables.is_empty() && r.unmanaged.is_empty() && c.is_empty());
         // the same table in a snapshot (entity known) is a rename
         let snapshot = m(vec![t("Note", "notes", &[("id", Int), ("body", Date)])]);
-        let (r, _) = res(&snapshot, &want, &none());
+        let (r, _) = res(&snapshot, &want, &guessing());
         assert_eq!(r.tables, [(q("notes"), q("comment"))]);
     }
 
@@ -721,12 +783,12 @@ mod tests {
         assert!(r.tables.is_empty());
         assert_eq!(r.unmanaged, [q("a")]);
 
-        // target not in the model: the heuristics decide (they find b)
+        // target not in the model: the heuristics decide (they find b, and ask)
         let mut d = none();
         d.table_renames.insert(q("a"), Some(q("gone")));
-        let (r, _) = res(&prev, &want, &d);
-        assert_eq!(r.tables, [(q("a"), q("b"))]);
-        assert!(r.unmanaged.is_empty());
+        let (r, c) = res(&prev, &want, &d);
+        assert!(r.tables.is_empty() && r.unmanaged.is_empty());
+        assert_eq!(c, [asked("a", &["b"])]);
 
         // a deny for a name that still exists in the model is ignored
         let same = m(vec![t("A", "a", &[("x", Int)])]);
@@ -734,6 +796,238 @@ mod tests {
         d.table_renames.insert(q("a"), None);
         let (r, _) = res(&prev, &same, &d);
         assert!(r.tables.is_empty() && r.unmanaged.is_empty());
+    }
+
+    fn keyed(entity: &str, name: &str, cols: &[&str]) -> TableDef {
+        let mut b = TableDef::builder(entity, name)
+            .column("id", Int, false)
+            .primary_key(None);
+        for c in cols {
+            b = b.column(c, Int, true);
+        }
+        b.build().unwrap()
+    }
+
+    #[test]
+    fn a_keyless_table_counts_every_column_but_id() {
+        // no key and no `id`: every column counts, 2 of 3 is enough at 50
+        let prev = m(vec![t("A", "a", &[("x", Int), ("y", Int), ("z", Int)])]);
+        let want = m(vec![t("B", "b", &[("x", Int), ("y", Int), ("w", Int)])]);
+        let (r, c) = res(&prev, &want, &guessing());
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(r.tables, [(q("a"), q("b"))]);
+        assert_eq!((r.inferred[0].shared, r.inferred[0].counted), (2, 3));
+        // `id` is the key of a keyless table: 1 of 3 isn't enough
+        let prev = m(vec![t(
+            "A",
+            "a",
+            &[("id", Int), ("x", Int), ("y", Int), ("z", Int)],
+        )]);
+        let want = m(vec![t("B", "b", &[("id", Int), ("x", Int), ("w", Int)])]);
+        let (r, c) = res(&prev, &want, &guessing());
+        assert!(r.tables.is_empty());
+        assert_eq!(c, [asked("a", &["b"])], "the guard still asks");
+    }
+
+    #[test]
+    fn a_table_with_only_its_key_is_never_guessed() {
+        for (prev, want) in [
+            (t("A", "a", &[("id", Int)]), t("B", "b", &[("id", Int)])),
+            (keyed("A", "a", &[]), keyed("B", "b", &[])),
+        ] {
+            let (r, c) = res(&m(vec![prev]), &m(vec![want]), &guessing());
+            assert!(r.tables.is_empty() && c.is_empty(), "{r:?} {c:?}");
+            assert_eq!(r.unmanaged, [q("a")]);
+        }
+    }
+
+    #[test]
+    fn a_key_with_another_name_makes_id_a_counted_column() {
+        let code = |entity: &str, name: &str| {
+            (TableDef::builder(entity, name))
+                .column("code", Int, false)
+                .primary_key(None)
+                .column("id", Int, true)
+                .build()
+                .unwrap()
+        };
+        let (r, c) = res(
+            &m(vec![code("A", "a")]),
+            &m(vec![code("B", "b")]),
+            &guessing(),
+        );
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(r.tables, [(q("a"), q("b"))]);
+    }
+
+    #[test]
+    fn player_to_invoice_is_never_a_candidate() {
+        // only the key in common: not a rename, not asked
+        let prev = m(vec![t(
+            "app::Player",
+            "player",
+            &[("id", Int), ("name", Text { max_len: Some(50) })],
+        )]);
+        let want = m(vec![t(
+            "app::Invoice",
+            "invoice",
+            &[
+                ("id", Int),
+                ("amount", Int),
+                ("note", Text { max_len: Some(200) }),
+            ],
+        )]);
+        for d in [none(), guessing()] {
+            let (r, c) = res(&prev, &want, &d);
+            assert!(r.tables.is_empty() && c.is_empty(), "{r:?} {c:?}");
+            assert_eq!(r.unmanaged, [q("player")]);
+        }
+    }
+
+    #[test]
+    fn the_share_needed_is_rounded_up() {
+        // 3 counted columns: 33 → 1, 34 → 2, 50 → 2, 66 → 2, 67 → 3, 100 → 3; 1 → 1
+        let old = keyed("A", "a", &["x", "y", "z"]);
+        for (threshold, want) in [
+            (1, 1),
+            (33, 1),
+            (34, 2),
+            (50, 2),
+            (66, 2),
+            (67, 3),
+            (100, 3),
+        ] {
+            assert_eq!(needed(&old, threshold), Some(want), "{threshold}");
+        }
+        // one counted column: always 1
+        let one = keyed("A", "a", &["x"]);
+        assert_eq!((needed(&one, 1), needed(&one, 100)), (Some(1), Some(1)));
+        assert_eq!(needed(&keyed("A", "a", &[]), 50), None);
+
+        // just below and above each boundary, through `resolve`
+        let prev = m(vec![old]);
+        let shares = |n: usize| m(vec![keyed("B", "b", &["x", "y", "z", "w"][..n])]);
+        let at = |threshold: u8| Decisions {
+            inferred_rename_threshold: threshold,
+            ..guessing()
+        };
+        for (shared, threshold, renamed) in [
+            (1, 33, true),
+            (1, 34, false),
+            (2, 66, true),
+            (2, 67, false),
+            (3, 100, true),
+        ] {
+            let (r, _) = res(&prev, &shares(shared), &at(threshold));
+            assert_eq!(
+                !r.tables.is_empty(),
+                renamed,
+                "{shared} shared at {threshold}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_setting_doesnt_take_an_ambiguous_guess() {
+        let prev = m(vec![t("A", "a", &[("x", Int), ("y", Int)])]);
+        let want = m(vec![
+            t("B", "b", &[("x", Int), ("y", Int)]),
+            t("C", "c", &[("x", Int), ("y", Int)]),
+        ]);
+        let (r, c) = res(&prev, &want, &guessing());
+        assert!(r.tables.is_empty() && r.inferred.is_empty());
+        assert_eq!(c, [asked("a", &["b", "c"])]);
+        // two old tables fit one new one
+        let prev = m(vec![
+            t("A", "a", &[("x", Int), ("y", Int)]),
+            t("B", "b", &[("x", Int), ("y", Int)]),
+        ]);
+        let want = m(vec![t("C", "c", &[("x", Int), ("y", Int)])]);
+        let (r, c) = res(&prev, &want, &guessing());
+        assert!(r.tables.is_empty());
+        assert_eq!(c, [asked("a", &["c"]), asked("b", &["c"])]);
+    }
+
+    #[test]
+    fn a_guess_for_a_table_gone_from_the_database_is_not_asked() {
+        let prev = m(vec![t("A", "a", &[("x", Int)])]);
+        let want = m(vec![t("B", "b", &[("x", Int)])]);
+        for d in [none(), guessing()] {
+            let (r, c) = resolve(&prev, &want, &m(vec![]), &d);
+            assert!(c.is_empty() && r.inferred.is_empty(), "{r:?} {c:?}");
+            assert!(r.tables.is_empty());
+            assert_eq!(r.unmanaged, [q("a")]);
+        }
+    }
+
+    #[test]
+    fn a_guess_onto_a_table_already_in_the_database_is_not_asked() {
+        // two programs on one database: the other one's table is there already
+        let prev = m(vec![t("B", "invoice", &[("id", Int), ("name", Int)])]);
+        let want = m(vec![t("A", "player", &[("id", Int), ("name", Int)])]);
+        let actual = m(vec![
+            prev.tables[&q("invoice")].clone(),
+            want.tables[&q("player")].clone(),
+        ]);
+        for d in [none(), guessing()] {
+            let (r, c) = resolve(&prev, &want, &actual, &d);
+            assert!(c.is_empty() && r.inferred.is_empty(), "{r:?} {c:?}");
+            assert_eq!(r.unmanaged, [q("invoice")]);
+        }
+    }
+
+    #[test]
+    fn an_old_table_gone_from_the_database_doesnt_make_a_guess_ambiguous() {
+        let prev = m(vec![
+            t("A", "a", &[("x", Int), ("y", Int)]),
+            t("C", "c", &[("x", Int), ("y", Int)]),
+        ]);
+        let want = m(vec![t("B", "b", &[("x", Int), ("y", Int)])]);
+        let actual = m(vec![prev.tables[&q("a")].clone()]);
+        let (r, c) = resolve(&prev, &want, &actual, &guessing());
+        assert!(c.is_empty(), "{c:?}");
+        assert_eq!(r.tables, [(q("a"), q("b"))]);
+        assert_eq!(r.unmanaged, [q("c")]);
+    }
+
+    #[test]
+    fn a_guess_stopped_partway_is_asked_again() {
+        // after the move (s1.a → s2.a), or after the rename itself (a → b)
+        for (prev, want, actual, new) in [("s1.a", "s2.b", "s2.a", "s2.b"), ("a", "b", "b", "b")] {
+            let x = |entity: &str, name: &str| {
+                let mut b = match name.split_once('.') {
+                    Some((schema, table)) => TableDef::builder(entity, table).schema(schema),
+                    None => TableDef::builder(entity, name),
+                };
+                b = b.column("x", Int, true);
+                b.build().unwrap()
+            };
+            let prev = m(vec![x("A", prev)]);
+            let want = m(vec![x("B", want)]);
+            let actual = m(vec![x("A", actual)]);
+            let (r, c) = resolve(&prev, &want, &actual, &none());
+            assert!(r.unmanaged.is_empty(), "{r:?}");
+            assert!(
+                matches!(&c[..], [Conflict::AmbiguousTableRename { candidates, .. }] if candidates == &[q(new)])
+            );
+            let (r, c) = resolve(&prev, &want, &actual, &guessing());
+            assert!(c.is_empty() && r.unmanaged.is_empty(), "{r:?} {c:?}");
+            assert_eq!(r.inferred.len(), 1);
+        }
+    }
+
+    #[test]
+    fn an_answered_guess_is_not_asked_again() {
+        let prev = m(vec![t("A", "a", &[("x", Int)])]);
+        let want = m(vec![t("B", "b", &[("x", Int)])]);
+        let mut d = none();
+        d.table_renames.insert(q("a"), Some(q("b")));
+        let (r, c) = res(&prev, &want, &d);
+        assert!(
+            c.is_empty() && r.inferred.is_empty(),
+            "an answer isn't a guess"
+        );
+        assert_eq!(r.tables, [(q("a"), q("b"))]);
     }
 
     #[test]
@@ -1023,7 +1317,7 @@ mod tests {
                 "players",
                 &[("id", Int), ("name", Int)],
             )]),
-            &none(),
+            &guessing(),
         );
         assert!(c.is_empty(), "{c:?}");
         assert_eq!(r.tables, [(q("player"), q("players"))]);
@@ -1077,7 +1371,7 @@ mod tests {
     fn shared_columns_work_across_schemas() {
         let prev = m(vec![t("A", "a", &[("id", Int), ("born", Date)])]);
         let want = m(vec![in_schema("B", "s", "b")]);
-        let (r, c) = res(&prev, &want, &none());
+        let (r, c) = res(&prev, &want, &guessing());
         assert_eq!(r.moves, [(q("a"), q("s.a"))]);
         assert_eq!(r.tables, [(q("s.a"), q("s.b"))]);
         assert!(c.is_empty());

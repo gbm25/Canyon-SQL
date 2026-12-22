@@ -42,9 +42,7 @@ pub use conflict::{
 pub use decisions::Decisions;
 pub use diff::{Change, DiffOutput, KeyValue, Precheck, Risk, diff};
 pub use plan::{Plan, PlannedOp, PrecheckResults, finalize, phase};
-pub use rename::{
-    LegacyRow, Previous, RENAME_TABLE_MIN_SHARED, Renames, previous_from_database, resolve,
-};
+pub use rename::{Guess, LegacyRow, Previous, Renames, previous_from_database, resolve};
 pub use simulate::{apply_in_memory, apply_in_memory_for, satisfies};
 pub use validate::{mysql_row_bytes, validate};
 

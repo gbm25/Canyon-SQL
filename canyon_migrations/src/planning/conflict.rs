@@ -790,6 +790,14 @@ pub enum Info {
     Unmanaged {
         table: QualifiedName,
     },
+    /// `from` was renamed to `to` on a guess from `shared` of its `counted` columns
+    /// besides the key, without asking (`allow_inferred_renames`).
+    InferredRename {
+        from: QualifiedName,
+        to: QualifiedName,
+        shared: usize,
+        counted: usize,
+    },
 }
 
 impl fmt::Display for Info {
@@ -809,6 +817,15 @@ impl fmt::Display for Info {
             Self::Unmanaged { table } => write!(
                 f,
                 "info: table `{table}` has no entity anymore. Canyon left it as it is; drop it by hand if it's not needed."
+            ),
+            Self::InferredRename {
+                from,
+                to,
+                shared,
+                counted,
+            } => write!(
+                f,
+                "info: table `{from}` becomes `{to}`, a guess from the columns they share ({shared} of {counted} besides the key; `allow_inferred_renames = true`)."
             ),
         }
     }
@@ -1210,8 +1227,14 @@ mod tests {
             wanted: id("player_league_fkey"),
             used: id("player_league_2_fkey"),
         };
+        let guess = Info::InferredRename {
+            from: q("player"),
+            to: q("gamer"),
+            shared: 2,
+            counted: 3,
+        };
         insta::assert_snapshot!(format!(
-            "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}\n{name}",
+            "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}\n{name}\n{guess}",
             Info::Unmanaged { table: q("old_t") }
         ));
     }

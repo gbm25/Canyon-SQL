@@ -75,13 +75,10 @@ impl Scenario {
 
     /// The user's answer for the table `old`: `Some(new name)`, or `None` ("not a rename").
     fn answer_table(mut self, old: &str, new: Option<&str>) -> Self {
-        let (destructive, rows) = (
-            self.settings.allow_destructive,
-            self.settings.rebuild_confirm_rows,
-        );
+        let settings = self.settings;
         (self
             .decisions
-            .get_or_insert_with(|| Decisions::from_config(destructive, rows)))
+            .get_or_insert_with(|| Decisions::from_settings(&settings)))
         .table_renames
         .insert(q(old), new.map(q));
         self
@@ -598,6 +595,8 @@ scenario!(rename_table_by_table_name, || Scenario::new(
 )
 .rows("player", two_players()));
 
+// A guess from the columns besides the key: asked by default, applied with
+// `allow_inferred_renames`
 scenario!(rename_struct_same_columns, || Scenario::new(
     vec![player(id_name())],
     vec![table("Gamer", "gamer", id_name())],
@@ -605,7 +604,81 @@ scenario!(rename_struct_same_columns, || Scenario::new(
         db, "gamer", "name"
     )),
 )
+.rows("player", two_players())
+.settings(|s| s.allow_inferred_renames = true));
+
+scenario!(a_guessed_rename_is_asked, || Scenario::new(
+    vec![player(id_name())],
+    vec![table("Gamer", "gamer", id_name())],
+    conflicts(&["AmbiguousTableRename"]),
+)
 .rows("player", two_players()));
+
+scenario!(a_guessed_rename_answered, || Scenario::new(
+    vec![player(id_name())],
+    vec![table("Gamer", "gamer", id_name())],
+    applies_then(&["rename table player to gamer"], |db, _| kept_names(
+        db, "gamer", "name"
+    )),
+)
+.rows("player", two_players())
+.answer_table("player", Some("gamer")));
+
+// No primary key: `id` is the key, `name` is what the guess counts
+fn keyless(entity: &'static str, name: &'static str) -> TableDef {
+    table(entity, name, vec![col("id", INT), col("name", text(100))])
+}
+
+scenario!(a_keyless_table_guessed, || Scenario::new(
+    vec![keyless("Note", "note")],
+    vec![keyless("Memo", "memo")],
+    applies_then(&["rename table note to memo"], |db, _| kept_names(
+        db, "memo", "name"
+    )),
+)
+.rows("note", two_players())
+.settings(|s| s.allow_inferred_renames = true));
+
+scenario!(a_keyless_guess_is_asked, || Scenario::new(
+    vec![keyless("Note", "note")],
+    vec![keyless("Memo", "memo")],
+    conflicts(&["AmbiguousTableRename"]),
+)
+.rows("note", two_players()));
+
+// A keyless table with only `id`: nothing to count, never guessed
+scenario!(an_id_only_table_is_never_guessed, || Scenario::new(
+    vec![table("Tag", "tag", vec![col("id", INT)])],
+    vec![table("Label", "label", vec![col("id", INT)])],
+    applies_then(&["create table label"], |db, _| {
+        Box::pin(async move {
+            assert_eq!(count(db, "tag").await?, 2, "left alone");
+            assert_eq!(count(db, "label").await?, 0);
+            Ok(())
+        })
+    }),
+)
+.rows("tag", vec![vec![("id", i(1))], vec![("id", i(2))]])
+.settings(|s| s.allow_inferred_renames = true));
+
+// Only the key in common: a new table, the old one left alone
+scenario!(player_to_invoice_is_never_a_rename, || Scenario::new(
+    vec![player(id_name())],
+    vec![table(
+        "app::Invoice",
+        "invoice",
+        vec![
+            col("id", INT).pk(),
+            col("amount", INT).null(),
+            col("note", text(200)).null()
+        ],
+    )],
+    applies_then(&["create table invoice"], |db, _| kept_names(
+        db, "player", "name"
+    )),
+)
+.rows("player", two_players())
+.settings(|s| s.allow_inferred_renames = true));
 
 scenario!(rename_struct_and_add_column, || Scenario::new(
     vec![player(id_name())],
@@ -622,7 +695,8 @@ scenario!(rename_struct_and_add_column, || Scenario::new(
         |db, _| kept_names(db, "gamer", "name")
     ),
 )
-.rows("player", two_players()));
+.rows("player", two_players())
+.settings(|s| s.allow_inferred_renames = true));
 
 scenario!(rename_column, || Scenario::new(
     vec![player(id_name())],
@@ -816,6 +890,129 @@ scenario!(lost_struct_answered_not_a_rename, || Scenario::new(
 )
 .rows("player", two_players())
 .answer_table("player", None));
+
+// `wide_player` has 4 columns besides the key, `gamer` 1 of them: 25 % rounds up to 1 (a
+// guess), 26 % to 2 (not a guess; the lost-struct guard asks)
+scenario!(threshold_just_reached, || Scenario::new(
+    vec![wide_player()],
+    vec![gamer()],
+    applies_then(
+        &[
+            "rename table player to gamer",
+            "drop column gamer.a",
+            "drop column gamer.b",
+            "drop column gamer.c"
+        ],
+        |db, _| kept_names(db, "gamer", "name")
+    ),
+)
+.rows("player", two_players())
+.settings(|s| {
+    s.allow_destructive = true;
+    s.allow_inferred_renames = true;
+    s.inferred_rename_threshold = 25;
+}));
+
+scenario!(threshold_just_missed, || Scenario::new(
+    vec![wide_player()],
+    vec![gamer()],
+    conflicts(&["AmbiguousTableRename"]),
+)
+.rows("player", two_players())
+.settings(|s| {
+    s.allow_destructive = true;
+    s.allow_inferred_renames = true;
+    s.inferred_rename_threshold = 26;
+}));
+
+// Two programs with their own entities on one database: B no longer takes A's table on
+// every start, and A doesn't take it back
+pub(crate) async fn two_programs_keep_their_tables(datasource: &str) -> CanyonResult<()> {
+    TestDb::with(datasource, "two_programs", async |db| {
+        let s = settings(5);
+        let a = [player(id_name())];
+        let b_same = [table("app::Invoice", "invoice", id_name())];
+        let b = [table(
+            "app::Invoice",
+            "invoice",
+            vec![
+                col("id", INT).pk(),
+                col("amount", INT).null(),
+                col("note", text(200)).null(),
+            ],
+        )];
+        run(db, &s, &a, None).await?;
+        for values in two_players() {
+            insert(db, "player", &values).await?;
+        }
+        // B with the same columns besides the key: a guess, so it stops
+        let (outcome, _) = planned(db, &s, &b_same, None).await?;
+        assert_eq!(outcome, Err(vec!["AmbiguousTableRename".to_owned()]));
+        // B with its own columns gets its own table
+        let (outcome, _) = planned(db, &s, &b, None).await?;
+        assert_eq!(outcome, Ok(vec!["create table invoice".to_owned()]));
+        run(db, &s, &b, None).await?;
+        // then each start of either has nothing to do
+        for _ in 0..2 {
+            for program in [&a[..], &b[..]] {
+                let (outcome, _) = planned(db, &s, program, None).await?;
+                assert_eq!(outcome, Ok(Vec::new()), "{program:?}");
+                run(db, &s, program, None).await?;
+            }
+        }
+        kept_names(db, "player", "name").await?;
+        assert_eq!(count(db, "invoice").await?, 0);
+        Ok(())
+    })
+    .await
+}
+per_backend!(
+    two_programs_keep_their_tables,
+    super::two_programs_keep_their_tables
+);
+
+// The same with tables that share `name`: B's first start asks once; after "not a
+// rename" each program finds the other's table in the database and asks nothing
+pub(crate) async fn two_programs_sharing_a_column_keep_their_tables(
+    datasource: &str,
+) -> CanyonResult<()> {
+    TestDb::with(datasource, "two_programs_shared", async |db| {
+        let s = settings(5);
+        let a = [player(id_name())];
+        let b = [table("app::Invoice", "invoice", id_name())];
+        run(db, &s, &a, None).await?;
+        for values in two_players() {
+            insert(db, "player", &values).await?;
+        }
+        let (outcome, _) = planned(db, &s, &b, None).await?;
+        assert_eq!(outcome, Err(vec!["AmbiguousTableRename".to_owned()]));
+        let mut not_a_rename = Decisions::from_settings(&s);
+        not_a_rename.table_renames.insert(q("player"), None);
+        run(db, &s, &b, Some(&not_a_rename)).await?;
+        for _ in 0..2 {
+            for program in [&a[..], &b[..]] {
+                let (outcome, _) = planned(db, &s, program, None).await?;
+                assert_eq!(outcome, Ok(Vec::new()), "{program:?}");
+                run(db, &s, program, None).await?;
+            }
+        }
+        // with guesses on as well
+        let mut guessing = s;
+        guessing.allow_inferred_renames = true;
+        for program in [&a[..], &b[..]] {
+            let (outcome, _) = planned(db, &guessing, program, None).await?;
+            assert_eq!(outcome, Ok(Vec::new()), "{program:?}");
+        }
+        kept_names(db, "player", "name").await?;
+        assert_eq!(count(db, "invoice").await?, 0);
+        Ok(())
+    })
+    .await
+}
+per_backend!(
+    two_programs_sharing_a_column_keep_their_tables,
+    super::two_programs_sharing_a_column_keep_their_tables
+);
 
 // Removing an entity and adding one that shares no column with it besides the key just works
 scenario!(lost_struct_and_an_unrelated_table_just_works, || {

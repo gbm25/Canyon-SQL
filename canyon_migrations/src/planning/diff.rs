@@ -252,6 +252,15 @@ pub fn diff(
     out.changes.append(&mut found.changes);
     out.infos = found.infos;
     out.warnings = found.warnings;
+    // Only the guesses this diff renamed
+    for guess in (renames.inferred.iter()).filter(|g| out.old_names.contains_key(&g.to)) {
+        out.infos.push(Info::InferredRename {
+            from: guess.from.clone(),
+            to: guess.to.clone(),
+            shared: guess.shared,
+            counted: guess.counted,
+        });
+    }
     for name in &renames.unmanaged {
         out.infos.push(Info::Unmanaged {
             table: name.clone(),
@@ -2378,6 +2387,29 @@ mod tests {
         let out = renamed(&m, &m, &renames);
         assert!(out.changes.is_empty());
         assert_eq!(out.infos, [Info::Unmanaged { table: q("old") }]);
+    }
+
+    #[test]
+    fn only_an_applied_guess_is_reported() {
+        let guess = crate::planning::rename::Guess {
+            from: q("a"),
+            to: q("t"),
+            shared: 1,
+            counted: 1,
+        };
+        let renames = Renames {
+            tables: vec![(q("a"), q("t"))],
+            inferred: vec![guess],
+            ..Renames::default()
+        };
+        let mut a = table(&[("x", Int, true)]);
+        a.name = q("a");
+        let t = model(table(&[("x", Int, true)]));
+        let out = renamed(&t, &model(a), &renames);
+        assert!(matches!(&out.infos[..], [Info::InferredRename { from, .. }] if from == &q("a")));
+        // `a` isn't in the database: `t` is created, nothing is renamed or said
+        let out = renamed(&t, &models(vec![]), &renames);
+        assert!(out.infos.is_empty(), "{:?}", out.infos);
     }
 
     #[test]

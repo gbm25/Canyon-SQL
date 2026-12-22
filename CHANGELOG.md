@@ -15,10 +15,10 @@ Year format is defined as: `YYYY-m-d`
 - `#[canyon_column(unique)]`: migrations create a UNIQUE constraint on that column, and drop it when the attribute goes ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/what_canyon_manages.md#unique-constraints))
 - `ColumnType` and `SqlType` in `canyon_sql::core`: the column type each Rust field type maps to
 - `QueryParameter` for `Option<i16>` and `Option<bool>`
-- `migrations` table in `canyon.toml` for a datasource, with `enabled`, `at_startup`, `allow_destructive`, `rebuild_confirm_rows` and `lock_timeout_secs`. `migrations = 'enabled'` keeps working ([book](https://github.com/gbm25/canyon-book/blob/main/src/getting_started/the_configuration_file.md#migrations))
+- `migrations` table in `canyon.toml` for a datasource, with `enabled`, `at_startup`, `allow_destructive`, `allow_inferred_renames`, `inferred_rename_threshold`, `rebuild_confirm_rows` and `lock_timeout_secs`. `migrations = 'enabled'` keeps working ([book](https://github.com/gbm25/canyon-book/blob/main/src/getting_started/the_configuration_file.md#migrations))
 - `canyon_migration_history` table: one row per migration statement ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/safety.md#canyon_migration_history))
 - Migrations on MySQL
-- Table and column renames without annotations ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/limitations.md#how-canyon-finds-a-renamed-table))
+- Table and column renames without annotations. A table rename Canyon only guesses from shared columns is asked first, unless `allow_inferred_renames = true` ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/limitations.md#guessed-renames))
 - Migrations handle entities with `schema = "…"`: the schema is created if missing, and changing it moves the table
 - Migrations drop and add back the foreign keys from other schemas or from tables that aren't entities when they change the table those keys point at ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/what_canyon_manages.md#what-canyon-leaves-alone))
 - On MySQL the migrations read `information_schema.INNODB_FOREIGN` to find the foreign keys the login can't see ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/what_canyon_manages.md#what-canyon-leaves-alone))
