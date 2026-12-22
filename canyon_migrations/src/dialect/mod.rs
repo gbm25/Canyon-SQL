@@ -33,6 +33,16 @@ pub trait DdlDialect: SqlDialect + Sized {
     /// DDL can run inside the plan's transaction (MySQL commits it implicitly).
     const TRANSACTIONAL_DDL: bool;
 
+    /// Moving a table to another schema drops the grants on it (SQL Server `TRANSFER`).
+    const MOVE_DROPS_GRANTS: bool = false;
+
+    /// Renaming a table drops the grants on it (MySQL `RENAME TABLE`).
+    const RENAME_DROPS_GRANTS: bool = false;
+
+    /// The grants a rename or a move drops stay on the old name, and any table with that
+    /// name gets them, also one renamed to it in the same run (MySQL).
+    const GRANTS_STAY_ON_OLD_NAME: bool = false;
+
     /// A text column in a key needs a `length`.
     const TEXT_KEY_NEEDS_LENGTH: bool = false;
 

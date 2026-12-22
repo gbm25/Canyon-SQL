@@ -17,7 +17,7 @@ use canyon_migrations::runner::{ApplyOptions, prepare_one};
 use canyon_sql::CanyonResult;
 use canyon_sql::connection::{DatabaseConnector, DatabaseType, DbConnection};
 use canyon_sql::core::SqlType;
-use canyon_sql::migrations::{DbIdentity, MigrationError, Target, run_models_with};
+use canyon_sql::migrations::{DbIdentity, MigrationError, Report, Target, run_models_with};
 
 const INT: SqlType = SqlType::Int;
 const BIG: SqlType = SqlType::BigInt;
@@ -183,9 +183,16 @@ pub(super) async fn run_on(
     desired: &[TableDef],
     d: &Decisions,
 ) -> Result<(), MigrationError> {
-    run_models_with(&target(conn, d), desired, Some(d), &ApplyOptions::default())
-        .await
-        .map(|_| ())
+    report_on(conn, desired, d).await.map(|_| ())
+}
+
+/// [`run_on`], with the run's report.
+pub(super) async fn report_on(
+    conn: &DatabaseConnector,
+    desired: &[TableDef],
+    d: &Decisions,
+) -> Result<Report, MigrationError> {
+    run_models_with(&target(conn, d), desired, Some(d), &ApplyOptions::default()).await
 }
 
 /// [`run_on`], failing on purpose once `fail_after` statements ran.

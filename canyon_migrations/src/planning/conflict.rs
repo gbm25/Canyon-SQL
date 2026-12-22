@@ -807,6 +807,14 @@ pub enum Warning {
         tables: Vec<QualifiedName>,
         no_view: bool,
     },
+    /// The plan moves (SQL Server, MySQL) or renames (MySQL) the table `from` to `to`,
+    /// and the database drops its grants when it does. With `left_on_old_name` (MySQL)
+    /// they stay on `from`.
+    GrantsDontFollow {
+        from: QualifiedName,
+        to: QualifiedName,
+        left_on_old_name: bool,
+    },
 }
 
 impl fmt::Display for Warning {
@@ -840,6 +848,18 @@ impl fmt::Display for Warning {
                     )
                 }
             }
+            Self::GrantsDontFollow {
+                from,
+                to,
+                left_on_old_name: true,
+            } => write!(
+                f,
+                "warning: `{from}` becomes `{to}` and MySQL leaves its grants on `{from}`. Revoke them on `{from}` and grant them again on `{to}` after the run: any table named `{from}`, in this run or later, gets them."
+            ),
+            Self::GrantsDontFollow { from, to, .. } => write!(
+                f,
+                "warning: `{from}` becomes `{to}` and the database drops every permission on it, DENY too. Grant and deny them again on `{to}` after the run."
+            ),
         }
     }
 }
@@ -1133,8 +1153,14 @@ mod tests {
             tables: vec![q("t0")],
             no_view: true,
         };
+        let grants = |left_on_old_name| Warning::GrantsDontFollow {
+            from: q("player"),
+            to: q("league.player"),
+            left_on_old_name,
+        };
+        let (dropped, left) = (grants(false), grants(true));
         insta::assert_snapshot!(format!(
-            "{i}\n{w}\n{}\n{unchecked}\n{no_view}",
+            "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}",
             Info::Unmanaged { table: q("old_t") }
         ));
     }

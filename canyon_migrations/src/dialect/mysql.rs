@@ -22,6 +22,9 @@ const LOCK_NAME: &str = "CONCAT('canyon_', LEFT(SHA2(DATABASE(), 256), 40))";
 impl DdlDialect for MySql {
     const NAME: &'static str = "MySQL";
     const TRANSACTIONAL_DDL: bool = false;
+    const MOVE_DROPS_GRANTS: bool = true;
+    const RENAME_DROPS_GRANTS: bool = true;
+    const GRANTS_STAY_ON_OLD_NAME: bool = true;
     const TEXT_KEY_NEEDS_LENGTH: bool = true;
     const MAX_KEY_LENGTH: Option<u32> = Some(768);
     const MAX_LENGTH: u32 = 16_383;

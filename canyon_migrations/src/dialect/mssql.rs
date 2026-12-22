@@ -23,6 +23,7 @@ const LOCK_NAME: &str = "canyon_migrations";
 impl DdlDialect for MsSql {
     const NAME: &'static str = "SQL Server";
     const TRANSACTIONAL_DDL: bool = true;
+    const MOVE_DROPS_GRANTS: bool = true;
     const TEXT_KEY_NEEDS_LENGTH: bool = true;
     const MAX_KEY_LENGTH: Option<u32> = Some(450);
     const MAX_LENGTH: u32 = 4000;

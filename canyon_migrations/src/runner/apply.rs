@@ -43,6 +43,13 @@ impl Staged {
     /// one stay, with their history rows, and the next run continues from there. The
     /// foreign keys the run dropped to make a change are added back first (best effort,
     /// each with a history row); the error says which came back and which didn't.
+    ///
+    /// # MySQL: a run that stops halfway
+    /// Adding the keys back needs the run to see the failure. If the run stops instead
+    /// (an error Canyon can't handle, a lost connection, the caller drops the future, the
+    /// process is killed), what ran stays and the keys it dropped stay dropped. The next
+    /// run adds back the keys of the entities' tables; a key on a table without an entity
+    /// is lost. MySQL can't undo DDL, so Canyon can't recover from it.
     pub async fn apply<D: DdlDialect>(
         self,
         run_id: &str,

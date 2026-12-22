@@ -601,7 +601,10 @@ pub async fn plan_models(
 /// # Errors
 /// [`MigrationError::Conflicts`] with every datasource's conflicts, and then nothing
 /// was written anywhere. Any other error stops the run; datasources applied before it
-/// stay applied ([`MigrationError::PartlyApplied`]).
+/// stay applied ([`MigrationError::PartlyApplied`]). On MySQL a run that stops before it
+/// can handle the failure (an error Canyon can't handle, a lost connection, a dropped
+/// future, a killed process) can't be recovered: see
+/// [`Staged::apply`](crate::runner::Staged::apply).
 pub async fn run_models(
     targets: &[Target<'_>],
     desired: &[TableDef],

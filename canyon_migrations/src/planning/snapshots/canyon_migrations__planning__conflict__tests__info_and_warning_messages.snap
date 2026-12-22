@@ -1,9 +1,11 @@
 ---
 source: canyon_migrations/src/planning/conflict.rs
-expression: "format!(\"{i}\\n{w}\\n{}\\n{unchecked}\\n{no_view}\", Info::Unmanaged\n{ table: q(\"old_t\") })"
+expression: "format!(\"{i}\\n{w}\\n{}\\n{unchecked}\\n{no_view}\\n{dropped}\\n{left}\",\nInfo::Unmanaged { table: q(\"old_t\") })"
 ---
 info: t.c is text, the field needs text(10). It works; run the app with `--canyon-interactive` to tighten it.
 warning: t.c is text(100), smaller than text for the field. Values that don't fit will fail on insert.
 info: table `old_t` has no entity anymore. Canyon left it as it is; drop it by hand if it's not needed.
 warning: Canyon couldn't check `t0`, `reports.daily` for hidden foreign keys: it needs the `PROCESS` privilege. If one blocks a change, the run fails halfway. Grant this login `SELECT` on the tables that have those keys, or run the migrations with another login that has `PROCESS`.
 warning: Canyon couldn't check `t0` for hidden foreign keys: this server has no `information_schema.INNODB_FOREIGN`. If one blocks a change, the run fails halfway. Grant this login `SELECT` on the tables that have those keys.
+warning: `player` becomes `league.player` and the database drops every permission on it, DENY too. Grant and deny them again on `league.player` after the run.
+warning: `player` becomes `league.player` and MySQL leaves its grants on `player`. Revoke them on `player` and grant them again on `league.player` after the run: any table named `player`, in this run or later, gets them.

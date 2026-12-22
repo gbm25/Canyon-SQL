@@ -3,6 +3,9 @@
 //! planned again once it's gone: the run adds them all back before it returns the error,
 //! also the ones the plan drops for good (the run didn't finish, so the database stays as
 //! close to how it was as it can).
+//!
+//! This only works when the run sees the failure. A run that stops before that is a
+//! MySQL limitation: see [`Staged::apply`](super::Staged::apply).
 
 use crate::dialect::fk_name;
 use crate::model::{ForeignKey, QualifiedName, SchemaModel, same_columns};

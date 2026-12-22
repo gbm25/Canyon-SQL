@@ -11,7 +11,7 @@ use super::runner::{id, q};
 use super::uniques::run_failing_on;
 use super::uniques::{
     Backend, T0, applies_on, backend, canyon_rows, decisions, exec, other_schema, owned, plan_on,
-    refused, refuses_on, run_on, shown, t0,
+    refused, refuses_on, report_on, run_on, shown, t0,
 };
 use crate::support::test_db::{
     TestDb, db_name, is_mysql_test_user, is_safe_name, now_secs, random_suffix,
@@ -19,9 +19,11 @@ use crate::support::test_db::{
 use crate::support::{db_test, db_test_on};
 #[cfg(feature = "mysql")]
 use canyon_migrations::error::{KeyPlan, Restore};
-use canyon_migrations::planning::{Conflict, NotRestorable};
+use canyon_migrations::model::TableDef;
+use canyon_migrations::planning::{Conflict, NotRestorable, Warning};
 use canyon_sql::CanyonResult;
 use canyon_sql::connection::{DatabaseConnector, DbConnection};
+use canyon_sql::core::SqlType;
 use canyon_sql::migrations::MigrationError;
 use std::error::Error;
 use std::panic::AssertUnwindSafe;
@@ -92,16 +94,7 @@ impl Grants {
                     ),
                     format!("GRANT CREATE TABLE TO [{user}]"),
                 ],
-                vec![
-                    format!("DROP USER [{user}]"),
-                    format!(
-                        "DECLARE @k nvarchar(max) = N''; \
-                         SELECT @k = @k + N'BEGIN TRY KILL ' + CAST(session_id AS nvarchar(10)) \
-                         + N' END TRY BEGIN CATCH IF ERROR_NUMBER() <> 6106 THROW; END CATCH;' \
-                         FROM sys.dm_exec_sessions WHERE login_name = N'{user}'; EXEC (@k)"
-                    ),
-                    format!("DROP LOGIN [{user}]"),
-                ],
+                mssql_teardown(&user),
             ),
             Backend::Mysql => (
                 vec![
@@ -203,6 +196,46 @@ impl Grants {
         }
     }
 
+    /// A login with `SELECT` on `player` only (PostgreSQL: and `USAGE` on `s1`, the
+    /// schema the table moves to, so only the table's own grant decides).
+    fn select_on_player(db: &TestDb, s1: &str) -> Self {
+        let user = principal(db, "login");
+        let p = PASSWORD;
+        let (setup, teardown) = match backend(db) {
+            Backend::Pg => (
+                vec![
+                    format!("CREATE ROLE \"{user}\" LOGIN PASSWORD '{p}'"),
+                    format!("GRANT SELECT ON player TO \"{user}\""),
+                    format!("GRANT USAGE ON SCHEMA {s1} TO \"{user}\""),
+                ],
+                vec![
+                    format!("DROP OWNED BY \"{user}\""),
+                    format!("DROP ROLE \"{user}\""),
+                ],
+            ),
+            Backend::Mssql => (
+                vec![
+                    format!("CREATE LOGIN [{user}] WITH PASSWORD = '{p}', CHECK_POLICY = OFF"),
+                    format!("CREATE USER [{user}] FOR LOGIN [{user}]"),
+                    format!("GRANT SELECT ON player TO [{user}]"),
+                ],
+                mssql_teardown(&user),
+            ),
+            Backend::Mysql => (
+                vec![
+                    format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{p}'"),
+                    format!("GRANT SELECT ON `{}`.player TO '{user}'@'%'", db.name()),
+                ],
+                vec![format!("DROP USER '{user}'@'%'")],
+            ),
+        };
+        Self {
+            user,
+            setup,
+            teardown,
+        }
+    }
+
     /// Adds a statement to the setup, after the others.
     #[cfg(feature = "mysql")]
     fn and(mut self, sql: impl FnOnce(&str) -> String) -> Self {
@@ -210,6 +243,20 @@ impl Grants {
         self.setup.push(sql);
         self
     }
+}
+
+/// Drops a SQL Server user and its login, ending the login's sessions first.
+fn mssql_teardown(user: &str) -> Vec<String> {
+    vec![
+        format!("DROP USER [{user}]"),
+        format!(
+            "DECLARE @k nvarchar(max) = N''; \
+             SELECT @k = @k + N'BEGIN TRY KILL ' + CAST(session_id AS nvarchar(10)) \
+             + N' END TRY BEGIN CATCH IF ERROR_NUMBER() <> 6106 THROW; END CATCH;' \
+             FROM sys.dm_exec_sessions WHERE login_name = N'{user}'; EXEC (@k)"
+        ),
+        format!("DROP LOGIN [{user}]"),
+    ]
 }
 
 /// Makes the login `grants` describes, runs `body` connected to the test's database as
@@ -1090,3 +1137,87 @@ db_test_on!(
         Ok(())
     }
 );
+
+// ---- grants on a renamed or moved table (#128)
+
+/// The login can still read `table`.
+async fn reads(conn: &DatabaseConnector, table: &str) -> bool {
+    conn.execute(&format!("SELECT COUNT(*) FROM {table}"), &[])
+        .await
+        .is_ok()
+}
+
+// PostgreSQL keeps the grants through both. SQL Server keeps them through `sp_rename`
+// and drops them on `ALTER SCHEMA … TRANSFER`. MySQL's `RENAME TABLE` leaves them on the
+// old name, both times. The plan warns exactly where they go
+db_test!(grants_after_a_rename_or_a_move, async |db| {
+    let s1 = db.schema("s1");
+    let (create_schema, _) = other_schema(db, &s1);
+    let player = |schema: Option<&str>, name: &str| {
+        let b = TableDef::builder("Player", name);
+        let b = match schema {
+            Some(s) => b.schema(s),
+            None => b,
+        };
+        b.column("id", SqlType::Int, false)
+            .primary_key(None)
+            .build()
+            .unwrap()
+    };
+    let d = decisions(false);
+    run_on(db.conn(), &[player(None, "player")], &d).await?;
+    exec(db, &[&create_schema]).await?;
+    let mysql = backend(db) == Backend::Mysql;
+    let grants_lost = |from: &str, to: &str| {
+        vec![Warning::GrantsDontFollow {
+            from: q(from),
+            to: q(to),
+            left_on_old_name: mysql,
+        }]
+    };
+    let grants = Grants::select_on_player(db, &s1);
+    #[cfg(feature = "mysql")]
+    let user = grants.user.clone();
+    as_login(db, &grants, async |conn| {
+        assert!(reads(conn, "player").await, "the login reads it");
+
+        let report = report_on(db.conn(), &[player(None, "players")], &d).await?;
+        let warnings = &report.datasources[0].warnings;
+        assert_eq!(reads(conn, "players").await, !mysql, "after the rename");
+        let want = if mysql {
+            grants_lost("player", "players")
+        } else {
+            vec![]
+        };
+        assert_eq!(warnings, &want, "rename");
+        #[cfg(feature = "mysql")]
+        if mysql {
+            let sql = format!(
+                "SELECT Table_name FROM mysql.tables_priv WHERE User = '{user}' AND Db = '{}'",
+                db.name()
+            );
+            let left = texts(db, &sql).await?;
+            assert_eq!(left, [Some("player".to_owned())], "left on the old name");
+            // So the move has a grant to lose
+            let again = format!("GRANT SELECT ON `{}`.players TO '{user}'@'%'", db.name());
+            exec(db, &[&again]).await?;
+            assert!(reads(conn, "players").await, "granted again");
+        }
+
+        let moved = format!("{s1}.players");
+        let report = report_on(db.conn(), &[player(Some(&s1), "players")], &d).await?;
+        let warnings = &report.datasources[0].warnings;
+        match backend(db) {
+            Backend::Pg => {
+                assert!(reads(conn, &moved).await, "after the move");
+                assert_eq!(warnings, &[], "move");
+            }
+            Backend::Mssql | Backend::Mysql => {
+                assert!(!reads(conn, &moved).await, "after the move");
+                assert_eq!(warnings, &grants_lost("players", &moved), "move");
+            }
+        }
+        Ok(())
+    })
+    .await
+});

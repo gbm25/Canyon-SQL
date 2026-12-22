@@ -97,7 +97,7 @@ pub fn finalize<D: DdlDialect>(
     let DiffOutput {
         changes,
         infos,
-        warnings,
+        mut warnings,
         after_renames,
         actual,
         old_names,
@@ -156,6 +156,7 @@ pub fn finalize<D: DdlDialect>(
         return Err(conflicts);
     }
     ops.sort_by(|(a, _), (b, _)| order(a).cmp(&order(b)));
+    warnings.extend(grants_dropped::<D>(&ops));
     // Every op has to be valid when it runs
     let plan: Vec<Op> = ops.iter().map(|(op, _)| op.clone()).collect();
     if let Err(detail) = apply_in_memory(&actual, &plan) {
@@ -174,6 +175,44 @@ pub fn finalize<D: DdlDialect>(
         infos,
         warnings,
     })
+}
+
+/// One warning per table a move (SQL Server, MySQL) or a rename (MySQL) takes the grants
+/// from, named as before the run and after it: a move and a rename of one table are two ops.
+fn grants_dropped<D: DdlDialect>(ops: &[(Op, Risk)]) -> Vec<Warning> {
+    // (name before the run, name so far); in phase 2 a name is held by one table at a time
+    let mut lost: Vec<(QualifiedName, QualifiedName)> = Vec::new();
+    for (op, _) in ops {
+        let (from, to, drops) = match op {
+            Op::RenameTable { from, to } => {
+                let to = QualifiedName {
+                    schema: from.schema.clone(),
+                    name: to.clone(),
+                };
+                (from, to, D::RENAME_DROPS_GRANTS)
+            }
+            Op::MoveTable { from, to_schema } => {
+                let to = QualifiedName {
+                    schema: to_schema.clone(),
+                    name: from.name.clone(),
+                };
+                (from, to, D::MOVE_DROPS_GRANTS)
+            }
+            _ => continue,
+        };
+        match lost.iter_mut().find(|(_, now)| now == from) {
+            Some((_, now)) => *now = to,
+            None if drops => lost.push((from.clone(), to)),
+            None => {}
+        }
+    }
+    lost.into_iter()
+        .map(|(from, to)| Warning::GrantsDontFollow {
+            from,
+            to,
+            left_on_old_name: D::GRANTS_STAY_ON_OLD_NAME,
+        })
+        .collect()
 }
 
 /// Step 1: each change and its precheck results become ops or conflicts.
@@ -4019,5 +4058,70 @@ mod tests {
         ] {
             assert_eq!(err.unwrap_err(), std::slice::from_ref(&conflict));
         }
+    }
+
+    #[test]
+    fn moves_and_renames_warn_where_the_database_drops_the_grants() {
+        let table = |name: &str| {
+            let mut t = plain("t", &[("id", Int, false)]);
+            t.name = q(name);
+            t
+        };
+        let have = models(vec![introspected(table("player"))]);
+        let warnings = |want: &str, renames: Renames, dialect: &str| {
+            let out = diff_of(&models(vec![table(want)]), &have, &renames);
+            let (found, d) = (PrecheckResults::default(), Decisions::default());
+            let plan = match dialect {
+                "pg" => finalize::<PgDialect>(out, &found, &d, Vec::new()),
+                "mssql" => finalize::<MsSql>(out, &found, &d, Vec::new()),
+                _ => finalize::<MySql>(out, &found, &d, Vec::new()),
+            };
+            plan.unwrap_or_else(|c| panic!("{c:?}")).warnings
+        };
+        let renamed = || Renames {
+            tables: vec![(q("player"), q("players"))],
+            ..Renames::default()
+        };
+        let moved = || Renames {
+            moves: vec![(q("player"), q("stats.player"))],
+            ..Renames::default()
+        };
+        let both = || Renames {
+            moves: vec![(q("player"), q("stats.player"))],
+            tables: vec![(q("stats.player"), q("stats.players"))],
+            ..Renames::default()
+        };
+        let grants = |to: &str, left_on_old_name| {
+            vec![Warning::GrantsDontFollow {
+                from: q("player"),
+                to: q(to),
+                left_on_old_name,
+            }]
+        };
+        // PostgreSQL keeps them both ways, SQL Server keeps them on `sp_rename`
+        assert_eq!(warnings("players", renamed(), "pg"), []);
+        assert_eq!(warnings("stats.player", moved(), "pg"), []);
+        assert_eq!(warnings("stats.players", both(), "pg"), []);
+        assert_eq!(warnings("players", renamed(), "mssql"), []);
+        let mssql = |to| grants(to, false);
+        assert_eq!(
+            warnings("stats.player", moved(), "mssql"),
+            mssql("stats.player")
+        );
+        assert_eq!(
+            warnings("stats.players", both(), "mssql"),
+            mssql("stats.players")
+        );
+        // MySQL leaves them on the old name; a move and a rename is one warning
+        let mysql = |to| grants(to, true);
+        assert_eq!(warnings("players", renamed(), "mysql"), mysql("players"));
+        assert_eq!(
+            warnings("stats.player", moved(), "mysql"),
+            mysql("stats.player")
+        );
+        assert_eq!(
+            warnings("stats.players", both(), "mysql"),
+            mysql("stats.players")
+        );
     }
 }
