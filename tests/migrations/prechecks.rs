@@ -460,3 +460,37 @@ fn mysql_locks_are_per_database() {
     })
     .await?;
 }
+
+// A 0 that AUTO_INCREMENT would renumber; not with NO_AUTO_VALUE_ON_ZERO, where MySQL
+// keeps it
+#[cfg(feature = "mysql")]
+pub(crate) async fn mysql_zero_in_key_reads_the_sql_mode(datasource: &str) -> CanyonResult<()> {
+    TestDb::with(datasource, "zero_in_key", async |db| {
+        for ddl in ["CREATE TABLE z (id INT)", "INSERT INTO z VALUES (5)"] {
+            db.conn().execute(ddl, &[]).await?;
+        }
+        let schema = read(db, &[]).await.default_schema;
+        let zero = Precheck::ZeroInKey {
+            table: q("z"),
+            column: id("id"),
+        };
+        let st = precheck_for(db.db_type(), &zero, &schema);
+        // One session: the sql_mode is the session's
+        let session = db.conn().acquire().await?;
+        assert_eq!(number(&session, &st).await?, 0, "no 0");
+        session.execute("INSERT INTO z VALUES (0)", &[]).await?;
+        assert_eq!(number(&session, &st).await?, 1, "a 0");
+        let keep = "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_AUTO_VALUE_ON_ZERO')";
+        session.execute(keep, &[]).await?;
+        assert_eq!(number(&session, &st).await?, 0, "kept by the sql_mode");
+        session.release().await
+    })
+    .await
+}
+#[cfg(feature = "mysql")]
+mod mysql_zero_in_key_reads_the_sql_mode {
+    #[canyon_sql::macros::canyon_tokio_test]
+    fn mysql() {
+        super::mysql_zero_in_key_reads_the_sql_mode(crate::constants::MYSQL_DS).await?;
+    }
+}

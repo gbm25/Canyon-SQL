@@ -11,13 +11,17 @@ use crate::support::{db_test, db_test_on};
 use canyon_migrations::introspect::Catalog;
 use canyon_migrations::model::{Generated, TableDef, TableDefBuilder};
 use canyon_migrations::op::Param;
-use canyon_migrations::planning::{Conflict, Decisions, ModelIssue, NotRestorable, ShownType};
+use canyon_migrations::planning::{
+    Conflict, Decisions, ModelIssue, NotRestorable, ShownType, Warning,
+};
 use canyon_migrations::report::RenderedOp;
 use canyon_migrations::runner::{ApplyOptions, prepare_one};
 use canyon_sql::CanyonResult;
 use canyon_sql::connection::{DatabaseConnector, DatabaseType, DbConnection};
 use canyon_sql::core::SqlType;
-use canyon_sql::migrations::{DbIdentity, MigrationError, Report, Target, run_models_with};
+use canyon_sql::migrations::{
+    DbIdentity, MigrationError, Report, Target, plan_models, run_models_with,
+};
 
 const INT: SqlType = SqlType::Int;
 const BIG: SqlType = SqlType::BigInt;
@@ -161,6 +165,28 @@ pub(super) async fn plan_on(
             })
             .collect()
     }))
+}
+
+/// The plan's warnings.
+async fn plan_warnings(
+    db: &TestDb,
+    desired: &[TableDef],
+    d: &Decisions,
+) -> CanyonResult<Vec<Warning>> {
+    let plan = plan_models(&target(db.conn(), d), desired).await?;
+    Ok(plan.datasources[0].warnings.clone())
+}
+
+/// The names of the foreign keys of `table`.
+async fn fk_names(db: &TestDb, table: &str) -> Vec<String> {
+    let model = read(db, &[]).await.model;
+    (model
+        .table(&q(table))
+        .expect("the table")
+        .foreign_keys
+        .iter())
+    .filter_map(|fk| fk.name.as_ref().map(ToString::to_string))
+    .collect()
 }
 
 /// `"<phase> <description>"` of each op.
@@ -1130,17 +1156,6 @@ db_test_on!(
         };
         let d = decisions(false);
         refuses(db, &[p(false), r("s")], &d, &[not_key("r", "pv", "p")]).await?;
-        // The prefix unique has Canyon's name: a declared `unique` on `s` can't take it
-        refuses(
-            db,
-            &[p(true)],
-            &d,
-            &[Conflict::UniqueNameTaken {
-                table: q("p"),
-                name: id("p_s_ukey"),
-            }],
-        )
-        .await?;
         // The plain unique index is a target
         applies(
             db,
@@ -1149,6 +1164,18 @@ db_test_on!(
             &["3 create table r", "11 add foreign key r (pv) to p"],
         )
         .await?;
+        // The prefix unique has Canyon's name: a declared `unique` on `s` takes the next
+        applies(
+            db,
+            &[p(true), r("code")],
+            &d,
+            &["8 add unique constraint to p (s)"],
+        )
+        .await?;
+        assert_eq!(
+            uniques(db, "p").await,
+            [uq("p_code_idx", &["code"]), uq("p_s_2_ukey", &["s"])]
+        );
         Ok(())
     }
 );
@@ -1179,17 +1206,17 @@ db_test_on!(
             .unwrap();
         let d = decisions(false);
         refuses(db, &[d3, e3], &d, &[not_key("e3", "code", "d3")]).await?;
-        // Declared now: the name Canyon would give is the deferrable one's
-        refuses(
+        // Declared now: the name Canyon would give is the deferrable one's, so it takes
+        // the next
+        applies(
             db,
             &[details_code("D3", "d3", true)],
             &d,
-            &[Conflict::UniqueNameTaken {
-                table: q("d3"),
-                name: id("d3_code_ukey"),
-            }],
+            &["8 add unique constraint to d3 (code)"],
         )
-        .await
+        .await?;
+        assert_eq!(only_unique(db, "d3").await, "d3_code_2_ukey");
+        Ok(())
     }
 );
 
@@ -1819,10 +1846,6 @@ db_test!(column_rename_renames_the_unique, async |db| {
 
 db_test!(unique_name_taken_outside_the_model, async |db| {
     let d = decisions(false);
-    let taken = [Conflict::UniqueNameTaken {
-        table: q("details"),
-        name: id("details_code_ukey"),
-    }];
     let declared = || [details_code("Details", "details", true)];
     exec(
         db,
@@ -1832,13 +1855,29 @@ db_test!(unique_name_taken_outside_the_model, async |db| {
         ],
     )
     .await?;
+    // The name taken by something the model can't see: the UNIQUE gets the next one
+    let next = async |ops: &[&str]| -> CanyonResult<()> {
+        let report = applies(db, &declared(), &d, ops).await;
+        report?;
+        assert_eq!(only_unique(db, "details").await, "details_code_2_ukey");
+        Ok(())
+    };
     match backend(db) {
         Backend::Pg => {
             // An index name is a relation name in the schema
             exec(db, &["CREATE INDEX details_code_ukey ON o (x)"]).await?;
-            refuses(db, &declared(), &d, &taken).await?;
+            let warnings = plan_warnings(db, &declared(), &d).await?;
+            assert_eq!(
+                warnings,
+                [Warning::NameTaken {
+                    table: q("details"),
+                    wanted: id("details_code_ukey"),
+                    used: id("details_code_2_ukey"),
+                }]
+            );
+            next(&["8 add unique constraint to details (code)"]).await?;
             exec(db, &["DROP TABLE details"]).await?;
-            refuses(db, &declared(), &d, &taken).await?;
+            next(&["3 create table details"]).await?;
         }
         Backend::Mssql => {
             // Any constraint of the schema takes the name, an index of another table doesn't
@@ -1847,18 +1886,18 @@ db_test!(unique_name_taken_outside_the_model, async |db| {
                 &["ALTER TABLE o ADD CONSTRAINT details_code_ukey CHECK (x > 0)"],
             )
             .await?;
-            refuses(db, &declared(), &d, &taken).await?;
-            exec(db, &["DROP TABLE details"]).await?;
-            refuses(db, &declared(), &d, &taken).await?;
+            next(&["8 add unique constraint to details (code)"]).await?;
             exec(
                 db,
                 &[
+                    "DROP TABLE details",
                     "ALTER TABLE o DROP CONSTRAINT details_code_ukey",
                     "CREATE INDEX details_code_ukey ON o (x)",
                 ],
             )
             .await?;
             applies(db, &declared(), &d, &["3 create table details"]).await?;
+            assert_eq!(only_unique(db, "details").await, "details_code_ukey");
         }
         Backend::Mysql => {
             // Index names are per table
@@ -1870,8 +1909,87 @@ db_test!(unique_name_taken_outside_the_model, async |db| {
                 &["8 add unique constraint to details (code)"],
             )
             .await?;
+            assert_eq!(only_unique(db, "details").await, "details_code_ukey");
         }
     }
+    Ok(())
+});
+
+// ---- a foreign key whose name is taken gets the next free one
+
+db_test!(foreign_key_name_taken_outside_the_model, async |db| {
+    let d = decisions(false);
+    exec(
+        db,
+        &[
+            "CREATE TABLE details (id INT NOT NULL PRIMARY KEY, code BIGINT NOT NULL)",
+            "CREATE TABLE entries (id INT NOT NULL PRIMARY KEY, details INT NULL)",
+            "CREATE TABLE o (id INT NOT NULL PRIMARY KEY, x INT NULL)",
+        ],
+    )
+    .await?;
+    let taken = match backend(db) {
+        // Constraint names are per table on PostgreSQL
+        Backend::Pg => {
+            "ALTER TABLE entries ADD CONSTRAINT entries_details_fkey CHECK (details > 0)"
+        }
+        // Any object of the schema
+        Backend::Mssql => "ALTER TABLE o ADD CONSTRAINT entries_details_fkey CHECK (x > 0)",
+        // Foreign key names are per database on MySQL
+        Backend::Mysql => {
+            "ALTER TABLE o ADD CONSTRAINT entries_details_fkey FOREIGN KEY (x) REFERENCES details (id)"
+        }
+    };
+    let entries = b("Entries", "entries")
+        .column("id", INT, false)
+        .primary_key(None)
+        .column("details", INT, true)
+        .foreign_key("details", "id")
+        .build()
+        .unwrap();
+    let details = b("Details", "details")
+        .column("id", INT, false)
+        .primary_key(None)
+        .column("code", BIG, false)
+        .build()
+        .unwrap();
+    let desired = [details, entries];
+    // A foreign key isn't an index on PostgreSQL and SQL Server: an index of its name
+    // doesn't take it
+    let index = match backend(db) {
+        Backend::Pg => Some((
+            "CREATE INDEX entries_details_fkey ON o (x)",
+            "DROP INDEX entries_details_fkey",
+        )),
+        Backend::Mssql => Some((
+            "CREATE INDEX entries_details_fkey ON o (x)",
+            "DROP INDEX entries_details_fkey ON o",
+        )),
+        Backend::Mysql => None,
+    };
+    if let Some((create, drop)) = index {
+        exec(db, &[create]).await?;
+        assert_eq!(plan_warnings(db, &desired, &d).await?, []);
+        exec(db, &[drop]).await?;
+    }
+    exec(db, &[taken]).await?;
+    let warnings = plan_warnings(db, &desired, &d).await?;
+    assert_eq!(
+        warnings,
+        [Warning::NameTaken {
+            table: q("entries"),
+            wanted: id("entries_details_fkey"),
+            used: id("entries_details_2_fkey"),
+        }]
+    );
+    applies(
+        db,
+        &desired,
+        &d,
+        &["11 add foreign key entries (details) to details"],
+    )
+    .await?;
+    assert_eq!(fk_names(db, "entries").await, ["entries_details_2_fkey"]);
     Ok(())
 });
 

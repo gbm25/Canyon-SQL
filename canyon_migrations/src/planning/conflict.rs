@@ -1,5 +1,6 @@
 //! Everything that stops a plan, plus the lines a plan shows without stopping.
 
+use crate::dialect::NAME_TRIES;
 use crate::model::{
     ColumnDef, Ident, Logical, ModelError, QualifiedName, sql_type_words, type_words,
 };
@@ -391,6 +392,12 @@ pub enum Conflict {
         table: QualifiedName,
         columns: Vec<Ident>,
     },
+    /// MySQL: rows hold 0 in the column that becomes `AUTO_INCREMENT`, and MySQL gives
+    /// them a new number (or fails when it's taken).
+    ZeroInIdentity {
+        table: QualifiedName,
+        column: Ident,
+    },
     /// A fill would write one value into the empty rows of a column a UNIQUE uses.
     FillBreaksUnique {
         table: QualifiedName,
@@ -403,10 +410,18 @@ pub enum Conflict {
         columns: Vec<Ident>,
         referenced_by: QualifiedName,
     },
-    /// The name Canyon gives a new UNIQUE is taken in the database by an object the
-    /// model can't see (PostgreSQL: any relation of the schema; SQL Server: any object
-    /// of the schema; any backend: an index of the table).
+    /// The name of a new UNIQUE, and every name Canyon tries after it (`_2_ukey` up to
+    /// `_9_ukey`), are taken in the database: by another key, or by an object the model
+    /// can't see (PostgreSQL: any relation of the schema; SQL Server: any object of the
+    /// schema; any backend: an index of the table).
     UniqueNameTaken {
+        table: QualifiedName,
+        name: Ident,
+    },
+    /// The same for a new foreign key: `name` and every name Canyon tries after it
+    /// (`_2_fkey` up to `_9_fkey`) are taken by other constraints (PostgreSQL: of the
+    /// table; SQL Server: any object of the schema; MySQL: foreign keys of the database).
+    ForeignKeyNameTaken {
         table: QualifiedName,
         name: Ident,
     },
@@ -569,6 +584,10 @@ impl fmt::Display for Conflict {
                 "{table}: can't add UNIQUE ({}): some rows share a value.\n     Fix those rows first.",
                 names(columns)
             ),
+            Self::ZeroInIdentity { table, column } => write!(
+                f,
+                "{table}: some rows have 0 in `{column}`, and MySQL gives them a new number when the column becomes AUTO_INCREMENT (or stops halfway if that number is taken).\n     Change those values by hand first."
+            ),
             Self::FillBreaksUnique { table, column } => write!(
                 f,
                 "{table}: `{column}` has a UNIQUE constraint, so the value set for its empty rows would repeat.\n     Fill those rows by hand first."
@@ -584,7 +603,11 @@ impl fmt::Display for Conflict {
             ),
             Self::UniqueNameTaken { table, name } => write!(
                 f,
-                "{table}: the new UNIQUE constraint's name `{name}` is taken in the database by an object Canyon doesn't see (an index, a table or another constraint).\n     Rename or drop that object by hand first, or rename the table or column the name comes from."
+                "{table}: the new UNIQUE constraint's name `{name}` is taken in the database, and so is every name Canyon tries after it (up to `_{NAME_TRIES}_ukey`): by indexes, tables or other constraints.\n     Rename or drop some of them by hand first, or rename the table or column the name comes from."
+            ),
+            Self::ForeignKeyNameTaken { table, name } => write!(
+                f,
+                "{table}: the new foreign key's name `{name}` is taken in the database, and so is every name Canyon tries after it (up to `_{NAME_TRIES}_fkey`): by other constraints (SQL Server: any object of the schema; MySQL: another foreign key of the database).\n     Rename or drop some of them by hand first, or rename the table or column the name comes from."
             ),
             Self::UniqueReferenced {
                 table,
@@ -815,6 +838,13 @@ pub enum Warning {
         to: QualifiedName,
         left_on_old_name: bool,
     },
+    /// The name Canyon gives a new key of `table` (`wanted`) is taken, so the key gets
+    /// the next free one Canyon tries (`used`: `<table>_<columns>_2_fkey`, …).
+    NameTaken {
+        table: QualifiedName,
+        wanted: Ident,
+        used: Ident,
+    },
 }
 
 impl fmt::Display for Warning {
@@ -859,6 +889,14 @@ impl fmt::Display for Warning {
             Self::GrantsDontFollow { from, to, .. } => write!(
                 f,
                 "warning: `{from}` becomes `{to}` and the database drops every permission on it, DENY too. Grant and deny them again on `{to}` after the run."
+            ),
+            Self::NameTaken {
+                table,
+                wanted,
+                used,
+            } => write!(
+                f,
+                "warning: {table}: the name `{wanted}` is taken in the database, so the new key is called `{used}`."
             ),
         }
     }
@@ -1014,6 +1052,10 @@ mod tests {
                 column: id("slug"),
                 max_len: 50,
             },
+            Conflict::ZeroInIdentity {
+                table: q("league"),
+                column: id("id"),
+            },
             Conflict::DuplicateKeyValues {
                 table: q("league"),
                 columns: vec![id("slug")],
@@ -1034,6 +1076,10 @@ mod tests {
             Conflict::UniqueNameTaken {
                 table: q("league"),
                 name: id("league_slug_ukey"),
+            },
+            Conflict::ForeignKeyNameTaken {
+                table: q("player"),
+                name: id("player_league_fkey"),
             },
             Conflict::UniqueReferenced {
                 table: q("league"),
@@ -1159,8 +1205,13 @@ mod tests {
             left_on_old_name,
         };
         let (dropped, left) = (grants(false), grants(true));
+        let name = Warning::NameTaken {
+            table: q("player"),
+            wanted: id("player_league_fkey"),
+            used: id("player_league_2_fkey"),
+        };
         insta::assert_snapshot!(format!(
-            "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}",
+            "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}\n{name}",
             Info::Unmanaged { table: q("old_t") }
         ));
     }

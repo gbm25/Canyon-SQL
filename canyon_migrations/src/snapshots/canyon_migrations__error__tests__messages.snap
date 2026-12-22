@@ -48,6 +48,8 @@ Migrations for datasource `mysql_docker` failed at "drop primary key of league":
     - `yearly_league_fkey` of `reports.yearly`: the plan drops it (the next run drops it again), and Canyon can't write it with `ON DELETE CASCADE`
     - `stats_league_fkey` of `stats`: its table or a column is gone
     - `odds_league_fkey` of `odds`: Canyon can't tell what the plan does with it, check it by hand
+  The plan's warnings, for what ran:
+  warning: `player` becomes `players` and MySQL leaves its grants on `player`. Revoke them on `player` and grant them again on `players` after the run: any table named `player`, in this run or later, gets them.
 ---
 Migrations for datasource `postgres_docker` ran, but committing them failed: failed to read Canyon configuration at "canyon.toml": permission denied. The outcome is unknown: check the database and `canyon_migration_history` before the next run.
 ---

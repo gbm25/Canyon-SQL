@@ -12,12 +12,16 @@
 //! - `warn`: giving back a session, or recording the history of a failure, failed.
 //! - `debug`: each statement applied.
 //! - `info` (`warn` when a datasource has a warning): the startup report.
+//! - `warn`, one per warning: the plan's warnings, before a run without a transaction
+//!   (MySQL) starts. The report after it leaves them out.
 //!
 //! At startup without a subscriber, the report (only when something was applied or
-//! warned) and the warnings go to stderr.
+//! warned) and the warnings go to stderr. The same for the warnings before a MySQL run,
+//! at startup or not.
 
 pub use crate::error::MigrationError;
 pub use crate::interactive::{Answer, Prompt, Question, StdinPrompt};
+use crate::report::to_stderr;
 pub use crate::report::{DatasourcePlan, DatasourceReport, PlanReport, RenderedOp, Report};
 pub use crate::runner::MigrationsConfig;
 #[doc(hidden)]
@@ -156,7 +160,11 @@ pub async fn __startup(own_crate: &'static str) -> Result<(), MigrationError> {
 /// datasource changed something or has a warning ([`startup_text`]).
 fn tell_startup(report: &Report) {
     if tracing::dispatcher::has_been_set() {
-        if report.datasources.iter().any(|d| !d.warnings.is_empty()) {
+        if report
+            .datasources
+            .iter()
+            .any(|d| !d.warnings_to_show().is_empty())
+        {
             tracing::warn!(%report, "migrations at startup");
         } else {
             tracing::info!(%report, "migrations at startup");
@@ -166,19 +174,11 @@ fn tell_startup(report: &Report) {
     }
 }
 
-/// Writes `text` to stderr, ignoring a failed write: a message that can't be shown
-/// isn't worth stopping a started app for (`eprint!` panics when the write fails, e.g.
-/// a pipe whose reader is gone).
-fn to_stderr(text: &str) {
-    use std::io::Write as _;
-    let _ = std::io::stderr().lock().write_all(text.as_bytes());
-}
-
 /// What a startup run without a `tracing` subscriber prints: the whole report when a
 /// datasource applied statements or has a warning, nothing when every one is up to date
 /// (an app starts often; its infos show up again on the next change).
 fn startup_text(report: &Report) -> Option<String> {
-    let changed = |d: &DatasourceReport| d.statements > 0 || !d.warnings.is_empty();
+    let changed = |d: &DatasourceReport| d.statements > 0 || !d.warnings_to_show().is_empty();
     report
         .datasources
         .iter()
@@ -1468,6 +1468,7 @@ mod tests {
                     field: SqlType::BigInt,
                 })
                 .collect(),
+            warnings_shown: false,
         }
     }
 
@@ -1498,5 +1499,12 @@ mod tests {
         };
         assert_eq!(startup_text(&quiet), None);
         assert_eq!(startup_text(&Report::default()), None);
+        // Warnings shown before a MySQL run aren't a reason to print the report again
+        let mut shown = ds("mysql", 0, 1, 0);
+        shown.warnings_shown = true;
+        let shown = Report {
+            datasources: vec![shown],
+        };
+        assert_eq!(startup_text(&shown), None);
     }
 }

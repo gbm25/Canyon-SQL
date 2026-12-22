@@ -10,7 +10,8 @@
 use crate::dialect::fk_name;
 use crate::model::{ForeignKey, QualifiedName, SchemaModel, same_columns};
 use crate::op::Op;
-use crate::planning::{PlannedOp, apply_in_memory};
+use crate::planning::PlannedOp;
+use crate::planning::simulate::apply_in_memory_with;
 
 /// A key to add back, with the names the ops that ran left it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,10 +168,22 @@ pub(super) fn to_restore(
         {
             let entry = match follow_ran(table.clone(), fk.clone(), &ran[k + 1..]) {
                 Ran::AddedBack => None,
-                Ran::Dropped(now_table, now_key) => {
+                Ran::Dropped(now_table, mut now_key) => {
                     let last = follow_all(now_table.clone(), now_key.clone(), left);
                     let added =
                         |p: &PlannedOp| (last.as_ref()).is_some_and(|(t, key)| adds(&p.op, t, key));
+                    // Back under the name the plan gives it (`None`: Canyon's for the table
+                    // as it is now), so a name a rename changed doesn't stay behind
+                    let planned = left.iter().find_map(|p| match &p.op {
+                        Op::AddForeignKey { key, .. } if added(p) => Some(key.name.clone()),
+                        _ => None,
+                    });
+                    // Only when a rename that ran changed what its name comes from
+                    let renamed = now_table != *table || now_key.columns != fk.columns;
+                    if renamed && let Some(name) = planned {
+                        now_key.name =
+                            Some(name.unwrap_or_else(|| fk_name(&now_table, &now_key.columns)));
+                    }
                     let kind = if left.iter().any(added) {
                         Kind::Planned {
                             add_failed: failed_add && left.first().is_some_and(added),
@@ -197,7 +210,8 @@ pub(super) fn to_restore(
             };
             found.extend(entry);
         }
-        state = apply_in_memory(&state, std::slice::from_ref(&planned.op))?;
+        // MySQL: foreign keys don't follow renames by name
+        state = apply_in_memory_with(&state, std::slice::from_ref(&planned.op), false)?;
     }
     found.retain(|r| match r.kind {
         Kind::Planned { .. } => true,
@@ -416,6 +430,26 @@ mod tests {
         assert_eq!(restored(&ops, 1)[0].final_table, q("s1.t1"));
         let (_, state) = to_restore(&actual(), &ops, 3, false).unwrap();
         assert!(state.table(&q("t9")).is_some());
+    }
+
+    #[test]
+    fn the_planned_name_only_counts_once_a_rename_ran() {
+        // `s1.t1` becomes `s1.t2`; the plan adds the key back as `t2_r_2_fkey`
+        let rename = planned(Op::RenameTable {
+            from: q("s1.t1"),
+            to: id("t2"),
+        });
+        let mut back = fk("r", "t0", "id");
+        back.name = Some(id("t2_r_2_fkey"));
+        let add = planned(Op::AddForeignKey {
+            table: q("s1.t2"),
+            key: back,
+        });
+        let ops = [drop_key(), rename, alter_n(), add];
+        // Failed before the rename: the name it had
+        assert_eq!(restored(&ops, 1)[0].key.name, Some(id("t1_r_fkey")));
+        // After it: the name the plan gives it
+        assert_eq!(restored(&ops, 2)[0].key.name, Some(id("t2_r_2_fkey")));
     }
 
     #[test]

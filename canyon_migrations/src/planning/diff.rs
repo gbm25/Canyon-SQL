@@ -4,7 +4,7 @@ use super::conflict::{Conflict, Info, Warning};
 use super::decisions::Decisions;
 use super::plan::fits;
 use super::rename::{Previous, Renames};
-use crate::dialect::{fk_name, is_canyon_unique, pk_name, uq_name};
+use crate::dialect::{fk_name, fk_names, is_canyon_unique, pk_name, uq_name, uq_names};
 use crate::model::{
     ColumnDef, Compat, ForeignKey, Ident, Logical, PrimaryKey, QualifiedName, SchemaModel,
     TableDef, UniqueKey, compat, same_columns,
@@ -65,13 +65,23 @@ pub enum Precheck {
         target: QualifiedName,
         target_columns: Vec<Ident>,
     },
-    /// Something the model can't see already has `name`, the name of a new UNIQUE of
-    /// `table` (the table as the database has it now; it may not exist yet) in `schema`
-    /// (where the table ends up, `None` = the default one).
+    /// Which of `names`, the names Canyon tries in turn for a new UNIQUE or foreign key
+    /// of `table` (the table as the database has it now; it may not exist yet), the
+    /// database has already in `schema` (where the table ends up, `None` = the default
+    /// one): bit `i` of the result is `names[i]`.
     NameTaken {
         schema: Option<Ident>,
         table: QualifiedName,
-        name: Ident,
+        names: Vec<Ident>,
+        /// For a foreign key (what takes its name differs: a key isn't an index on
+        /// PostgreSQL and SQL Server, MySQL reuses an index of the same name).
+        foreign_key: bool,
+    },
+    /// Rows holding 0 in `column`, which turning on `AUTO_INCREMENT` renumbers (MySQL,
+    /// unless the session's `sql_mode` has `NO_AUTO_VALUE_ON_ZERO`).
+    ZeroInKey {
+        table: QualifiedName,
+        column: Ident,
     },
     /// Rows the new key would leave pointing nowhere once the plan fills some of its
     /// columns: rows of `table` with no row of `target` holding, in each target column,
@@ -226,10 +236,14 @@ pub fn diff(
                     prechecks,
                 });
                 for fk in &wanted.foreign_keys {
-                    found.changes.push(Change::safe(Op::AddForeignKey {
-                        table: wanted.name.clone(),
-                        key: fk.clone(),
-                    }));
+                    found.changes.push(Change {
+                        op: Op::AddForeignKey {
+                            table: wanted.name.clone(),
+                            key: fk.clone(),
+                        },
+                        risk: Risk::Safe,
+                        prechecks: vec![fk_name_taken(&wanted.name, &wanted.name, fk)],
+                    });
                 }
             }
             Some(have) => ctx.table(wanted, have, &mut found),
@@ -374,13 +388,30 @@ pub(crate) fn unique_name_after_renames(
     }
 }
 
-/// Asks whether the name a new UNIQUE `u` of `t` (`old_t` in the database now) gets is
-/// taken by something the model can't see.
+/// Asks which of the names a new UNIQUE `u` of `t` (`old_t` in the database now) may
+/// get are taken: the one it has, or the ones Canyon tries.
 fn name_taken(t: &QualifiedName, old_t: &QualifiedName, u: &UniqueKey) -> Precheck {
     Precheck::NameTaken {
         schema: t.schema.clone(),
         table: old_t.clone(),
-        name: u.name.clone().unwrap_or_else(|| uq_name(t, &u.columns)),
+        names: match &u.name {
+            Some(name) => vec![name.clone()],
+            None => uq_names(t, &u.columns),
+        },
+        foreign_key: false,
+    }
+}
+
+/// The same for a new foreign key `fk` of `t`.
+fn fk_name_taken(t: &QualifiedName, old_t: &QualifiedName, fk: &ForeignKey) -> Precheck {
+    Precheck::NameTaken {
+        schema: t.schema.clone(),
+        table: old_t.clone(),
+        names: match &fk.name {
+            Some(name) => vec![name.clone()],
+            None => fk_names(t, &fk.columns),
+        },
+        foreign_key: true,
     }
 }
 
@@ -664,12 +695,21 @@ impl Ctx<'_> {
         (old_t, columns)
     }
 
-    /// `RowEstimate` is only used where the change rebuilds the table (SQL Server).
-    /// Only a single-column key can be an identity.
+    /// `RowEstimate` is only used where the change rebuilds the table (SQL Server),
+    /// `ZeroInKey` where an identity renumbers a 0 (MySQL). Only a single-column key can
+    /// be an identity.
     fn identity(&self, t: &QualifiedName, key: &[Ident], add: bool) -> Option<Change> {
         let [column] = key else {
             return None;
         };
+        let mut prechecks = vec![Precheck::RowEstimate(self.old_table(t))];
+        let (old_t, existing) = self.existing_part(t, key);
+        if let (true, [old_column]) = (add, existing.as_slice()) {
+            prechecks.push(Precheck::ZeroInKey {
+                table: old_t,
+                column: old_column.clone(),
+            });
+        }
         let column = column.clone();
         let op = if add {
             Op::AddIdentity {
@@ -682,19 +722,14 @@ impl Ctx<'_> {
                 column,
             }
         };
-        Some(Change::checked(
-            op,
-            vec![Precheck::RowEstimate(self.old_table(t))],
-        ))
+        Some(Change::checked(op, prechecks))
     }
 
     /// Compared by structure (columns and target), never by name: the desired model has
     /// no names, Canyon picks them when it creates the key.
     fn foreign_keys(&self, wanted: &TableDef, have: &TableDef, out: &mut Found) {
         let t = &wanted.name;
-        let same = |a: &ForeignKey, b: &ForeignKey| {
-            a.columns == b.columns && a.ref_table == b.ref_table && a.ref_columns == b.ref_columns
-        };
+        let same = |a: &ForeignKey, b: &ForeignKey| a.same_structure(b);
         for fk in &have.foreign_keys {
             if wanted.foreign_keys.iter().any(|w| same(w, fk)) {
                 continue;
@@ -713,7 +748,8 @@ impl Ctx<'_> {
             if have.foreign_keys.iter().any(|h| same(h, fk)) {
                 continue;
             }
-            let prechecks = self.orphan_prechecks(wanted, fk);
+            let mut prechecks = self.orphan_prechecks(wanted, fk);
+            prechecks.push(fk_name_taken(t, &self.old_table(t), fk));
             out.changes.push(Change::checked(
                 Op::AddForeignKey {
                     table: t.clone(),
@@ -1130,7 +1166,7 @@ mod tests {
                         key: fk
                     },
                     Risk::Safe,
-                    vec![]
+                    vec![league_fk_taken()]
                 ),
             ]
         );
@@ -1362,11 +1398,35 @@ mod tests {
             columns: cols.iter().map(|c| id(c)).collect(),
         }
     }
+    fn zero_in_id() -> Precheck {
+        Precheck::ZeroInKey {
+            table: q("t"),
+            column: id("id"),
+        }
+    }
+    /// The names tried for the foreign key on `league` of `player`.
+    fn league_fk_taken() -> Precheck {
+        Precheck::NameTaken {
+            schema: None,
+            table: q("player"),
+            names: fk_names(&q("player"), &[id("league")]),
+            foreign_key: true,
+        }
+    }
+    /// The names tried for a UNIQUE of `t` whose first name is `name`.
     fn name_taken(name: &str) -> Precheck {
+        let stem = name.strip_suffix("_ukey").unwrap();
+        let names = (1..=crate::dialect::NAME_TRIES)
+            .map(|n| match n {
+                1 => Ident::from_catalog(name),
+                n => Ident::from_catalog(&format!("{stem}_{n}_ukey")),
+            })
+            .collect();
         Precheck::NameTaken {
             schema: None,
             table: q("t"),
-            name: Ident::from_catalog(name),
+            names,
+            foreign_key: false,
         }
     }
     fn drop_unique(table: &str, name: &str) -> Change {
@@ -1650,7 +1710,7 @@ mod tests {
                         column: id("id")
                     },
                     Risk::Checked,
-                    vec![Precheck::RowEstimate(q("t"))]
+                    vec![Precheck::RowEstimate(q("t")), zero_in_id()]
                 ),
             ]
         );
@@ -1735,7 +1795,7 @@ mod tests {
                     column: id("id")
                 },
                 Risk::Checked,
-                vec![Precheck::RowEstimate(q("t"))]
+                vec![Precheck::RowEstimate(q("t")), zero_in_id()]
             )
         );
         let off = run(&model(plain), &model(generated));
@@ -1770,7 +1830,7 @@ mod tests {
                     column: id("id")
                 },
                 Risk::Checked,
-                vec![Precheck::RowEstimate(q("t"))]
+                vec![Precheck::RowEstimate(q("t")), zero_in_id()]
             )
         );
     }
@@ -1814,12 +1874,15 @@ mod tests {
             (c.risk, c.prechecks.clone()),
             (
                 Risk::Checked,
-                vec![Precheck::Orphans {
-                    table: q("player"),
-                    columns: vec![id("league")],
-                    target: q("league"),
-                    target_columns: vec![id("id")],
-                }]
+                vec![
+                    Precheck::Orphans {
+                        table: q("player"),
+                        columns: vec![id("league")],
+                        target: q("league"),
+                        target_columns: vec![id("id")],
+                    },
+                    league_fk_taken()
+                ]
             )
         );
     }
@@ -1853,7 +1916,7 @@ mod tests {
         assert_eq!(out.changes.len(), 2, "{:?}", ops(&out));
         assert!(matches!(out.changes[0].op, Op::AddColumn { .. }));
         assert!(matches!(out.changes[1].op, Op::AddForeignKey { .. }));
-        assert_eq!(out.changes[1].prechecks, []);
+        assert_eq!(out.changes[1].prechecks, [league_fk_taken()]);
     }
 
     #[test]
@@ -1871,10 +1934,13 @@ mod tests {
         assert_eq!(add.risk, Risk::Checked);
         assert_eq!(
             add.prechecks,
-            [Precheck::NonNull {
-                table: q("player"),
-                columns: vec![id("league")]
-            }]
+            [
+                Precheck::NonNull {
+                    table: q("player"),
+                    columns: vec![id("league")]
+                },
+                league_fk_taken()
+            ]
         );
     }
 
@@ -1894,7 +1960,10 @@ mod tests {
             .iter()
             .find(|c| matches!(c.op, Op::AddForeignKey { .. }))
             .unwrap();
-        assert_eq!(add.prechecks, [Precheck::TableHasRows(q("player"))]);
+        assert_eq!(
+            add.prechecks,
+            [Precheck::TableHasRows(q("player")), league_fk_taken()]
+        );
     }
 
     fn table_named(name: &str, cols: &[(&str, SqlType, bool)]) -> TableDef {
@@ -2626,12 +2695,15 @@ mod tests {
         assert_eq!(out.changes.len(), 2, "{:?}", ops(&out));
         assert_eq!(
             out.changes[1].prechecks,
-            [Precheck::Orphans {
-                table: q("player"),
-                columns: vec![id("league")],
-                target: q("league"),
-                target_columns: vec![id("id")],
-            }]
+            [
+                Precheck::Orphans {
+                    table: q("player"),
+                    columns: vec![id("league")],
+                    target: q("league"),
+                    target_columns: vec![id("id")],
+                },
+                league_fk_taken()
+            ]
         );
     }
 

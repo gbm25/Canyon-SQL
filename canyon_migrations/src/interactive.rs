@@ -130,12 +130,14 @@ pub fn questions(
             | Conflict::RenameTargetTaken { .. }
             | Conflict::ColumnRenameTargetTaken { .. }
             | Conflict::ValuesOutOfRange { .. }
+            | Conflict::ZeroInIdentity { .. }
             | Conflict::ValuesTooLong { .. }
             | Conflict::DuplicateKeyValues { .. }
             | Conflict::DuplicateUniqueValues { .. }
             | Conflict::FillBreaksUnique { .. }
             | Conflict::KeyReferenced { .. }
             | Conflict::UniqueNameTaken { .. }
+            | Conflict::ForeignKeyNameTaken { .. }
             | Conflict::UniqueReferenced { .. }
             | Conflict::ForeignKeyNotRestorable { .. }
             | Conflict::HiddenForeignKey { .. }
@@ -628,6 +630,10 @@ mod tests {
                 column: id("x"),
                 max_len: 3,
             },
+            Conflict::ZeroInIdentity {
+                table: q("a"),
+                column: id("x"),
+            },
             Conflict::DuplicateKeyValues {
                 table: q("a"),
                 columns: vec![id("x")],
@@ -648,6 +654,10 @@ mod tests {
             Conflict::UniqueNameTaken {
                 table: q("a"),
                 name: id("a_x_ukey"),
+            },
+            Conflict::ForeignKeyNameTaken {
+                table: q("a"),
+                name: id("a_x_fkey"),
             },
             Conflict::UniqueReferenced {
                 table: q("a"),

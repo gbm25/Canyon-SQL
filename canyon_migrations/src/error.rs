@@ -4,7 +4,7 @@ use crate::dialect::LowerError;
 use crate::introspect::IntrospectError;
 use crate::memory::SnapshotError;
 use crate::model::{Ident, ModelError, QualifiedName};
-use crate::planning::{Conflict, ConflictReport};
+use crate::planning::{Conflict, ConflictReport, Warning};
 use crate::report::DatasourceReport;
 use canyon_core::error::CanyonError;
 use std::fmt;
@@ -159,6 +159,9 @@ pub enum MigrationError {
         /// Without a transaction (MySQL): what Canyon did with the foreign keys the run
         /// had dropped to make a change. `None` when there were none.
         restore: Option<Box<Restore>>,
+        /// The plan's warnings. The message shows them when what ran stays (no
+        /// transaction, or the rollback failed).
+        warnings: Vec<Warning>,
     },
     Lower {
         datasource: String,
@@ -261,6 +264,7 @@ impl fmt::Display for MigrationError {
                 transactional,
                 rolled_back,
                 restore,
+                warnings,
             } => {
                 write!(
                     f,
@@ -274,10 +278,16 @@ impl fmt::Display for MigrationError {
                             "Statements before this one stay applied (MySQL can't roll back schema changes); the next run continues from here.".to_owned(),
                     }
                 )?;
-                match restore {
-                    Some(restore) => write!(f, "{restore}"),
-                    None => Ok(()),
+                if let Some(restore) = restore {
+                    write!(f, "{restore}")?;
                 }
+                if !warnings.is_empty() && !(*transactional && *rolled_back) {
+                    write!(f, "\n  The plan's warnings, for what ran:")?;
+                    for w in warnings {
+                        write!(f, "\n  {w}")?;
+                    }
+                }
+                Ok(())
             }
             Self::Commit { datasource, source } => write!(
                 f,
@@ -514,6 +524,12 @@ mod tests {
                 transactional: true,
                 rolled_back: true,
                 restore: None,
+                // Rolled back: nothing ran, so they aren't shown
+                warnings: vec![Warning::GrantsDontFollow {
+                    from: q("player"),
+                    to: q("players"),
+                    left_on_old_name: false,
+                }],
             },
             MigrationError::Apply {
                 datasource: ds(),
@@ -523,6 +539,7 @@ mod tests {
                 transactional: true,
                 rolled_back: false,
                 restore: None,
+                warnings: Vec::new(),
             },
             MigrationError::Apply {
                 datasource: "mysql_docker".into(),
@@ -532,6 +549,7 @@ mod tests {
                 transactional: false,
                 rolled_back: false,
                 restore: None,
+                warnings: Vec::new(),
             },
             MigrationError::Apply {
                 datasource: "mysql_docker".into(),
@@ -571,6 +589,11 @@ mod tests {
                         ForeignKeyBack::new(q("odds"), id("odds_league_fkey"), Vec::new(), KeyPlan::Unknown),
                     ],
                 })),
+                warnings: vec![Warning::GrantsDontFollow {
+                    from: q("player"),
+                    to: q("players"),
+                    left_on_old_name: true,
+                }],
             },
             MigrationError::Commit {
                 datasource: ds(),
@@ -593,6 +616,7 @@ mod tests {
                     duration: std::time::Duration::ZERO,
                     infos: Vec::new(),
                     warnings: Vec::new(),
+                    warnings_shown: false,
                 }],
                 not_attempted: vec!["sqlserver_docker".into()],
                 error: Box::new(MigrationError::Apply {
@@ -603,6 +627,7 @@ mod tests {
                     transactional: false,
                     rolled_back: false,
                     restore: None,
+                    warnings: Vec::new(),
                 }),
             },
             MigrationError::NoEntities { datasource: ds() },

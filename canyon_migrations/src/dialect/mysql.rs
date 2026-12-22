@@ -2,7 +2,7 @@
 //! A schema is a database.
 
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
-use super::{SNAPSHOT_TABLE, exists_body, length_param};
+use super::{SNAPSHOT_TABLE, exists_body, length_param, name_candidates};
 use super::{actual_column, actual_type, add_foreign_key, desired_type, fk_name, one};
 use super::{add_unique, inline_uniques, renamed_column_uniques};
 use super::{is_current_timestamp, known, renamed_constraints, restated, rewritable};
@@ -37,6 +37,8 @@ impl DdlDialect for MySql {
     const FK_COLUMNS_BLOCK_IDENTITY_CHANGE: bool = true;
     const UNIQUE_MAY_BACK_FOREIGN_KEYS: bool = true;
     const FK_MAY_REFERENCE_INDEX_PREFIX: bool = true;
+    const RENAMES_RECREATE_FOREIGN_KEYS: bool = true;
+    const IDENTITY_RENUMBERS_ZERO: bool = true;
     const TEXT_PARAM_TYPES: &'static [&'static str] =
         &["char", "varchar", "tinytext", "text", "mediumtext"];
 
@@ -124,17 +126,38 @@ impl DdlDialect for MySql {
                     .raw(" AND TABLE_NAME = ")
                     .param(Param::Text(table.name.as_str().to_owned()));
             }
-            // Index names are per table on MySQL
-            Precheck::NameTaken { table, name, .. } => {
-                let schema = table.schema.as_ref().map_or(default_schema, Ident::as_str);
-                w.raw("SELECT CAST(EXISTS (SELECT 1 FROM information_schema.STATISTICS ")
-                    .raw("WHERE TABLE_SCHEMA = ")
-                    .param(Param::Text(schema.to_owned()))
-                    .raw(" AND TABLE_NAME = ")
-                    .param(Param::Text(table.name.as_str().to_owned()))
-                    .raw(" AND INDEX_NAME = ")
-                    .param(Param::Text(name.to_string()))
-                    .raw(") AS SIGNED)");
+            // Index names are per table, foreign key names per database. A foreign key
+            // takes an index of its name that starts with its columns
+            Precheck::NameTaken {
+                schema,
+                table,
+                names,
+                foreign_key,
+            } => {
+                let schema = schema.as_ref().map_or(default_schema, Ident::as_str);
+                w.raw("SELECT CAST(COALESCE(SUM(canyon_n.bit), 0) AS SIGNED) FROM ");
+                name_candidates(&mut w, names, None);
+                if *foreign_key {
+                    w.raw(" WHERE EXISTS (SELECT 1 FROM information_schema.TABLE_CONSTRAINTS ")
+                        .raw("WHERE CONSTRAINT_SCHEMA = ")
+                        .param(Param::Text(schema.to_owned()))
+                        .raw(" AND CONSTRAINT_TYPE = 'FOREIGN KEY' AND CONSTRAINT_NAME = canyon_n.name)");
+                } else {
+                    w.raw(" WHERE EXISTS (SELECT 1 FROM information_schema.STATISTICS ")
+                        .raw("WHERE TABLE_SCHEMA = ")
+                        .param(Param::Text(schema.to_owned()))
+                        .raw(" AND TABLE_NAME = ")
+                        .param(Param::Text(table.name.as_str().to_owned()))
+                        .raw(" AND INDEX_NAME = canyon_n.name)");
+                }
+            }
+            // With NO_AUTO_VALUE_ON_ZERO the session keeps a 0 as it is
+            Precheck::ZeroInKey { .. } => {
+                w.raw("SELECT CAST(EXISTS (");
+                exists_body(&mut w, p);
+                w.raw(
+                    ") AND FIND_IN_SET('NO_AUTO_VALUE_ON_ZERO', @@SESSION.sql_mode) = 0 AS SIGNED)",
+                );
             }
             Precheck::RowCount(table) => {
                 w.raw("SELECT CAST(COUNT(*) AS SIGNED) FROM (SELECT 1 FROM ")
@@ -149,6 +172,8 @@ impl DdlDialect for MySql {
                     max_len,
                 } = p
                 {
+                    // Trailing spaces count: MODIFY refuses to cut them (1265), unlike
+                    // PostgreSQL and SQL Server
                     w.raw("SELECT 1 FROM ")
                         .qualified(table)
                         .raw(" WHERE CHAR_LENGTH(")
@@ -202,18 +227,10 @@ impl DdlDialect for MySql {
                     .qualified(&renamed);
                 let mut out = vec![w.finish()];
                 // The primary key is always called PRIMARY. Foreign keys can't be renamed:
-                // dropped and added again under the new table's name
+                // the plan drops the ones Canyon named before the renames and adds them
+                // back after (`RENAMES_RECREATE_FOREIGN_KEYS`). A UNIQUE is an index;
+                // renaming it doesn't touch the keys that use it
                 let constraints = renamed_constraints(ctx.actual_table(from), from, &renamed);
-                for (key, old, new) in constraints.foreign_keys {
-                    let mut drop = W::new();
-                    drop.raw("ALTER TABLE ")
-                        .qualified(&renamed)
-                        .raw(" DROP FOREIGN KEY ")
-                        .ident(&old);
-                    out.push(drop.finish());
-                    out.push(add_fk(&renamed, &new, key, ctx).finish());
-                }
-                // A UNIQUE is an index; renaming it doesn't touch the keys that use it
                 for (old, new) in constraints.uniques {
                     let mut w = W::new();
                     w.raw("ALTER TABLE ")
@@ -427,6 +444,11 @@ fn modify(
             {
                 w.raw(" DEFAULT ").catalog_sql(sql);
             }
+            // A text, blob or JSON column only takes a default written as an expression
+            // (1101 otherwise): a literal goes in parentheses
+            Some(ColumnDefault::Literal { value, .. }) if takes_expression_default(&column.ty) => {
+                w.raw(" DEFAULT (").literal(value).raw(")");
+            }
             Some(default) => {
                 w.raw(" DEFAULT ");
                 MySql::default_sql(&mut w, default);
@@ -452,6 +474,26 @@ pub(crate) fn is_bit_value(sql: &str) -> bool {
     sql.strip_prefix("b'")
         .and_then(|v| v.strip_suffix('\''))
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b == b'0' || b == b'1'))
+}
+
+/// A type whose default MySQL only takes as an expression: `longtext` (Canyon's
+/// unbounded text) and the other text, blob and JSON types.
+fn takes_expression_default(ty: &Logical) -> bool {
+    match ty {
+        Logical::Known(ty) => matches!(ty, SqlType::Text { max_len: None }),
+        Logical::Other(native) => matches!(
+            native.name.as_str(),
+            "tinytext"
+                | "text"
+                | "mediumtext"
+                | "longtext"
+                | "tinyblob"
+                | "blob"
+                | "mediumblob"
+                | "longblob"
+                | "json"
+        ),
+    }
 }
 
 /// DATETIME or TIMESTAMP, the only types a bare `CURRENT_TIMESTAMP` default fits.

@@ -8,7 +8,9 @@ use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
 use super::{SNAPSHOT_TABLE, exists_body, length_param, restated, rewritable};
 use super::{actual_column, actual_type, add_foreign_key, add_primary_key, desired_type};
 use super::{add_unique, drop_constraint, fk_name, inline_uniques, known, one, pk_name};
-use super::{renamed_column_uniques, renamed_constraints};
+use super::{
+    name_candidates, renamed_column_foreign_keys, renamed_column_uniques, renamed_constraints,
+};
 use crate::model::{ColumnDef, ColumnDefault, Ident, Length, Logical, NativeType};
 use crate::model::{QualifiedName, TableDef};
 use crate::op::{Ctx, Op, Param, Statement};
@@ -118,20 +120,24 @@ impl DdlDialect for MsSql {
             Precheck::NameTaken {
                 schema,
                 table,
-                name,
+                names,
+                foreign_key,
             } => {
                 let schema = schema.as_ref().map_or(default_schema, Ident::as_str);
                 let mut quoted = W::new();
                 quoted.qualified(table);
-                w.raw("SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.objects WHERE name = ")
-                    .param(Param::Text(name.to_string()))
+                w.raw("SELECT CAST(COALESCE(SUM(canyon_n.bit), 0) AS BIGINT) FROM ");
+                name_candidates(&mut w, names, None);
+                w.raw(" WHERE EXISTS (SELECT 1 FROM sys.objects WHERE name = canyon_n.name")
                     .raw(" AND schema_id = SCHEMA_ID(")
                     .param(Param::Text(schema.to_owned()))
-                    .raw(")) OR EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(")
-                    .param(Param::Text(quoted.into_sql()))
-                    .raw(") AND name = ")
-                    .param(Param::Text(name.to_string()))
-                    .raw(") THEN 1 ELSE 0 END AS BIGINT)");
+                    .raw("))");
+                // A foreign key is no index
+                if !foreign_key {
+                    w.raw(" OR EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(")
+                        .param(Param::Text(quoted.into_sql()))
+                        .raw(") AND name = canyon_n.name)");
+                }
             }
             Precheck::RowCount(table) => {
                 w.raw("SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT TOP (2) 1 AS canyon_one FROM ")
@@ -232,8 +238,12 @@ impl DdlDialect for MsSql {
                     to.as_str(),
                     Some("COLUMN"),
                 )];
-                // A UNIQUE Canyon named after the column follows it
-                for (old, new) in renamed_column_uniques(ctx.actual_table(table), table, from, to) {
+                // A UNIQUE or a foreign key Canyon named after the column follows it
+                let actual = ctx.actual_table(table);
+                let pairs = renamed_column_uniques(actual, table, from, to)
+                    .into_iter()
+                    .chain(renamed_column_foreign_keys(actual, table, from, to));
+                for (old, new) in pairs {
                     let constraint = QualifiedName {
                         schema: table.schema.clone(),
                         name: old,

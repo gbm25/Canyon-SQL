@@ -50,6 +50,13 @@ impl<D: DdlDialect> DdlWriter<D> {
         self
     }
 
+    /// A number Canyon picked (never a value from the user or the database).
+    pub(crate) fn number(&mut self, n: u64) -> &mut Self {
+        use std::fmt::Write;
+        let _ = write!(self.sql, "{n}");
+        self
+    }
+
     pub fn ident(&mut self, ident: &Ident) -> &mut Self {
         self.sql.push_str(&D::IDENT_QUOTING.quote(ident.as_str()));
         self

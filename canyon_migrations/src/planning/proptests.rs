@@ -489,13 +489,14 @@ fn justified<D: DdlDialect>(s: &Scenario, conflicts: &[Conflict]) -> Result<(), 
     let plan = run::<D>(&without, everything_allowed(), |_| 0).map_err(|c| {
         TestCaseError::fail(format!("still blocked without the blocking keys: {c:?}"))
     })?;
-    let result = apply_in_memory(&without.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
+    let result =
+        apply_in_memory_for::<D>(&without.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
     // The blocking keys as the plan's renames leave them
     let renames: Vec<Op> = (plan.ops.iter())
         .filter(|p| p.phase == 2)
         .map(|p| p.op.clone())
         .collect();
-    let renamed = apply_in_memory(&s.actual, &renames).map_err(TestCaseError::fail)?;
+    let renamed = apply_in_memory_for::<D>(&s.actual, &renames).map_err(TestCaseError::fail)?;
     for blocker in blockers {
         let keys = renamed
             .table(blocker)
@@ -506,7 +507,7 @@ fn justified<D: DdlDialect>(s: &Scenario, conflicts: &[Conflict]) -> Result<(), 
                 table: blocker.clone(),
                 key: key.clone(),
             };
-            apply_in_memory(&result, &[add]).is_err()
+            apply_in_memory_for::<D>(&result, &[add]).is_err()
         });
         prop_assert!(
             refused,
@@ -519,7 +520,11 @@ fn justified<D: DdlDialect>(s: &Scenario, conflicts: &[Conflict]) -> Result<(), 
 /// Canyon owns what ends in `_ukey`: in the result, no table of `desired` keeps one the
 /// model doesn't declare. Every hand-made UNIQUE of `actual` whose columns are all still
 /// there (after the plan's renames) is still there, with its name.
-fn ownership_kept(s: &Scenario, plan: &Plan, result: &SchemaModel) -> Result<(), TestCaseError> {
+fn ownership_kept<D: DdlDialect>(
+    s: &Scenario,
+    plan: &Plan,
+    result: &SchemaModel,
+) -> Result<(), TestCaseError> {
     for want in s.desired.tables.values() {
         let Some(have) = result.table(&want.name) else {
             continue;
@@ -538,7 +543,7 @@ fn ownership_kept(s: &Scenario, plan: &Plan, result: &SchemaModel) -> Result<(),
         .filter(|p| p.phase == 2)
         .map(|p| p.op.clone())
         .collect();
-    let renamed = apply_in_memory(&s.actual, &renames).map_err(TestCaseError::fail)?;
+    let renamed = apply_in_memory_for::<D>(&s.actual, &renames).map_err(TestCaseError::fail)?;
     for t in renamed.tables.values() {
         let Some(after) = result.table(&t.name) else {
             continue;
@@ -573,9 +578,9 @@ fn reaches<D: DdlDialect>(s: &Scenario) -> Result<Option<Plan>, TestCaseError> {
         }
         Err(c) => return Err(TestCaseError::fail(format!("unexpected conflicts: {c:?}"))),
     };
-    let result = apply_in_memory(&s.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
+    let result = apply_in_memory_for::<D>(&s.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
     satisfies(&result, &s.desired).map_err(TestCaseError::fail)?;
-    ownership_kept(s, &plan, &result)?;
+    ownership_kept::<D>(s, &plan, &result)?;
     let phases: Vec<u8> = plan.ops.iter().map(|p| p.phase).collect();
     prop_assert!(phases.is_sorted(), "phases go backwards: {phases:?}");
     Ok(Some(plan))
@@ -586,7 +591,7 @@ fn idempotent<D: DdlDialect>(s: &Scenario) -> Result<(), TestCaseError> {
     let Some(plan) = reaches::<D>(s)? else {
         return Ok(());
     };
-    let result = apply_in_memory(&s.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
+    let result = apply_in_memory_for::<D>(&s.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
     let again = Scenario {
         desired: s.desired.clone(),
         actual: introspected(&result),
@@ -630,7 +635,8 @@ fn whole_or_nothing<D: DdlDialect>(
     };
     match run::<D>(s, decisions, count) {
         Ok(plan) => {
-            let result = apply_in_memory(&s.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
+            let result =
+                apply_in_memory_for::<D>(&s.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
             satisfies(&result, &s.desired).map_err(TestCaseError::fail)?;
             if !allow {
                 prop_assert!(

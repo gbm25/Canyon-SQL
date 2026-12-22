@@ -2,6 +2,6 @@
 source: canyon_migrations/src/dialect/mysql.rs
 expression: show(&st)
 ---
-SELECT CAST(EXISTS (SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = ?) AS SIGNED)
-  params: [Text("main"), Text("player"), Text("player_name_ukey")]
+SELECT CAST(COALESCE(SUM(canyon_n.bit), 0) AS SIGNED) FROM (SELECT ? AS name, 1 AS bit UNION ALL SELECT ? AS name, 2 AS bit) AS canyon_n WHERE EXISTS (SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = canyon_n.name)
+  params: [Text("player_name_ukey"), Text("player_name_2_ukey"), Text("main"), Text("player")]
   transactional: true

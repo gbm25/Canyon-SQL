@@ -502,7 +502,7 @@ db_test!(no_right_to_alter_an_fk_in_another_schema, async |db| {
 // PostgreSQL: the login is in the role that owns `s1.t1` (`pg_has_role` is true). SQL
 // Server: in a database role with ALTER and VIEW DEFINITION on `s1` (`HAS_PERMS_BY_NAME`
 // is 1). Both cycle the key and apply. MySQL: the role's rights on the other database
-// don't show in the privilege views, so the plan stops on a run that would work (#75)
+// don't show in the privilege views, so the plan stops on a run that would work
 db_test!(rights_on_another_schema_through_a_role, async |db| {
     let s1 = fk_from_s1(db, true).await?;
     let t1 = format!("{s1}.t1");
@@ -533,7 +533,7 @@ db_test!(rights_on_another_schema_through_a_role, async |db| {
 });
 
 // MySQL: every right on the app's own database comes through the login's default role.
-// A table there without an entity isn't checked (#75): its key is cycled and the run
+// A table there without an entity isn't checked: its key is cycled and the run
 // applies
 db_test_on!(
     mysql_own_database_rights_through_a_role,
@@ -1138,7 +1138,7 @@ db_test_on!(
     }
 );
 
-// ---- grants on a renamed or moved table (#128)
+// ---- grants on a renamed or moved table
 
 /// The login can still read `table`.
 async fn reads(conn: &DatabaseConnector, table: &str) -> bool {

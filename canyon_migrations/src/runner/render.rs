@@ -5,7 +5,7 @@ use crate::dialect::{DdlDialect, LowerError};
 use crate::error::MigrationError;
 use crate::introspect::Catalog;
 use crate::op::Ctx;
-use crate::planning::{PlannedOp, apply_in_memory};
+use crate::planning::{PlannedOp, apply_in_memory_for};
 use crate::report::RenderedOp;
 
 impl Staged {
@@ -51,7 +51,7 @@ pub(super) fn render_ops<D: DdlDialect>(
             description: planned.op.describe(),
             statements,
         });
-        state = apply_in_memory(&state, std::slice::from_ref(&planned.op))
+        state = apply_in_memory_for::<D>(&state, std::slice::from_ref(&planned.op))
             .map_err(|detail| lower_error(LowerError::MissingActual(detail)))?;
     }
     Ok(out)

@@ -1,30 +1,58 @@
 //! Ops applied to a model in memory: the property tests' oracle, and the SQL Server rebuild's source.
 
 use super::diff::{rename_column_in_model, rename_table_in, retarget_references};
-use crate::dialect::{fk_name, pk_name, renamed_column_uniques, restated, uq_name};
+use crate::dialect::DdlDialect;
+use crate::dialect::{
+    fk_name, pk_name, renamed_column_foreign_keys, renamed_column_uniques, restated, uq_name,
+};
 use crate::model::{
     Compat, ForeignKey, Generated, Ident, Logical, QualifiedName, SchemaModel, TableDef, UniqueKey,
     compat, same_columns,
 };
 use crate::op::Op;
 
-/// Applies `ops` in order, the way the databases would. `Err` names the op that failed.
+/// Applies `ops` in order, the way PostgreSQL and SQL Server would. `Err` names the op
+/// that failed.
 pub fn apply_in_memory(model: &SchemaModel, ops: &[Op]) -> Result<SchemaModel, String> {
+    apply_in_memory_with(model, ops, true)
+}
+
+/// [`apply_in_memory`] the way `D` does it.
+pub fn apply_in_memory_for<D: DdlDialect>(
+    model: &SchemaModel,
+    ops: &[Op],
+) -> Result<SchemaModel, String> {
+    apply_in_memory_with(model, ops, !D::RENAMES_RECREATE_FOREIGN_KEYS)
+}
+
+/// `rename_fks`: a table or column rename renames the foreign keys Canyon named after
+/// them (PostgreSQL, SQL Server). MySQL can't: the plan drops the ones it renames before
+/// the renames, and any other keeps its name.
+pub(crate) fn apply_in_memory_with(
+    model: &SchemaModel,
+    ops: &[Op],
+    rename_fks: bool,
+) -> Result<SchemaModel, String> {
     let mut m = model.clone();
     for op in ops {
-        apply_one(&mut m, op).map_err(|e| format!("{}: {e}", op.describe()))?;
+        apply_one(&mut m, op, rename_fks).map_err(|e| format!("{}: {e}", op.describe()))?;
     }
     Ok(m)
 }
 
 /// The constraints named after `from` get the names the dialect gives them for `to`.
-fn rename_constraints_like_the_dialect(t: &mut TableDef, from: &QualifiedName, to: &QualifiedName) {
+fn rename_constraints_like_the_dialect(
+    t: &mut TableDef,
+    from: &QualifiedName,
+    to: &QualifiedName,
+    rename_fks: bool,
+) {
     if let Some(pk) = t.primary_key.as_mut()
         && pk.name.as_ref() == Some(&pk_name(from))
     {
         pk.name = Some(pk_name(to));
     }
-    for fk in &mut t.foreign_keys {
+    for fk in t.foreign_keys.iter_mut().filter(|_| rename_fks) {
         if fk.name.as_ref() == Some(&fk_name(from, &fk.columns)) {
             fk.name = Some(fk_name(to, &fk.columns));
         }
@@ -59,7 +87,7 @@ fn check_target(m: &SchemaModel, fk: &ForeignKey) -> Result<(), String> {
     }
 }
 
-fn apply_one(m: &mut SchemaModel, op: &Op) -> Result<(), String> {
+fn apply_one(m: &mut SchemaModel, op: &Op, rename_fks: bool) -> Result<(), String> {
     match op {
         Op::CreateSchema { .. } | Op::FillColumn { .. } => {}
         Op::CreateTable(t) => {
@@ -80,7 +108,7 @@ fn apply_one(m: &mut SchemaModel, op: &Op) -> Result<(), String> {
                 return Err("no such table".into());
             }
             if let Some(t) = m.tables.get_mut(&new) {
-                rename_constraints_like_the_dialect(t, from, &new);
+                rename_constraints_like_the_dialect(t, from, &new, rename_fks);
             }
         }
         Op::MoveTable { from, to_schema } => {
@@ -105,18 +133,31 @@ fn apply_one(m: &mut SchemaModel, op: &Op) -> Result<(), String> {
             }
             m.tables.insert(to.name.clone(), to.clone());
         }
-        // A Canyon name follows the column, as the dialects rename it
+        // A Canyon name follows the column, as the dialects rename it (not a MySQL
+        // foreign key)
         Op::RenameColumn { table, from, to } => {
-            let names = renamed_column_uniques(m.table(table), table, from, to);
+            let uniques = renamed_column_uniques(m.table(table), table, from, to);
+            let keys = match rename_fks {
+                true => renamed_column_foreign_keys(m.table(table), table, from, to),
+                false => Vec::new(),
+            };
             if !rename_column_in_model(m, table, from, to) {
                 return Err("no such column, or the new name is taken".into());
             }
+            let new_name = |names: &[(Ident, Ident)], name: &Option<Ident>| {
+                (names.iter())
+                    .find(|(old, _)| name.as_ref() == Some(old))
+                    .map(|(_, new)| new.clone())
+            };
             if let Some(t) = m.tables.get_mut(table) {
                 for u in &mut t.unique_keys {
-                    if let Some((_, new)) =
-                        names.iter().find(|(old, _)| u.name.as_ref() == Some(old))
-                    {
-                        u.name = Some(new.clone());
+                    if let Some(new) = new_name(&uniques, &u.name) {
+                        u.name = Some(new);
+                    }
+                }
+                for fk in &mut t.foreign_keys {
+                    if let Some(new) = new_name(&keys, &fk.name) {
+                        fk.name = Some(new);
                     }
                 }
             }
@@ -209,8 +250,10 @@ fn apply_to_table(t: &mut TableDef, op: &Op) -> Result<(), String> {
         Op::DropForeignKey { name, .. } => {
             let before = t.foreign_keys.len();
             let table_name = t.name.clone();
-            t.foreign_keys.retain(|fk| {
-                fk.name.as_ref() != Some(name) && fk_name(&table_name, &fk.columns) != *name
+            // A key with a name goes by it only: MySQL leaves Canyon's names behind
+            t.foreign_keys.retain(|fk| match &fk.name {
+                Some(n) => n != name,
+                None => fk_name(&table_name, &fk.columns) != *name,
             });
             if t.foreign_keys.len() == before {
                 return Err("no such foreign key".into());

@@ -2,6 +2,6 @@
 source: canyon_migrations/src/dialect/pg.rs
 expression: show(&st)
 ---
-SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = $1 AND n.nspname = $2) OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($3) AND conname = $4) THEN 1 ELSE 0 END AS BIGINT)
-  params: [Text("player_name_ukey"), Text("main"), Text("\"player\""), Text("player_name_ukey")]
+SELECT CAST(COALESCE(SUM(canyon_n.bit), 0) AS BIGINT) FROM (SELECT CAST($1 AS text) AS name, 1 AS bit UNION ALL SELECT CAST($2 AS text) AS name, 2 AS bit) AS canyon_n WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = canyon_n.name AND n.nspname = $3) OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($4) AND conname = canyon_n.name)
+  params: [Text("player_name_ukey"), Text("player_name_2_ukey"), Text("main"), Text("\"player\"")]
   transactional: true

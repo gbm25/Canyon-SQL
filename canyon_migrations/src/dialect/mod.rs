@@ -13,7 +13,7 @@ mod pg;
 #[cfg(test)]
 pub(crate) mod fixtures;
 
-pub use naming::{fk_name, is_canyon_unique, pk_name, uq_name};
+pub use naming::{NAME_TRIES, fk_name, fk_names, is_canyon_unique, pk_name, uq_name, uq_names};
 pub use writer::{DdlWriter, TypeSql};
 
 use crate::model::{CatalogSql, ColumnDef, ColumnDefault, ForeignKey, Ident, Logical};
@@ -102,6 +102,20 @@ pub trait DdlDialect: SqlDialect + Sized {
 
     /// The type of a column a generated column uses can't change (PostgreSQL, SQL Server).
     const GENERATED_BLOCKS_BASE_TYPE_CHANGE: bool = false;
+
+    /// A foreign key's name only has to be free among the constraints of its table
+    /// (PostgreSQL); elsewhere among the schema's (SQL Server) or the database's (MySQL).
+    const FK_NAMES_PER_TABLE: bool = false;
+
+    /// Turning on the identity of a column renumbers the rows holding 0 (MySQL `MODIFY
+    /// … AUTO_INCREMENT`, unless `sql_mode` has `NO_AUTO_VALUE_ON_ZERO`): the plan
+    /// checks for them first.
+    const IDENTITY_RENUMBERS_ZERO: bool = false;
+
+    /// A foreign key can't be renamed (MySQL): one Canyon named after its table and
+    /// columns, whose name a table or column rename changes, is dropped before the
+    /// renames and added back after them under the new name.
+    const RENAMES_RECREATE_FOREIGN_KEYS: bool = false;
 
     /// Catalog type names (`NativeType::name`) that `to_logical` leaves as `Other` but a
     /// `Param::Text` binds to, so a fill value can still be given for them.
@@ -208,6 +222,13 @@ pub(crate) fn exists_body<D: DdlDialect>(w: &mut DdlWriter<D>, p: &Precheck) -> 
                 .ident(column)
                 .raw(" IS NULL");
         }
+        Precheck::ZeroInKey { table, column } => {
+            w.raw("SELECT 1 FROM ")
+                .qualified(table)
+                .raw(" WHERE ")
+                .ident(column)
+                .raw(" = 0");
+        }
         Precheck::OutOfRange {
             table,
             column,
@@ -311,6 +332,42 @@ pub(crate) fn exists_body<D: DdlDialect>(w: &mut DdlWriter<D>, p: &Precheck) -> 
         }
     }
     true
+}
+
+/// The names of a `NameTaken` as a derived table `canyon_n (name, bit)`, bit `2^i` for
+/// `names[i]`: the precheck sums the bits of the ones it finds. `cast` wraps each name
+/// (PostgreSQL wants a type for a bare parameter).
+pub(crate) fn name_candidates<D: DdlDialect>(
+    w: &mut DdlWriter<D>,
+    names: &[Ident],
+    cast: Option<&'static str>,
+) {
+    debug_assert!(
+        !names.is_empty() && names.len() < 63,
+        "one name at least, and a bit for each"
+    );
+    w.raw("(");
+    for (i, name) in names.iter().enumerate() {
+        w.raw(if i == 0 {
+            "SELECT "
+        } else {
+            " UNION ALL SELECT "
+        });
+        match cast {
+            Some(ty) => {
+                w.raw("CAST(")
+                    .param(Param::Text(name.to_string()))
+                    .raw(" AS ")
+                    .raw(ty)
+                    .raw(")");
+            }
+            None => {
+                w.param(Param::Text(name.to_string()));
+            }
+        }
+        w.raw(" AS name, ").number(1u64 << i).raw(" AS bit");
+    }
+    w.raw(") AS canyon_n");
 }
 
 /// A fill value compared with a target column, which may be of another integer width.
@@ -578,21 +635,53 @@ pub(crate) fn renamed_column_uniques(
     from: &Ident,
     to: &Ident,
 ) -> Vec<(Ident, Ident)> {
-    let Some(actual) = actual else {
-        return Vec::new();
-    };
-    (actual.unique_keys.iter())
-        .filter_map(|u| {
-            let name = u.name.clone()?;
-            if !u.columns.contains(from) || name != uq_name(table, &u.columns) {
-                return None;
-            }
-            let columns: Vec<Ident> = (u.columns.iter())
-                .map(|c| if c == from { to.clone() } else { c.clone() })
-                .collect();
-            Some((name, uq_name(table, &columns)))
-        })
-        .collect()
+    let keys = actual.into_iter().flat_map(|a| &a.unique_keys);
+    renamed_column_names(
+        keys.map(|u| (&u.name, &u.columns[..])),
+        uq_name,
+        table,
+        from,
+        to,
+    )
+}
+
+/// The same for its foreign keys.
+pub(crate) fn renamed_column_foreign_keys(
+    actual: Option<&TableDef>,
+    table: &QualifiedName,
+    from: &Ident,
+    to: &Ident,
+) -> Vec<(Ident, Ident)> {
+    let keys = actual.into_iter().flat_map(|a| &a.foreign_keys);
+    renamed_column_names(
+        keys.map(|k| (&k.name, &k.columns[..])),
+        fk_name,
+        table,
+        from,
+        to,
+    )
+}
+
+/// The keys (name, columns) named `canyon(table, columns)` that use `from`, with the
+/// name they get once it is called `to`.
+fn renamed_column_names<'k>(
+    keys: impl Iterator<Item = (&'k Option<Ident>, &'k [Ident])>,
+    canyon: fn(&QualifiedName, &[Ident]) -> Ident,
+    table: &QualifiedName,
+    from: &Ident,
+    to: &Ident,
+) -> Vec<(Ident, Ident)> {
+    keys.filter_map(|(name, columns)| {
+        let name = name.clone()?;
+        if !columns.contains(from) || name != canyon(table, columns) {
+            return None;
+        }
+        let renamed: Vec<Ident> = (columns.iter())
+            .map(|c| if c == from { to.clone() } else { c.clone() })
+            .collect();
+        Some((name, canyon(table, &renamed)))
+    })
+    .collect()
 }
 
 /// The constraints of `actual` that carry the name Canyon gives them, with the name
@@ -600,6 +689,7 @@ pub(crate) fn renamed_column_uniques(
 pub(crate) struct RenamedConstraints<'a> {
     #[cfg_attr(not(any(feature = "postgres", feature = "mssql")), allow(dead_code))]
     pub primary_key: Option<(Ident, Ident)>,
+    #[cfg_attr(not(any(feature = "postgres", feature = "mssql")), allow(dead_code))]
     pub foreign_keys: Vec<(&'a ForeignKey, Ident, Ident)>,
     pub uniques: Vec<(Ident, Ident)>,
 }

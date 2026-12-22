@@ -101,6 +101,13 @@ pub struct ForeignKey {
 }
 
 impl ForeignKey {
+    /// Same columns and target, whatever the name.
+    pub fn same_structure(&self, other: &ForeignKey) -> bool {
+        self.columns == other.columns
+            && self.ref_table == other.ref_table
+            && self.ref_columns == other.ref_columns
+    }
+
     pub fn new(columns: Vec<Ident>, ref_table: QualifiedName, ref_columns: Vec<Ident>) -> Self {
         Self {
             name: None,

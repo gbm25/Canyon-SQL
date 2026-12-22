@@ -636,6 +636,92 @@ scenario!(rename_column, || Scenario::new(
 )
 .rows("player", two_players()));
 
+/// `<table>(id pk, name, captain → <table>.id)`.
+fn with_captain(table_name: &'static str) -> TableDef {
+    table(
+        "Player",
+        table_name,
+        with(id_name(), col("captain", INT).null().fk(table_name, "id")),
+    )
+}
+
+/// The foreign keys of `table` as `name -> target`.
+async fn foreign_keys(db: &TestDb, table: &str) -> Vec<String> {
+    let model = read(db, &[]).await.model;
+    (model
+        .table(&q(table))
+        .expect("the table")
+        .foreign_keys
+        .iter())
+    .map(|fk| format!("{} -> {}", fk.name.as_ref().expect("a name"), fk.ref_table))
+    .collect()
+}
+
+// MySQL can't rename a foreign key: the plan drops it and adds it back against the new
+// name (adding it in the same statement as the rename pointed at the old one)
+scenario!(rename_table_with_self_reference, || Scenario::new(
+    vec![with_captain("player")],
+    vec![with_captain("players")],
+    Expect::Applies {
+        ops: vec!["rename table player to players"],
+        mssql_ops: None,
+        mysql_ops: Some(vec![
+            "drop foreign key player_captain_fkey of player",
+            "rename table player to players",
+            "add foreign key players (captain) to players",
+        ]),
+        then: Some(|db, _| {
+            Box::pin(async move {
+                kept_names(db, "players", "name").await?;
+                assert_eq!(
+                    foreign_keys(db, "players").await,
+                    ["players_captain_fkey -> players"]
+                );
+                Ok(())
+            })
+        }),
+    },
+)
+.rows(
+    "player",
+    vec![
+        vec![("id", i(1)), ("name", t("a"))],
+        vec![("id", i(2)), ("name", t("b")), ("captain", i(1))],
+    ]
+));
+
+scenario!(rename_column_with_foreign_key, || Scenario::new(
+    vec![league_t(false, INT), tournament_t(INT, true)],
+    vec![
+        league_t(false, INT),
+        table(
+            "Tournament",
+            "tournament",
+            vec![col("id", INT).pk(), col("division", INT).fk("league", "id")],
+        ),
+    ],
+    Expect::Applies {
+        ops: vec!["rename column tournament.league to division"],
+        mssql_ops: None,
+        mysql_ops: None,
+        then: Some(|db, _| {
+            Box::pin(async move {
+                assert_eq!(count(db, "tournament").await?, 1);
+                // MySQL can't rename a key and keeps it rather than copy the table
+                let name = if on_mysql(db) {
+                    "tournament_league_fkey -> league"
+                } else {
+                    "tournament_division_fkey -> league"
+                };
+                assert_eq!(foreign_keys(db, "tournament").await, [name]);
+                Ok(())
+            })
+        }),
+    },
+)
+.rows("league", vec![vec![("id", i(1))]])
+.rows("tournament", vec![vec![("id", i(1)), ("league", i(1))]]));
+
 scenario!(ambiguous_column_rename, || Scenario::new(
     vec![player(with(id_name(), col("age", INT)))],
     vec![player(with(id_name(), col("birth_date", SqlType::Date)))],
@@ -846,6 +932,31 @@ scenario!(text_shorter_too_long, || Scenario::new(
 )
 .rows("player", vec![vec![("id", i(1)), ("name", t("toolong"))]]));
 
+// Trailing spaces past the new length: PostgreSQL and SQL Server cut them when the
+// column shrinks, MySQL refuses (1265), so the plan counts them there
+pub(crate) async fn text_shorter_with_trailing_spaces(datasource: &str) -> CanyonResult<()> {
+    TestDb::with(datasource, "trailing_spaces", async |db| {
+        let expect = if on_mysql(db) {
+            conflicts(&["ValuesTooLong"])
+        } else {
+            applies_then(&["change type of player.name to text(2)"], |db, _| {
+                Box::pin(async move {
+                    assert_eq!(string(db, "name", "player WHERE id = 1").await?, "ab");
+                    Ok(())
+                })
+            })
+        };
+        let s = Scenario::new(vec![named(10)], vec![named(2)], expect)
+            .rows("player", vec![vec![("id", i(1)), ("name", t("ab   "))]]);
+        exec(db, "trailing_spaces", &s).await
+    })
+    .await
+}
+per_backend!(
+    text_shorter_with_trailing_spaces,
+    super::text_shorter_with_trailing_spaces
+);
+
 scenario!(not_null_with_nulls, || Scenario::new(
     vec![aged(INT, true)],
     vec![aged(INT, false)],
@@ -981,6 +1092,44 @@ scenario!(identity_add, || {
     s = s.rows("player", two_players());
     s
 });
+
+fn zero_and_five() -> Vec<Vec<(&'static str, Param)>> {
+    vec![
+        vec![("id", i(0)), ("name", t("a"))],
+        vec![("id", i(5)), ("name", t("b"))],
+    ]
+}
+
+// MySQL gives a 0 a new number when the column becomes AUTO_INCREMENT: the plan stops
+// first. The others keep the values as they are
+pub(crate) async fn identity_add_over_a_zero(datasource: &str) -> CanyonResult<()> {
+    TestDb::with(datasource, "identity_zero", async |db| {
+        let expect = if on_mysql(db) {
+            conflicts(&["ZeroInIdentity"])
+        } else {
+            Expect::Applies {
+                ops: vec!["make player.id generated by the database"],
+                mssql_ops: Some(vec!["rebuild table player"]),
+                mysql_ops: None,
+                then: Some(|db, _| {
+                    Box::pin(async move {
+                        assert_eq!(num(db, "MIN(id)", "player").await?, 0, "the 0 stays");
+                        Ok(())
+                    })
+                }),
+            }
+        };
+        let s = Scenario::new(
+            vec![identity_player(false)],
+            vec![identity_player(true)],
+            expect,
+        )
+        .rows("player", zero_and_five());
+        exec(db, "identity_zero", &s).await
+    })
+    .await
+}
+per_backend!(identity_add_over_a_zero, super::identity_add_over_a_zero);
 
 scenario!(identity_drop, || Scenario::new(
     vec![identity_player(true)],
@@ -1341,6 +1490,156 @@ fn on_mysql(db: &TestDb) -> bool {
     {
         let _ = db;
         false
+    }
+}
+
+// MySQL: a run that fails after the rename sees the key it dropped for it and adds it
+// back against the renamed table, under the name the plan gives it
+#[cfg(feature = "mysql")]
+pub(crate) async fn mysql_failed_rename_adds_back_the_self_reference(
+    datasource: &str,
+) -> CanyonResult<()> {
+    TestDb::with(datasource, "rename_restore", async |db| {
+        let mut all = settings(5);
+        all.allow_destructive = true;
+        run(db, &all, &[with_captain("player")], None).await?;
+        insert(db, "player", &[("id", i(1)), ("name", t("a"))]).await?;
+        // The drop and the rename run, the add back doesn't
+        let err = run_models_with(
+            &target(db, all),
+            &[with_captain("players")],
+            None,
+            &ApplyOptions {
+                fail_after: Some(2),
+            },
+        )
+        .await
+        .expect_err("a forced failure");
+        let MigrationError::Apply {
+            restore, warnings, ..
+        } = &err
+        else {
+            panic!("not an apply error: {err}");
+        };
+        // The rename ran: its grants warning still holds, and the error repeats it
+        assert!(
+            matches!(
+                warnings[..],
+                [canyon_migrations::planning::Warning::GrantsDontFollow { .. }]
+            ),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains(
+                "The plan's warnings, for what ran:\n  warning: `player` becomes `players`"
+            ),
+            "{err}"
+        );
+        let restored: Vec<String> = (restore.as_ref().expect("keys").restored.iter())
+            .map(|k| format!("{}.{}", k.table, k.name))
+            .collect();
+        // Under the name the plan gives it, so it follows the table again
+        assert_eq!(restored, ["players.players_captain_fkey"], "{err}");
+        assert_eq!(
+            foreign_keys(db, "players").await,
+            ["players_captain_fkey -> players"]
+        );
+        // The key is there: the next run has nothing left to do
+        assert_eq!(
+            planned(db, &all, &[with_captain("players")], None).await?.0,
+            Ok(Vec::new())
+        );
+        Ok(())
+    })
+    .await
+}
+#[cfg(feature = "mysql")]
+mod mysql_failed_rename_adds_back_the_self_reference {
+    #[canyon_sql::macros::canyon_tokio_test]
+    fn mysql() {
+        super::mysql_failed_rename_adds_back_the_self_reference(crate::constants::MYSQL_DS).await?;
+    }
+}
+
+// MySQL: `longtext` only takes a default in parentheses; the type change writes the
+// column's literal default back that way (1101 before)
+#[cfg(feature = "mysql")]
+pub(crate) async fn mysql_text_with_a_default_becomes_unbounded(
+    datasource: &str,
+) -> CanyonResult<()> {
+    TestDb::with(datasource, "longtext_default", async |db| {
+        let with_name = |ty| player(vec![col("id", INT).pk(), col("name", ty)]);
+        run(db, &settings(5), &[with_name(text(20))], None).await?;
+        db.conn()
+            .execute("ALTER TABLE player ALTER COLUMN name SET DEFAULT 'x'", &[])
+            .await?;
+        insert(db, "player", &[("id", i(1)), ("name", t("a"))]).await?;
+        let unbounded = SqlType::Text { max_len: None };
+        run(db, &settings(5), &[with_name(unbounded)], None).await?;
+        assert_eq!(
+            planned(db, &settings(5), &[with_name(unbounded)], None)
+                .await?
+                .0,
+            Ok(Vec::new())
+        );
+        insert(db, "player", &[("id", i(2))]).await?;
+        assert_eq!(string(db, "name", "player WHERE id = 2").await?, "x");
+        assert_eq!(string(db, "name", "player WHERE id = 1").await?, "a");
+        Ok(())
+    })
+    .await
+}
+#[cfg(feature = "mysql")]
+mod mysql_text_with_a_default_becomes_unbounded {
+    #[canyon_sql::macros::canyon_tokio_test]
+    fn mysql() {
+        super::mysql_text_with_a_default_becomes_unbounded(crate::constants::MYSQL_DS).await?;
+    }
+}
+
+// MySQL: a key with options Canyon doesn't write can't be added back as it was, so a
+// table rename leaves it to MySQL, which keeps it (old name, options and all)
+#[cfg(feature = "mysql")]
+pub(crate) async fn mysql_table_rename_keeps_a_key_with_options(
+    datasource: &str,
+) -> CanyonResult<()> {
+    TestDb::with(datasource, "rename_options", async |db| {
+        run(db, &settings(5), &[with_captain("player")], None).await?;
+        for sql in [
+            "ALTER TABLE player DROP FOREIGN KEY player_captain_fkey",
+            "ALTER TABLE player ADD CONSTRAINT player_captain_fkey FOREIGN KEY (captain) \
+             REFERENCES player (id) ON DELETE CASCADE",
+        ] {
+            db.conn().execute(sql, &[]).await?;
+        }
+        let target = [with_captain("players")];
+        assert_eq!(
+            planned(db, &settings(5), &target, None).await?.0,
+            Ok(vec!["rename table player to players".to_owned()])
+        );
+        run(db, &settings(5), &target, None).await?;
+        assert_eq!(
+            planned(db, &settings(5), &target, None).await?.0,
+            Ok(Vec::new())
+        );
+        let model = read(db, &[]).await.model;
+        let fks = &model.table(&q("players")).expect("the table").foreign_keys;
+        assert_eq!(fks.len(), 1);
+        assert_eq!(fks[0].name, Some(id("player_captain_fkey")));
+        assert_eq!(fks[0].ref_table, q("players"));
+        assert!(
+            (fks[0].extra.options.as_deref()).is_some_and(|o| o.contains("ON DELETE CASCADE")),
+            "{fks:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+#[cfg(feature = "mysql")]
+mod mysql_table_rename_keeps_a_key_with_options {
+    #[canyon_sql::macros::canyon_tokio_test]
+    fn mysql() {
+        super::mysql_table_rename_keeps_a_key_with_options(crate::constants::MYSQL_DS).await?;
     }
 }
 

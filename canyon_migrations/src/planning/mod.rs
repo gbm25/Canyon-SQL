@@ -45,7 +45,7 @@ pub use plan::{Plan, PlannedOp, PrecheckResults, finalize, phase};
 pub use rename::{
     LegacyRow, Previous, RENAME_TABLE_MIN_SHARED, Renames, previous_from_database, resolve,
 };
-pub use simulate::{apply_in_memory, satisfies};
+pub use simulate::{apply_in_memory, apply_in_memory_for, satisfies};
 pub use validate::{mysql_row_bytes, validate};
 
 use crate::dialect::DdlDialect;
@@ -133,6 +133,19 @@ pub fn prepare<D: DdlDialect>(
         .collect();
     diff.changes.splice(0..0, create);
     push_new(&mut conflicts, std::mem::take(&mut diff.conflicts));
+    // Only where an identity renumbers a 0; and a new table's foreign key names can't
+    // be taken where they are per table
+    for change in &mut diff.changes {
+        change.prechecks.retain(|p| match p {
+            Precheck::ZeroInKey { .. } => D::IDENTITY_RENUMBERS_ZERO,
+            Precheck::NameTaken {
+                table,
+                foreign_key: true,
+                ..
+            } => !D::FK_NAMES_PER_TABLE || actual.table(table).is_some(),
+            _ => true,
+        });
+    }
     let mut prechecks: Vec<Precheck> = diff
         .changes
         .iter()
@@ -278,6 +291,7 @@ mod tests {
             prepared.conflicts[1],
             Conflict::AmbiguousColumnRename { .. }
         ));
+        // `match` is new: on PostgreSQL its foreign key's name can't be taken
         assert_eq!(prepared.prechecks, [Precheck::TableHasRows(q("player"))]);
 
         let results = PrecheckResults([(Precheck::TableHasRows(q("player")), 3)].into());

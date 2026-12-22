@@ -2,6 +2,6 @@
 source: canyon_migrations/src/dialect/mssql.rs
 expression: show(&st)
 ---
-SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.objects WHERE name = @P1 AND schema_id = SCHEMA_ID(@P2)) OR EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(@P3) AND name = @P4) THEN 1 ELSE 0 END AS BIGINT)
-  params: [Text("player_name_ukey"), Text("sports"), Text("[sports].[player]"), Text("player_name_ukey")]
+SELECT CAST(COALESCE(SUM(canyon_n.bit), 0) AS BIGINT) FROM (SELECT @P1 AS name, 1 AS bit) AS canyon_n WHERE EXISTS (SELECT 1 FROM sys.objects WHERE name = canyon_n.name AND schema_id = SCHEMA_ID(@P2)) OR EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(@P3) AND name = canyon_n.name)
+  params: [Text("player_name_ukey"), Text("sports"), Text("[sports].[player]")]
   transactional: true

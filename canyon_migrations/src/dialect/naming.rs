@@ -7,14 +7,47 @@ pub fn pk_name(table: &QualifiedName) -> Ident {
 }
 
 pub fn fk_name(table: &QualifiedName, columns: &[Ident]) -> Ident {
-    let cols: Vec<&str> = columns.iter().map(Ident::as_str).collect();
-    fit(format!("{}_{}_fkey", table.name, cols.join("_")))
+    fk_try(table, columns, 1)
 }
 
 /// `<table>_<columns>_ukey`. Canyon owns every UNIQUE whose name ends in `_ukey`.
 pub fn uq_name(table: &QualifiedName, columns: &[Ident]) -> Ident {
+    uq_try(table, columns, 1)
+}
+
+/// How many names Canyon tries for a new key: its name, then the same with `_2` up to
+/// `_9` before the suffix (`player_league_2_fkey`) while the ones before are taken.
+pub const NAME_TRIES: u8 = 9;
+
+/// The names Canyon tries for a new foreign key, in order: [`fk_name`] first.
+pub fn fk_names(table: &QualifiedName, columns: &[Ident]) -> Vec<Ident> {
+    (1..=NAME_TRIES)
+        .map(|n| fk_try(table, columns, n))
+        .collect()
+}
+
+/// The names Canyon tries for a new UNIQUE, in order: [`uq_name`] first.
+pub fn uq_names(table: &QualifiedName, columns: &[Ident]) -> Vec<Ident> {
+    (1..=NAME_TRIES)
+        .map(|n| uq_try(table, columns, n))
+        .collect()
+}
+
+/// `<table>_<columns>`, then `_<n>` from the second try on.
+fn stem(table: &QualifiedName, columns: &[Ident], n: u8) -> String {
     let cols: Vec<&str> = columns.iter().map(Ident::as_str).collect();
-    fit_keeping(format!("{}_{}", table.name, cols.join("_")), UNIQUE_SUFFIX)
+    match n {
+        1 => format!("{}_{}", table.name, cols.join("_")),
+        n => format!("{}_{}_{n}", table.name, cols.join("_")),
+    }
+}
+
+fn fk_try(table: &QualifiedName, columns: &[Ident], n: u8) -> Ident {
+    fit(format!("{}_fkey", stem(table, columns, n)))
+}
+
+fn uq_try(table: &QualifiedName, columns: &[Ident], n: u8) -> Ident {
+    fit_keeping(stem(table, columns, n), UNIQUE_SUFFIX)
 }
 
 /// The suffix of the UNIQUE constraints Canyon names: no backend gives it by default.
@@ -138,6 +171,37 @@ mod tests {
         let name = pk_name(&t);
         assert_eq!(name.as_str().len(), 53 + 9);
         assert!(name.as_str().is_char_boundary(53));
+    }
+
+    #[test]
+    fn the_names_tried_follow_the_pattern() {
+        let t = QualifiedName::parse("player").unwrap();
+        let league = [Ident::new("league").unwrap()];
+        let fks = fk_names(&t, &league);
+        assert_eq!(fks.len(), usize::from(NAME_TRIES));
+        assert_eq!(fks[0], fk_name(&t, &league));
+        assert_eq!(fks[1].as_str(), "player_league_2_fkey");
+        assert_eq!(fks[8].as_str(), "player_league_9_fkey");
+        let uqs = uq_names(&t, &league);
+        assert_eq!(uqs[0], uq_name(&t, &league));
+        assert_eq!(uqs[1].as_str(), "player_league_2_ukey");
+        assert!(is_canyon_unique(&uqs[1], &league));
+        // Cut ones stay apart, the suffix kept
+        let long = QualifiedName::parse(&"t".repeat(60)).unwrap();
+        let cut = uq_names(&long, &league);
+        assert!(
+            cut.iter()
+                .all(|n| n.as_str().len() == 63 && n.as_str().ends_with("_ukey"))
+        );
+        let mut unique = cut.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), cut.len());
+        let cut = fk_names(&long, &league);
+        let mut unique = cut.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), cut.len());
     }
 
     #[test]

@@ -542,7 +542,56 @@ pub fn edge_cases(
             },
             model(stamp()),
         ),
+        (
+            "rename_table_with_self_reference",
+            Op::RenameTable {
+                from: q("player"),
+                to: id("players"),
+            },
+            model(with_captain(actual_player(raw_int, raw_text, None))),
+        ),
+        (
+            "rename_table_keeps_fk_options",
+            Op::RenameTable {
+                from: q("player"),
+                to: id("players"),
+            },
+            model({
+                let mut t = actual_player(raw_int, raw_text, None);
+                t.foreign_keys[0].extra.options = Some("ON DELETE CASCADE".into());
+                t
+            }),
+        ),
+        (
+            "rename_column_with_canyon_fk",
+            Op::RenameColumn {
+                table: q("player"),
+                from: id("league"),
+                to: id("division"),
+            },
+            model(actual_player(raw_int, raw_text, None)),
+        ),
+        (
+            "alter_text_with_literal_default_to_unbounded",
+            Op::AlterColumnType {
+                table: q("player"),
+                column: desired("name", SqlType::Text { max_len: None }),
+            },
+            model(with_default(1, literal("x"))),
+        ),
     ]
+}
+
+/// `player` with `captain`, a Canyon-named foreign key to its own `id`.
+fn with_captain(mut t: TableDef) -> TableDef {
+    let mut captain = t.columns[3].clone();
+    captain.name = id("captain");
+    t.columns.push(captain);
+    t.foreign_keys.push(ForeignKey {
+        name: Some(Ident::from_catalog("player_captain_fkey")),
+        ..ForeignKey::new(vec![id("captain")], q("player"), vec![id("id")])
+    });
+    t
 }
 
 /// `name` with what a catalog reports besides its type: `collation` as the dialect's
@@ -660,7 +709,8 @@ pub fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Precheck)> {
             NameTaken {
                 schema: None,
                 table: q("player"),
-                name: id("player_name_ukey"),
+                names: vec![id("player_name_ukey"), id("player_name_2_ukey")],
+                foreign_key: false,
             },
         ),
         (
@@ -668,7 +718,24 @@ pub fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Precheck)> {
             NameTaken {
                 schema: Some(id("sports")),
                 table: q("sports.player"),
-                name: id("player_name_ukey"),
+                names: vec![id("player_name_ukey")],
+                foreign_key: false,
+            },
+        ),
+        (
+            "name_taken_by_a_foreign_key",
+            NameTaken {
+                schema: None,
+                table: q("player"),
+                names: vec![id("player_league_fkey"), id("player_league_2_fkey")],
+                foreign_key: true,
+            },
+        ),
+        (
+            "zero_in_key",
+            ZeroInKey {
+                table: q("player"),
+                column: id("id"),
             },
         ),
         ("row_count", RowCount(q("player"))),

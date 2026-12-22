@@ -13,7 +13,7 @@ use crate::memory::{HISTORY_TABLE, HistoryRow, SnapshotDoc, insert_history, inse
 use crate::model::QualifiedName;
 use crate::op::{Ctx, Op, Statement};
 use crate::planning::PlannedOp;
-use crate::report::DatasourceReport;
+use crate::report::{DatasourceReport, warn_before_running};
 use canyon_core::connection::contracts::DbConnection;
 use canyon_core::error::CanyonError;
 use chrono::NaiveDateTime;
@@ -43,6 +43,14 @@ impl Staged {
     /// one stay, with their history rows, and the next run continues from there. The
     /// foreign keys the run dropped to make a change are added back first (best effort,
     /// each with a history row); the error says which came back and which didn't.
+    ///
+    /// On MySQL the plan's warnings are shown before the first statement (`tracing`, or
+    /// stderr without a subscriber), since a run that fails or stops keeps what ran; the
+    /// report marks them as shown. A failed run's error carries them too.
+    ///
+    /// A MySQL table rename drops the foreign keys named after the table at the start
+    /// and adds them back at the end: rows the app writes meanwhile aren't checked, and
+    /// one that breaks a key makes adding it back fail.
     ///
     /// # MySQL: a run that stops halfway
     /// Adding the keys back needs the run to see the failure. If the run stops instead
@@ -86,7 +94,7 @@ impl Staged {
         };
         let started = Instant::now();
         if self.is_up_to_date() {
-            return Ok(self.report(run_id, 0, started));
+            return Ok(self.report(run_id, 0, started, false));
         }
         let doc = SnapshotDoc::new(self.desired.clone(), self.declined.clone());
         // Built before anything runs: a snapshot that can't be stored stops the run here
@@ -96,6 +104,14 @@ impl Staged {
                 source,
             })?;
         let rendered = render_ops::<D>(ops, &self.catalog, &self.datasource)?;
+        // Without a transaction a failure keeps what ran, and a killed run never gets to
+        // its report: the warnings go out before the first statement
+        let warnings_shown = !self.session.transactional_ddl()
+            && !self.warnings.is_empty()
+            && rendered.iter().any(|r| !r.statements.is_empty());
+        if warnings_shown {
+            warn_before_running(&self.datasource, &self.warnings);
+        }
 
         let mut run = Run {
             staged: self,
@@ -165,7 +181,7 @@ impl Staged {
             duration_ms = started.elapsed().as_millis() as u64,
             "migrations applied"
         );
-        Ok(self.report(run_id, count, started))
+        Ok(self.report(run_id, count, started, warnings_shown))
     }
 
     fn has_history_table(&self) -> bool {
@@ -175,7 +191,13 @@ impl Staged {
             .any(|t| t == HISTORY_TABLE)
     }
 
-    fn report(&self, run_id: &str, statements: usize, started: Instant) -> DatasourceReport {
+    fn report(
+        &self,
+        run_id: &str,
+        statements: usize,
+        started: Instant,
+        warnings_shown: bool,
+    ) -> DatasourceReport {
         DatasourceReport {
             datasource: self.datasource.clone(),
             run_id: run_id.to_owned(),
@@ -183,6 +205,7 @@ impl Staged {
             duration: started.elapsed(),
             infos: self.infos.clone(),
             warnings: self.warnings.clone(),
+            warnings_shown,
         }
     }
 
@@ -314,6 +337,7 @@ impl Run<'_> {
             transactional: self.transactional,
             rolled_back,
             restore,
+            warnings: self.staged.warnings.clone(),
         }
     }
 

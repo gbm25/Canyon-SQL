@@ -1,10 +1,11 @@
 //! PostgreSQL: one transaction per plan, identity with `GENERATED ALWAYS`.
 
+use super::name_candidates;
 use super::restated;
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
 use super::{SNAPSHOT_TABLE, exists_body, known, length_param, pk_name, renamed_constraints};
 use super::{add_foreign_key, add_primary_key, desired_type, drop_constraint, fk_name, one};
-use super::{add_unique, inline_uniques, renamed_column_uniques};
+use super::{add_unique, inline_uniques, renamed_column_foreign_keys, renamed_column_uniques};
 use crate::model::{ColumnDef, Ident, Length, Logical, NativeType, QualifiedName, TableDef};
 use crate::op::{Ctx, Op, Param, Statement};
 use crate::planning::diff::Precheck;
@@ -22,6 +23,7 @@ impl DdlDialect for PgDialect {
     const MAX_LENGTH: u32 = 10_485_760;
     const MAX_PRECISION: u8 = 6;
     const GENERATED_BLOCKS_BASE_TYPE_CHANGE: bool = true;
+    const FK_NAMES_PER_TABLE: bool = true;
     // tokio-postgres binds a String to these too
     const TEXT_PARAM_TYPES: &'static [&'static str] = &["bpchar", "citext"];
 
@@ -84,23 +86,26 @@ impl DdlDialect for PgDialect {
             Precheck::NameTaken {
                 schema,
                 table,
-                name,
+                names,
+                foreign_key,
             } => {
                 let schema = schema.as_ref().map_or(default_schema, Ident::as_str);
                 let mut quoted = W::new();
                 quoted.qualified(table);
-                w.raw("SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_class c ")
-                    .raw("JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ")
-                    .raw("WHERE c.relname = ")
-                    .param(Param::Text(name.to_string()))
-                    .raw(" AND n.nspname = ")
-                    .param(Param::Text(schema.to_owned()))
-                    .raw(") OR EXISTS (SELECT 1 FROM pg_catalog.pg_constraint ")
+                w.raw("SELECT CAST(COALESCE(SUM(canyon_n.bit), 0) AS BIGINT) FROM ");
+                name_candidates(&mut w, names, Some("text"));
+                w.raw(" WHERE ");
+                if !foreign_key {
+                    w.raw("EXISTS (SELECT 1 FROM pg_catalog.pg_class c ")
+                        .raw("JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ")
+                        .raw("WHERE c.relname = canyon_n.name AND n.nspname = ")
+                        .param(Param::Text(schema.to_owned()))
+                        .raw(") OR ");
+                }
+                w.raw("EXISTS (SELECT 1 FROM pg_catalog.pg_constraint ")
                     .raw("WHERE conrelid = pg_catalog.to_regclass(")
                     .param(Param::Text(quoted.into_sql()))
-                    .raw(") AND conname = ")
-                    .param(Param::Text(name.to_string()))
-                    .raw(") THEN 1 ELSE 0 END AS BIGINT)");
+                    .raw(") AND conname = canyon_n.name)");
             }
             Precheck::RowCount(table) => {
                 w.raw("SELECT CAST(pg_catalog.count(*) AS BIGINT) FROM (SELECT 1 FROM ")
@@ -209,8 +214,12 @@ impl DdlDialect for PgDialect {
                     .raw(" TO ")
                     .ident(to);
                 let mut out = vec![w.finish()];
-                // A UNIQUE Canyon named after the column follows it
-                for (old, new) in renamed_column_uniques(ctx.actual_table(table), table, from, to) {
+                // A UNIQUE or a foreign key Canyon named after the column follows it
+                let actual = ctx.actual_table(table);
+                let pairs = renamed_column_uniques(actual, table, from, to)
+                    .into_iter()
+                    .chain(renamed_column_foreign_keys(actual, table, from, to));
+                for (old, new) in pairs {
                     let mut w = W::new();
                     w.raw("ALTER TABLE ")
                         .qualified(table)

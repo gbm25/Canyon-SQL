@@ -3,11 +3,11 @@
 
 use super::introspection::read;
 use super::runner::{id, lock_for, params, q, rows};
-use crate::support::per_backend;
 use crate::support::test_db::TestDb;
+use crate::support::{is_mysql, per_backend};
 use canyon_migrations::model::ForeignKey;
 use canyon_sql::CanyonResult;
-use canyon_sql::connection::DbConnection;
+use canyon_sql::connection::{DatabaseType, DbConnection};
 use canyon_sql::runtime::tokio::{process::Command, time::timeout};
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -265,6 +265,68 @@ pub(crate) async fn startup_report_goes_through_tracing(datasource: &str) -> Can
 per_backend!(
     startup_report_goes_through_tracing,
     super::startup_report_goes_through_tracing
+);
+
+/// Without a transaction (MySQL) the plan's warnings are shown before the first
+/// statement, and the summary after the run doesn't repeat them. Elsewhere they're in
+/// the summary.
+pub(crate) async fn startup_warnings_before_a_mysql_run(datasource: &str) -> CanyonResult<()> {
+    TestDb::with(datasource, "startup_warn", async |db| {
+        let dir = AppDir::new(
+            db.name(),
+            &startup_toml(datasource, db.name(), ENABLED, None),
+        );
+        dir.run(APP, None).await.assert_ok("started");
+        // `name` narrower than its field (a warning), the foreign key gone (one statement)
+        let (narrow, drop_fk) = match db.db_type() {
+            #[cfg(feature = "mysql")]
+            DatabaseType::MySQL => (
+                "ALTER TABLE startup_leagues MODIFY COLUMN name varchar(100) NOT NULL",
+                "ALTER TABLE startup_players DROP FOREIGN KEY startup_players_league_fkey",
+            ),
+            #[cfg(feature = "postgres")]
+            DatabaseType::PostgreSql => (
+                "ALTER TABLE startup_leagues ALTER COLUMN name TYPE varchar(100)",
+                "ALTER TABLE startup_players DROP CONSTRAINT startup_players_league_fkey",
+            ),
+            #[cfg(feature = "mssql")]
+            DatabaseType::SqlServer => (
+                "ALTER TABLE startup_leagues ALTER COLUMN name nvarchar(100) NOT NULL",
+                "ALTER TABLE startup_players DROP CONSTRAINT startup_players_league_fkey",
+            ),
+        };
+        for sql in [narrow, drop_fk] {
+            db.conn().execute(sql, &[]).await?;
+        }
+        let app = dir.run(APP, None).await;
+        app.assert_ok("started");
+        let stderr = app.stderr();
+        let warning = "warning: startup_leagues.name is";
+        assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+        let before = "are about to run, and MySQL can't roll them back:";
+        let summary = format!("Migrations for datasource `{datasource}`: 1 statement applied");
+        let (at_warning, at_summary) = (stderr.find(warning), stderr.find(&summary));
+        assert!(at_summary.is_some(), "{stderr}");
+        if is_mysql(db.db_type()) {
+            assert!(stderr.contains(before), "{stderr}");
+            assert!(at_warning < at_summary, "shown first: {stderr}");
+        } else {
+            assert!(!stderr.contains(before), "{stderr}");
+            assert!(at_warning > at_summary, "in the summary: {stderr}");
+        }
+        assert_eq!(
+            read(db, &[]).await.model.tables[&q("startup_players")]
+                .foreign_keys
+                .len(),
+            1
+        );
+        Ok(())
+    })
+    .await
+}
+per_backend!(
+    startup_warnings_before_a_mysql_run,
+    super::startup_warnings_before_a_mysql_run
 );
 
 /// `at_startup = false` and `migrations = 'disabled'` leave a new database untouched.

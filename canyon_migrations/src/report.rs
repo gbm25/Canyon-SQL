@@ -76,6 +76,20 @@ pub struct DatasourceReport {
     pub duration: Duration,
     pub infos: Vec<Info>,
     pub warnings: Vec<Warning>,
+    /// The warnings were shown before the first statement (a run without a
+    /// transaction, MySQL): the report leaves them out.
+    pub warnings_shown: bool,
+}
+
+impl DatasourceReport {
+    /// The warnings the report shows: none when they were shown before the run.
+    pub fn warnings_to_show(&self) -> &[Warning] {
+        if self.warnings_shown {
+            &[]
+        } else {
+            &self.warnings
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -103,9 +117,36 @@ impl fmt::Display for Report {
                     ds.run_id
                 )?;
             }
-            write_notes(f, &ds.warnings, &ds.infos)?;
+            write_notes(f, ds.warnings_to_show(), &ds.infos)?;
         }
         Ok(())
+    }
+}
+
+/// Writes `text` to stderr, ignoring a failed write: a message that can't be shown
+/// isn't worth stopping a started app for (`eprint!` panics when the write fails, e.g.
+/// a pipe whose reader is gone).
+pub(crate) fn to_stderr(text: &str) {
+    use std::io::Write as _;
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
+}
+
+/// The plan's warnings, before a run without a transaction (MySQL) starts: a failed or
+/// killed run keeps what ran, and its report would never show them. Through
+/// `tracing` when a subscriber is set, else on stderr.
+pub(crate) fn warn_before_running(datasource: &str, warnings: &[Warning]) {
+    if tracing::dispatcher::has_been_set() {
+        for w in warnings {
+            tracing::warn!(datasource, "{w}");
+        }
+    } else {
+        let mut text = format!(
+            "Migrations for datasource `{datasource}` are about to run, and MySQL can't roll them back:\n"
+        );
+        for w in warnings {
+            text.push_str(&format!("  {w}\n"));
+        }
+        to_stderr(&text);
     }
 }
 
@@ -144,6 +185,7 @@ mod tests {
                     duration: Duration::from_millis(42),
                     infos: vec![tighten()],
                     warnings: vec![],
+                    warnings_shown: false,
                 },
                 DatasourceReport {
                     datasource: "sqlserver_docker".into(),
@@ -152,6 +194,7 @@ mod tests {
                     duration: Duration::from_millis(3),
                     infos: vec![],
                     warnings: vec![],
+                    warnings_shown: false,
                 },
             ],
         };
@@ -205,5 +248,33 @@ mod tests {
             ],
         };
         insta::assert_snapshot!(report.to_string());
+    }
+
+    #[test]
+    fn warnings_shown_before_the_run_stay_out_of_the_report() {
+        let warning = Warning::GrantsDontFollow {
+            from: q("player"),
+            to: q("players"),
+            left_on_old_name: true,
+        };
+        let mut ds = DatasourceReport {
+            datasource: "mysql_docker".into(),
+            run_id: "r".into(),
+            statements: 2,
+            duration: Duration::ZERO,
+            infos: vec![],
+            warnings: vec![warning],
+            warnings_shown: false,
+        };
+        let text = |ds: &DatasourceReport| {
+            Report {
+                datasources: vec![ds.clone()],
+            }
+            .to_string()
+        };
+        assert!(text(&ds).contains("warning: `player` becomes `players`"));
+        ds.warnings_shown = true;
+        assert!(!text(&ds).contains("warning:"), "{}", text(&ds));
+        assert!(ds.warnings_to_show().is_empty());
     }
 }
