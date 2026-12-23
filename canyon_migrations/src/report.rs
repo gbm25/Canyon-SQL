@@ -162,7 +162,7 @@ fn write_notes(f: &mut fmt::Formatter<'_>, warnings: &[Warning], infos: &[Info])
 mod tests {
     use super::*;
     use crate::model::Logical;
-    use crate::planning::test_support::{id, q};
+    use crate::test_support::{id, q};
     use canyon_core::types::SqlType;
 
     fn tighten() -> Info {

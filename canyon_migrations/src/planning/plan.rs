@@ -1613,21 +1613,28 @@ fn generated_conflicts<D: DdlDialect>(
     push_new(out, found);
 }
 
-#[cfg(all(test, feature = "postgres", feature = "mssql", feature = "mysql"))]
+#[cfg(test)]
 mod tests {
+    // Each test is gated by the backends it names: with fewer backends some helpers go unused
+    #![cfg_attr(
+        not(all(feature = "postgres", feature = "mssql", feature = "mysql")),
+        allow(dead_code, unused_imports)
+    )]
     use super::*;
     use crate::dialect::{NAME_TRIES, fk_names, uq_names};
     use crate::model::*;
     use crate::planning::diff::{KeyValue, diff};
     use crate::planning::rename::{Previous, Renames};
-    use crate::planning::test_support::{id, introspected, q};
     use crate::planning::{ModelIssue, NotRestorable, prepare};
-    use canyon_core::query::querybuilder::syntax::dialect::{MsSql, MySql, PgDialect};
+    use crate::test_support::{id, introspected, models, q};
+    #[cfg(feature = "mssql")]
+    use canyon_core::query::querybuilder::syntax::dialect::MsSql;
+    #[cfg(feature = "mysql")]
+    use canyon_core::query::querybuilder::syntax::dialect::MySql;
+    #[cfg(feature = "postgres")]
+    use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
     use canyon_core::types::SqlType::{self, *};
 
-    fn models(tables: Vec<TableDef>) -> SchemaModel {
-        SchemaModel::from_tables(tables).unwrap()
-    }
     fn league_with(id_ty: SqlType, generated: Option<Generated>) -> TableDef {
         TableDef::builder("League", "league")
             .column("id", id_ty, false)
@@ -1780,6 +1787,7 @@ mod tests {
         assert_eq!((phase(&drop), phase(&add)), (6, 8));
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql"))]
     #[test]
     fn a_dropped_unique_takes_the_foreign_keys_to_it_along() {
         // Another UNIQUE on `code` stays: the key goes back on it
@@ -1800,6 +1808,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_unique_a_foreign_key_still_needs_is_a_conflict() {
         // `entries` has no entity: its key stays, and nothing else holds `code` unique
@@ -1822,6 +1831,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "postgres", feature = "mysql"))]
     #[test]
     fn mysql_also_drops_the_foreign_keys_on_the_unique_columns() {
         // MySQL may use the unique index as the foreign key's own index (error 1553)
@@ -1852,6 +1862,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn sql_server_drops_and_adds_back_a_unique_around_a_column_change() {
         // A type change on Canyon's unique, NOT NULL on a hand-made one
@@ -1908,6 +1919,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn rows_sharing_a_value_block_a_new_unique() {
         let want = models(vec![details(true)]);
@@ -1928,6 +1940,7 @@ mod tests {
         assert!(ok::<PgDialect>(&want, &have).ops.len() == 1);
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_fill_value_repeats_in_a_new_unique_column() {
         let mut want = details(false);
@@ -1960,6 +1973,7 @@ mod tests {
         assert!(run::<PgDialect>(&want, &have, &found(1), &decisions).is_ok());
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql"))]
     #[test]
     fn a_fill_into_a_column_with_a_unique_is_a_conflict() {
         // The UPDATE runs while the UNIQUE is there: every NULL row gets one value
@@ -1995,6 +2009,7 @@ mod tests {
         assert!(run::<PgDialect>(&want, &have, &PrecheckResults::default(), &decisions).is_ok());
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn sql_server_takes_one_null_in_a_new_unique_column() {
         let mut want = details(false);
@@ -2020,6 +2035,7 @@ mod tests {
         assert!(run::<MySql>(&want, &have, &found(2), &d).is_ok());
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn a_sql_server_rebuild_keeps_the_uniques() {
         let keyed = |generated| {
@@ -2077,6 +2093,7 @@ mod tests {
         (want, have)
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn a_primary_key_a_foreign_key_still_needs_is_a_conflict() {
         let (want, have) = moved_key(false, false);
@@ -2101,6 +2118,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "postgres", feature = "mysql"))]
     #[test]
     fn a_moved_primary_key_cycles_the_foreign_key_onto_a_unique_left_behind() {
         let (want, have) = moved_key(true, true);
@@ -2134,14 +2152,18 @@ mod tests {
         }]
     }
 
+    /// On every backend this build has.
     fn on_every_backend(want: &SchemaModel, have: &SchemaModel, expected: &[Conflict]) {
         let found = PrecheckResults::default();
         let d = Decisions::from_config(true, u64::MAX);
+        #[cfg(feature = "postgres")]
         assert_eq!(
             run::<PgDialect>(want, have, &found, &d).unwrap_err(),
             expected
         );
+        #[cfg(feature = "mssql")]
         assert_eq!(run::<MsSql>(want, have, &found, &d).unwrap_err(), expected);
+        #[cfg(feature = "mysql")]
         assert_eq!(run::<MySql>(want, have, &found, &d).unwrap_err(), expected);
     }
 
@@ -2166,6 +2188,7 @@ mod tests {
         on_every_backend(&want, &have, &not_restorable(NotRestorable::NoAlter));
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn a_foreign_key_left_with_the_old_type_is_not_cycled() {
         // `t0.id_old` (the key `s1.t1.id` points at) becomes bigint; `s1.t1` has no entity
@@ -2197,6 +2220,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn a_managed_foreign_key_with_options_is_not_cycled() {
         // Both sides become bigint: the key between them has to go and come back, and
@@ -2234,6 +2258,7 @@ mod tests {
         on_every_backend(&want, &have, &not_restorable(NotRestorable::NoAlter));
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_foreign_key_dropped_for_good_needs_nothing_restored() {
         // A managed key the model no longer has: dropped, never added back
@@ -2249,6 +2274,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_managed_foreign_key_to_a_dropped_unique_is_left_to_validation() {
         // `entries` has an entity: validation says what to do, the planner adds nothing
@@ -2272,6 +2298,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_column_rename_renames_canyon_uniques_so_the_name_is_free_again() {
         // `slug` becomes `handle` (unique kept); a new `slug` gets its own unique
@@ -2310,6 +2337,7 @@ mod tests {
         assert_eq!(names, ["t_handle_ukey=t_handle_ukey", "t_slug_ukey="]);
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_freed_name_stays_free_when_the_plan_also_cycles_a_key() {
         // `t.slug` → `handle` frees `t_slug_ukey` for a new `slug`; elsewhere an undeclared
@@ -2352,6 +2380,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mysql")]
     #[test]
     fn mysql_foreign_keys_on_a_left_prefix_of_a_changing_primary_key() {
         // `x.da` points at `t(a)`, the left part of the key `(a, b)` that becomes `(a, c)`
@@ -2388,6 +2417,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mysql")]
     #[test]
     fn mysql_foreign_keys_on_a_left_prefix_come_back_only_on_a_whole_key() {
         // `x.da` points at `details(a)` through `(a, b)`; `(a, b)` goes and `(a, c)` is
@@ -2425,6 +2455,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mysql")]
     #[test]
     fn mysql_a_type_change_cycles_a_key_on_a_left_part_only_if_it_comes_back() {
         // `x.da` points at `details(a)` through `(a, c)` (MySQL 8.0 took it); `a` takes
@@ -2469,6 +2500,7 @@ mod tests {
         assert!(run::<MySql>(&want, &have, &PrecheckResults::default(), &allow).is_ok());
     }
 
+    #[cfg(all(feature = "postgres", feature = "mysql"))]
     #[test]
     fn mysql_foreign_keys_come_back_only_on_a_key_in_the_same_order() {
         // `x (da, db)` points at `details (a, b)`; Canyon's `(a, b)` goes and a hand-made
@@ -2513,6 +2545,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn a_rebuild_sees_the_foreign_keys_cycled_before_it() {
         // `e2` (no entity) points at `code` through a unique index; `code` changes type
@@ -2557,6 +2590,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "mysql")]
     #[test]
     fn mysql_foreign_keys_on_a_left_prefix_of_a_dropped_unique() {
         // InnoDB lets `x.da` reference `details(a)` through the index `(a, b)`
@@ -2630,6 +2664,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql"))]
     #[test]
     fn a_taken_unique_name_moves_to_the_next_free_one() {
         let want = models(vec![details(true)]);
@@ -2674,6 +2709,7 @@ mod tests {
         assert_eq!(unique_names(&plan), [Some(id("details_code_2_ukey"))]);
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn a_taken_foreign_key_name_moves_to_the_next_free_one() {
         let want = models(vec![league(), player()]);
@@ -2708,6 +2744,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "mysql")]
     #[test]
     fn every_name_of_a_series_cut_with_a_hash_taken_is_a_conflict() {
         // Over the identifier limit with `_2_`: the fixed list of 9 cut names
@@ -2750,6 +2787,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_fallback_name_another_new_key_holds_is_skipped() {
         // `t` gets keys on `a` and on `a_2`; `t_a_fkey` is taken in the database, and
@@ -2787,6 +2825,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn foreign_key_names_are_per_table_on_postgres_only() {
         // `other` has a key named `player_league_fkey` already
@@ -2821,6 +2860,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "postgres", feature = "mysql"))]
     #[test]
     fn a_new_key_skips_the_name_mysql_leaves_on_a_renamed_column() {
         // `league` becomes `division`, and a new `league` column gets a key too
@@ -2860,6 +2900,7 @@ mod tests {
         assert_eq!(new_key_name(pg.unwrap()), Some(None));
     }
 
+    #[cfg(feature = "mysql")]
     #[test]
     fn a_foreign_key_added_back_under_a_new_name_skips_a_name_the_model_has() {
         // MySQL renames `player` to `players`; another table's key is called
@@ -2884,6 +2925,7 @@ mod tests {
         assert_eq!(names, [Some(id("players_league_2_fkey"))]);
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_unique_name_the_plan_frees_first_is_not_taken() {
         // `old` goes to `details2`, its unique with it; a new `old` wants the old name
@@ -2910,6 +2952,7 @@ mod tests {
         assert!(finalize::<PgDialect>(out, &found, &Decisions::default(), Vec::new()).is_ok());
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql"))]
     #[test]
     fn a_name_another_table_holds_stays_taken_for_a_postgres_rename() {
         // `other` has a key named `players_league_fkey` by hand; the database answers
@@ -2952,6 +2995,7 @@ mod tests {
         assert_eq!(taken(plan), Vec::<Ident>::new());
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn numbered_unique_names_follow_a_rename_and_skip_names_the_database_has() {
         // `details_code_2_ukey` (its first name was taken when it was added); `details`
@@ -3016,6 +3060,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn a_sql_server_rebuild_would_lose_a_unique_index_a_foreign_key_uses() {
         // `entries` points at `code`, unique through an index introspection can't see
@@ -3186,6 +3231,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn same_phase_goes_by_table_then_diff_order() {
         let actual = models(vec![
@@ -3207,6 +3253,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn chained_table_renames_keep_the_diff_order() {
         let actual = models(vec![
@@ -3235,6 +3282,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn moves_then_table_renames_then_column_renames() {
         let nick = |mut t: TableDef| {
@@ -3278,6 +3326,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     fn planned(previous: SchemaModel, actual: SchemaModel, desired: SchemaModel) -> Vec<String> {
         let decisions = Decisions::default();
         let prepared = crate::planning::prepare::<PgDialect>(
@@ -3299,6 +3348,7 @@ mod tests {
         lines(&plan)
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_moved_table_keeps_its_self_reference() {
         let node = |schema: Option<&str>| {
@@ -3324,6 +3374,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_table_moves_back_to_the_default_schema() {
         let mut league_s = league();
@@ -3352,6 +3403,7 @@ mod tests {
         models(vec![l])
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn not_null_column_on_a_table_with_rows_needs_a_value() {
         let actual = models(vec![introspected(league())]);
@@ -3385,6 +3437,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn nulls_block_not_null_unless_filled() {
         let actual = models(vec![introspected(
@@ -3417,6 +3470,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn destructive_ops_need_a_decision() {
         let mut have = introspected(league());
@@ -3446,6 +3500,7 @@ mod tests {
         assert_eq!(lines(&plan), ["10 drop column league.old"]);
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn failed_prechecks_name_the_columns_after_the_renames() {
         // Narrowing, text shortening and a new key on a renamed table
@@ -3528,6 +3583,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn fill_value_key_comes_from_the_op_after_the_rename() {
         let actual = models(vec![introspected(league())]);
@@ -3578,6 +3634,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn orphans_found_on_an_existing_column_block_the_foreign_key() {
         let with_team = |t: TableDef| TableDef {
@@ -3619,6 +3676,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_fill_value_for_a_new_foreign_key_must_exist_in_the_target() {
         // league has rows; the new NOT NULL `team` gets 7 on every row, and `team` exists
@@ -3708,6 +3766,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn nulls_filled_under_a_new_foreign_key_must_find_the_value() {
         // league.team exists, nullable, with NULLs; it becomes NOT NULL with 7 over the
@@ -3796,6 +3855,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn rows_found_for_a_foreign_key_are_orphans() {
         // Existing column, new target table: `NonNull`
@@ -3855,6 +3915,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn checked_change_without_prechecks_has_nothing_to_ask() {
         let actual = models(vec![plain("t", &[("a", Int, true)])]);
@@ -3881,6 +3942,7 @@ mod tests {
         assert_eq!(lines(&plan), ["7 make t.a nullable"]);
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_constant_fill_in_a_new_primary_key_repeats_from_two_rows() {
         let actual = models(vec![plain("t", &[("b", Int, false)])]);
@@ -3926,6 +3988,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn fill_value_must_match_the_column_type() {
         let actual = models(vec![introspected(league())]);
@@ -4018,6 +4081,7 @@ mod tests {
         d
     }
 
+    #[cfg(all(feature = "mssql", feature = "mysql"))]
     #[test]
     fn a_character_column_canyon_doesnt_map_takes_a_text_fill() {
         let varchar = NativeType::new("varchar", Some(Length::Chars(20)), None, "varchar(20)");
@@ -4056,6 +4120,7 @@ mod tests {
         assert!(run::<MySql>(&desired, &actual, &nulls, &d).is_ok());
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn a_column_no_value_binds_to_is_filled_by_hand() {
         let datetime = NativeType::named("datetime", "datetime");
@@ -4090,6 +4155,7 @@ mod tests {
         (models(vec![want]), actual)
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_fill_over_the_nulls_of_a_new_key_column_repeats_from_two_rows() {
         let nulls = |n| {
@@ -4123,6 +4189,7 @@ mod tests {
         assert!(run::<PgDialect>(&desired, &actual, &PrecheckResults::default(), &fill).is_ok());
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_new_filled_column_next_to_an_existing_one_in_a_new_key_repeats_from_two_rows() {
         let actual = models(vec![plain("t", &[("a", Int, false)])]);
@@ -4222,6 +4289,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn a_rebuild_after_a_type_change_drops_the_text_collation() {
         let mut have = introspected(league_with(Int, None));
@@ -4249,6 +4317,7 @@ mod tests {
         assert_eq!(code.extra.collation, None);
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn conflicts_passed_in_come_back_with_the_planner_ones() {
         let mut have = introspected(league());
@@ -4286,6 +4355,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn an_op_the_model_cant_apply_is_reported_not_planned() {
         let actual = models(vec![plain("t", &[("a", Int, true)])]);
@@ -4324,6 +4394,7 @@ mod tests {
         )
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql"))]
     #[test]
     fn key_column_type_change_drops_and_adds_the_keys_around_it() {
         let (desired, actual) = widened();
@@ -4358,6 +4429,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn readded_foreign_key_keeps_a_hand_given_name() {
         let (desired, mut actual) = widened();
@@ -4376,6 +4448,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn foreign_keys_to_a_dropped_primary_key_are_dropped_and_added_back() {
         let key = |a: &str, b: &str| PrimaryKey {
@@ -4421,6 +4494,7 @@ mod tests {
         )
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn mysql_stops_before_an_identity_renumbers_a_zero() {
         let (desired, actual) = identity_added();
@@ -4444,6 +4518,7 @@ mod tests {
         assert!(run::<MsSql>(&desired, &actual, &zero, &d).is_ok());
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn sql_server_rebuilds_a_table_to_add_an_identity() {
         let (desired, actual) = identity_added();
@@ -4479,6 +4554,7 @@ mod tests {
         assert!(run::<MsSql>(&desired, &actual, &big, &d).is_ok());
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql"))]
     #[test]
     fn a_rebuild_stops_on_masked_columns_the_login_cant_read() {
         let (desired, actual) = identity_added();
@@ -4538,6 +4614,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn postgres_adds_the_identity_in_place() {
         let (desired, actual) = identity_added();
@@ -4546,6 +4623,7 @@ mod tests {
         assert_eq!(lines(&plan), ["9 make league.id generated by the database"]);
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn rebuild_drops_and_adds_back_the_tables_own_foreign_keys() {
         let desired = models(vec![league(), player()]);
@@ -4567,6 +4645,7 @@ mod tests {
         assert!(from.foreign_keys.is_empty() && to.foreign_keys.is_empty());
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn moving_the_identity_to_another_column_is_one_rebuild() {
         let desired = models(vec![
@@ -4614,6 +4693,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn dropping_the_identity_is_a_rebuild_too() {
         let desired = models(vec![league_with(Int, None)]);
@@ -4629,6 +4709,7 @@ mod tests {
         assert_eq!(to.primary_key.as_ref().unwrap().generated, None);
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn rename_and_rebuild_in_one_plan() {
         // `player` becomes `gamer` and `league` gets an identity: the FK is dropped by
@@ -4661,6 +4742,7 @@ mod tests {
         assert!(matches!(&plan.ops[3].op, Op::AddForeignKey { key, .. } if key.name.is_none()));
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn key_type_change_on_a_rebuilt_table_drops_each_key_once() {
         let desired = models(vec![
@@ -4686,8 +4768,8 @@ mod tests {
         );
     }
 
-    /// The warnings of the plan from `actual` to `desired` on `dialect` (`pg`, `mssql`,
-    /// anything else = MySQL).
+    /// The warnings of the plan from `actual` to `desired` on `dialect` (`pg`, `mssql` or
+    /// `mysql`; one this build doesn't have panics).
     fn plan_warnings(
         desired: &SchemaModel,
         actual: &SchemaModel,
@@ -4697,13 +4779,18 @@ mod tests {
         let out = diff_of(desired, actual, renames);
         let (found, d) = (PrecheckResults::default(), Decisions::default());
         let plan = match dialect {
+            #[cfg(feature = "postgres")]
             "pg" => finalize::<PgDialect>(out, &found, &d, Vec::new()),
+            #[cfg(feature = "mssql")]
             "mssql" => finalize::<MsSql>(out, &found, &d, Vec::new()),
-            _ => finalize::<MySql>(out, &found, &d, Vec::new()),
+            #[cfg(feature = "mysql")]
+            "mysql" => finalize::<MySql>(out, &found, &d, Vec::new()),
+            other => panic!("no dialect `{other}` in this build"),
         };
         plan.unwrap_or_else(|c| panic!("{c:?}")).warnings
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn a_sql_server_rebuild_warns_that_the_grants_go() {
         // `player` loses its identity: SQL Server rebuilds it, the others change it in place
@@ -4761,6 +4848,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn a_rebuild_warns_for_its_own_table_only() {
         // `league` is rebuilt; `player` is renamed and keeps its grants, or moved and
@@ -4801,6 +4889,7 @@ mod tests {
 
     // --- MySQL identity under a foreign key ---
 
+    #[cfg(feature = "mysql")]
     #[test]
     fn mysql_drops_the_foreign_keys_to_a_column_getting_an_identity() {
         let (desired, actual) = identity_added();
@@ -4816,6 +4905,7 @@ mod tests {
         assert!(matches!(&plan.ops[2].op, Op::AddForeignKey { key, .. } if key.name.is_none()));
     }
 
+    #[cfg(all(feature = "postgres", feature = "mysql"))]
     #[test]
     fn mysql_drops_the_foreign_keys_to_a_column_losing_its_identity() {
         let desired = models(vec![league_with(Int, None), player()]);
@@ -4833,6 +4923,7 @@ mod tests {
         assert_eq!(lines(&plan), ["5 stop generating league.id"]);
     }
 
+    #[cfg(all(feature = "postgres", feature = "mysql"))]
     #[test]
     fn mysql_drops_the_own_foreign_key_of_a_column_getting_an_identity() {
         let profile = |generated| {
@@ -4859,6 +4950,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mysql")]
     #[test]
     fn mysql_identity_change_keeps_a_hand_given_name_and_drops_by_the_old_names() {
         let desired = models(vec![league(), player_with("gamer", Int)]);
@@ -4890,6 +4982,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mysql")]
     #[test]
     fn mysql_identity_and_type_change_drop_the_key_once() {
         let desired = models(vec![
@@ -4912,6 +5005,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mysql")]
     #[test]
     fn mysql_keeps_the_foreign_key_through_a_nullability_change() {
         let desired = models(vec![league(), player_with("player", Int)]);
@@ -4933,6 +5027,7 @@ mod tests {
         )
     }
 
+    #[cfg(all(feature = "postgres", feature = "mysql"))]
     #[test]
     fn generated_column_is_not_rewritten_where_the_dialect_restates_it() {
         let desired = models(vec![scored(false)]);
@@ -4963,6 +5058,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn generated_column_is_never_filled() {
         let desired = models(vec![scored(false)]);
@@ -4991,6 +5087,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn sql_server_wont_rebuild_a_table_with_a_computed_column() {
         let mut want = scored(true);
@@ -5022,6 +5119,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn type_change_on_a_table_with_generated_columns() {
         let desired = models(vec![plain(
@@ -5061,6 +5159,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn blocked_drop_still_reports_the_generated_column() {
         let desired = models(vec![plain("t", &[("total", Int, true)])]);
@@ -5083,6 +5182,7 @@ mod tests {
         }));
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn dropping_a_column_of_a_table_with_generated_columns() {
         let desired = models(vec![plain("t", &[("total", Int, true)])]);
@@ -5133,6 +5233,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn mysql_drops_and_adds_back_the_canyon_foreign_keys_of_a_renamed_table() {
         let want = || vec![league(), with_captain("players")];
@@ -5163,6 +5264,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "mysql")]
     #[test]
     fn mysql_keeps_a_hand_named_foreign_key_through_a_table_rename() {
         let mut have = with_captain("player");
@@ -5183,6 +5285,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "postgres", feature = "mysql"))]
     #[test]
     fn mysql_keeps_a_foreign_key_with_options_through_a_table_rename() {
         // Adding it back would lose `ON DELETE CASCADE`: MySQL keeps it through the
@@ -5205,6 +5308,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn a_column_rename_is_one_op_on_every_backend() {
         let mut want = player();
@@ -5240,6 +5344,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn a_sql_server_rebuild_drops_a_key_by_its_name_before_the_column_rename() {
         // The column rename renames the key in phase 2; the rebuild drops it in phase 1
@@ -5261,6 +5366,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn moves_and_renames_warn_where_the_database_drops_the_grants() {
         let table = |name: &str| {

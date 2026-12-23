@@ -40,23 +40,28 @@ use canyon_core::connection::db_connector::DatabaseConnector;
 use canyon_core::error::CanyonError;
 use std::sync::OnceLock;
 
-/// Runs `$body` with `$D` set to the dialect of the backend `$db`.
+/// Runs `$body` with `$D` set to the dialect of the backend `$db` (a `DatabaseType`).
+///
+/// For Canyon's tests. Its `cfg`s are read in the crate that calls it, so that crate
+/// needs the same backend features as this one (Canyon's `tests` crate has them).
+#[doc(hidden)]
+#[macro_export]
 macro_rules! with_dialect {
     ($db:expr, $D:ident => $body:expr) => {
         match $db {
             #[cfg(feature = "postgres")]
-            canyon_core::connection::database_type::DatabaseType::PostgreSql => {
-                type $D = canyon_core::query::querybuilder::syntax::dialect::PgDialect;
+            $crate::__private::DatabaseType::PostgreSql => {
+                type $D = $crate::__private::PgDialect;
                 $body
             }
             #[cfg(feature = "mssql")]
-            canyon_core::connection::database_type::DatabaseType::SqlServer => {
-                type $D = canyon_core::query::querybuilder::syntax::dialect::MsSql;
+            $crate::__private::DatabaseType::SqlServer => {
+                type $D = $crate::__private::MsSql;
                 $body
             }
             #[cfg(feature = "mysql")]
-            canyon_core::connection::database_type::DatabaseType::MySQL => {
-                type $D = canyon_core::query::querybuilder::syntax::dialect::MySql;
+            $crate::__private::DatabaseType::MySQL => {
+                type $D = $crate::__private::MySql;
                 $body
             }
         }
@@ -593,9 +598,23 @@ pub async fn plan_models(
     targets: &[Target<'_>],
     desired: &[TableDef],
 ) -> Result<PlanReport, MigrationError> {
+    plan_models_with(targets, desired, None).await
+}
+
+/// [`plan_models`] with the same `decisions` for every datasource instead of the ones
+/// from `canyon.toml`.
+#[doc(hidden)]
+pub async fn plan_models_with(
+    targets: &[Target<'_>],
+    desired: &[TableDef],
+    decisions: Option<&Decisions>,
+) -> Result<PlanReport, MigrationError> {
     let mut datasources = Vec::with_capacity(targets.len());
     for t in targets {
-        let staged = stage(t, desired, &Decisions::from_settings(&t.settings), false).await?;
+        let decisions = decisions
+            .cloned()
+            .unwrap_or_else(|| Decisions::from_settings(&t.settings));
+        let staged = stage(t, desired, &decisions, false).await?;
         let outcome = match staged.conflicts() {
             [] => with_dialect!(staged.db_type(), D => staged.render::<D>()).map(Ok),
             conflicts => Ok(Err(conflicts.to_vec())),
@@ -965,9 +984,9 @@ async fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialect::fixtures::{id, q};
     use crate::model::{ColumnDef, Logical};
     use crate::op::ConfirmKey;
+    use crate::test_support::{id, q};
     #[cfg(all(not(feature = "postgres"), not(feature = "mssql"), feature = "mysql"))]
     use canyon_core::connection::datasources::MySQLAuth;
     #[cfg(feature = "postgres")]

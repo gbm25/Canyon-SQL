@@ -457,7 +457,7 @@ impl From<MigrationError> for CanyonError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::planning::test_support::{id, q};
+    use crate::test_support::{id, q};
     use canyon_core::error::{ConfigurationError, QueryError};
     use std::error::Error;
 

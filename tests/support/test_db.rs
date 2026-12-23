@@ -5,6 +5,7 @@
 //! also when the test fails (not when the test is cancelled, see `with`). Names are `canyon_test_<unix-secs>_<random>_<tag>`,
 //! so [`sweep_stale`] can drop the ones a crashed run left behind.
 
+use super::Backend;
 use canyon_sql::connection::{DatabaseConnector, DatabaseType, DbConnection};
 use canyon_sql::core::{Canyon, CanyonRows};
 use canyon_sql::runtime::futures::FutureExt;
@@ -223,6 +224,11 @@ impl TestDb {
         self.db_type
     }
 
+    #[cfg_attr(not(feature = "migrations"), allow(dead_code))]
+    pub fn backend(&self) -> Backend {
+        Backend::of(self.db_type)
+    }
+
     /// A second schema for this test. On MySQL a schema is a database, so it gets
     /// this database's name as prefix and `cleanup` drops it too.
     ///
@@ -234,10 +240,8 @@ impl TestDb {
             is_valid_schema_suffix(suffix),
             "schema suffix must be 1 to {MAX_SCHEMA_SUFFIX_LEN} characters of [a-z0-9_]: {suffix}"
         );
-        match self.db_type {
-            #[cfg(feature = "mysql")]
-            DatabaseType::MySQL => format!("{}_{suffix}", self.name),
-            #[allow(unreachable_patterns)]
+        match self.backend() {
+            Backend::Mysql => format!("{}_{suffix}", self.name),
             _ => suffix.to_owned(),
         }
     }
@@ -273,7 +277,7 @@ pub async fn with_fixed_schema<T>(
     body: impl AsyncFnOnce(&TestDb) -> CanyonResult<T>,
 ) -> CanyonResult<T> {
     TestDb::with(datasource, tag, async |db| {
-        let mysql = super::is_mysql(db.db_type());
+        let mysql = db.backend() == Backend::Mysql;
         if mysql {
             drop_database(datasource, schema).await?;
         }
@@ -355,27 +359,22 @@ pub async fn drop_database(datasource: &str, name: &str) -> CanyonResult<()> {
 // Database names can't be bound parameters: only names made by `db_name` get here
 fn create_sql(db_type: DatabaseType, name: &str) -> String {
     assert!(is_safe_name(name), "not a test database name: {name}");
-    match db_type {
-        #[cfg(feature = "postgres")]
-        DatabaseType::PostgreSql => format!("CREATE DATABASE \"{name}\""),
-        #[cfg(feature = "mssql")]
-        DatabaseType::SqlServer => format!("CREATE DATABASE [{name}]"),
-        #[cfg(feature = "mysql")]
-        DatabaseType::MySQL => format!("CREATE DATABASE `{name}`"),
+    match Backend::of(db_type) {
+        Backend::Pg => format!("CREATE DATABASE \"{name}\""),
+        Backend::Mssql => format!("CREATE DATABASE [{name}]"),
+        Backend::Mysql => format!("CREATE DATABASE `{name}`"),
     }
 }
 
 fn drop_sql(db_type: DatabaseType, name: &str) -> String {
     assert!(is_safe_name(name), "not a test database name: {name}");
-    match db_type {
-        #[cfg(feature = "postgres")]
-        DatabaseType::PostgreSql => format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"),
+    match Backend::of(db_type) {
+        Backend::Pg => format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"),
         // Two sessions dropping the same database kill each other (`ROLLBACK IMMEDIATE`),
         // so the drop holds a lock named after it; the one that waited finds it gone.
         // Applocks belong to the current database: this works because every drop runs
         // from the datasource's database (`master` in `tests/canyon.toml`)
-        #[cfg(feature = "mssql")]
-        DatabaseType::SqlServer => format!(
+        Backend::Mssql => format!(
             "DECLARE @locked INT; \
              EXEC @locked = sp_getapplock @Resource = N'{name}', @LockMode = 'Exclusive', \
              @LockOwner = 'Session', @LockTimeout = 60000; \
@@ -389,19 +388,15 @@ fn drop_sql(db_type: DatabaseType, name: &str) -> String {
              THROW; END CATCH; \
              EXEC sp_releaseapplock @Resource = N'{name}', @LockOwner = 'Session';"
         ),
-        #[cfg(feature = "mysql")]
-        DatabaseType::MySQL => format!("DROP DATABASE IF EXISTS `{name}`"),
+        Backend::Mysql => format!("DROP DATABASE IF EXISTS `{name}`"),
     }
 }
 
 fn list_sql(db_type: DatabaseType) -> &'static str {
-    match db_type {
-        #[cfg(feature = "postgres")]
-        DatabaseType::PostgreSql => "SELECT datname FROM pg_database WHERE datname LIKE $1",
-        #[cfg(feature = "mssql")]
-        DatabaseType::SqlServer => "SELECT name FROM sys.databases WHERE name LIKE @P1",
-        #[cfg(feature = "mysql")]
-        DatabaseType::MySQL => {
+    match Backend::of(db_type) {
+        Backend::Pg => "SELECT datname FROM pg_database WHERE datname LIKE $1",
+        Backend::Mssql => "SELECT name FROM sys.databases WHERE name LIKE @P1",
+        Backend::Mysql => {
             "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME LIKE ?"
         }
     }
@@ -530,19 +525,16 @@ pub async fn list_test_logins(datasource: &str) -> CanyonResult<Vec<(String, u64
 /// If `name` isn't a test login's name.
 pub async fn drop_login(datasource: &str, name: &str) -> CanyonResult<()> {
     let admin = Canyon::instance()?.get_connection(datasource)?;
-    let sql = match admin.get_db_type() {
-        #[cfg(feature = "postgres")]
-        DatabaseType::PostgreSql => {
+    let sql = match Backend::of(admin.get_db_type()) {
+        Backend::Pg => {
             assert!(is_safe_name(name), "not a test login: {name}");
             format!("DROP ROLE IF EXISTS \"{name}\"")
         }
-        #[cfg(feature = "mssql")]
-        DatabaseType::SqlServer => {
+        Backend::Mssql => {
             assert!(is_safe_name(name), "not a test login: {name}");
             format!("IF SUSER_ID(N'{name}') IS NOT NULL DROP LOGIN [{name}]")
         }
-        #[cfg(feature = "mysql")]
-        DatabaseType::MySQL => {
+        Backend::Mysql => {
             assert!(is_mysql_test_user(name), "not a test login: {name}");
             format!("DROP USER IF EXISTS '{name}'@'%'")
         }

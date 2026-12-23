@@ -1,193 +1,21 @@
 //! `#[canyon_sql::main]` migrates at startup: the apps in `tests/fixtures/`, each run from
 //! a temp dir (outside the repo) whose `canyon.toml` points at one throwaway database.
 
-use super::introspection::read;
-use super::runner::{id, lock_for, params, q, rows};
+use crate::support::Backend;
+use crate::support::migrations::apps::*;
+use crate::support::migrations::*;
+use crate::support::per_backend;
 use crate::support::test_db::TestDb;
-use crate::support::{is_mysql, per_backend};
 use canyon_migrations::model::ForeignKey;
 use canyon_sql::CanyonResult;
-use canyon_sql::connection::{DatabaseType, DbConnection};
-use canyon_sql::runtime::tokio::{process::Command, time::timeout};
-use std::path::{Path, PathBuf};
-use std::process::Output;
-use std::time::Duration;
+use canyon_sql::connection::DbConnection;
 
-pub(crate) const APP: &str = env!("CARGO_BIN_EXE_startup_app");
-pub(crate) const EMPTY: &str = env!("CARGO_BIN_EXE_startup_empty");
 const DUPLICATE: &str = env!("CARGO_BIN_EXE_startup_duplicate");
 const TRACED: &str = env!("CARGO_BIN_EXE_startup_traced");
-const HISTORY: &str = "canyon_migration_history";
-pub(crate) const ENABLED: &str = "'enabled'";
-pub(crate) const NOT_AT_STARTUP: &str = "{ enabled = true, at_startup = false }";
-
-/// The `[[canyon_sql.datasources]]` block of `datasource` in `tests/canyon.toml` (the
-/// file `test.sh` points at the local servers), without its header.
-pub(crate) fn datasource_block(datasource: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("canyon.toml");
-    let config = std::fs::read_to_string(&path).expect("tests/canyon.toml is readable");
-    let name = format!("name = '{datasource}'");
-    (config.split("[[canyon_sql.datasources]]"))
-        .find(|block| block.lines().any(|l| l.trim() == name))
-        .unwrap_or_else(|| panic!("`{datasource}` isn't in tests/canyon.toml"))
-        .to_owned()
-}
-
-/// A config with `datasource` pointed at `db_name` and the given `migrations` value;
-/// `port` replaces the host and port with `127.0.0.1:port`.
-pub(crate) fn startup_toml(
-    datasource: &str,
-    db_name: &str,
-    migrations: &str,
-    port: Option<u16>,
-) -> String {
-    let mut out = String::from("[canyon_sql]\n\n[[canyon_sql.datasources]]");
-    for line in datasource_block(datasource).lines() {
-        let key = line.split('=').next().unwrap_or("").trim();
-        match (key, port) {
-            ("db_name", _) => {
-                out.push_str(&format!(
-                    "\ndb_name = '{db_name}'\nmigrations = {migrations}"
-                ));
-            }
-            ("host", Some(_)) => out.push_str("\nhost = '127.0.0.1'"),
-            ("port", Some(port)) => out.push_str(&format!("\nport = {port}")),
-            _ => {
-                out.push('\n');
-                out.push_str(line);
-            }
-        }
-    }
-    out
-}
-
-/// A temp dir with a `canyon.toml`, removed on drop.
-pub(crate) struct AppDir(PathBuf);
-
-impl AppDir {
-    pub(crate) fn new(name: &str, toml: &str) -> Self {
-        let dir = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&dir).expect("the temp dir can be created");
-        let dir = Self(dir);
-        dir.write(toml);
-        dir
-    }
-
-    pub(crate) fn write(&self, toml: &str) {
-        std::fs::write(self.0.join("canyon.toml"), toml).expect("canyon.toml can be written");
-    }
-
-    /// Runs `bin` here, with `STARTUP_APP_MODE` set to `mode`.
-    pub(crate) async fn run(&self, bin: &str, mode: Option<&str>) -> App {
-        let mut command = Command::new(bin);
-        match mode {
-            Some(mode) => command.env("STARTUP_APP_MODE", mode),
-            None => command.env_remove("STARTUP_APP_MODE"),
-        };
-        self.output(command).await
-    }
-
-    /// Runs `bin` here with `args`.
-    pub(crate) async fn run_args(&self, bin: &str, args: &[&str]) -> App {
-        let mut command = Command::new(bin);
-        command.args(args);
-        self.output(command).await
-    }
-
-    /// Runs `bin` here with `args`, writing `input` to its stdin and then closing it.
-    pub(crate) async fn run_with_input(&self, bin: &str, args: &[&str], input: &str) -> App {
-        use canyon_sql::runtime::tokio::io::AsyncWriteExt;
-        use std::process::Stdio;
-        let mut command = Command::new(bin);
-        command
-            .args(args)
-            .current_dir(&self.0)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().expect("the app starts");
-        let mut stdin = child.stdin.take().expect("a piped stdin");
-        // An app that stopped before reading closes the pipe: its output tells why
-        let _ = stdin.write_all(input.as_bytes()).await;
-        drop(stdin);
-        let output = timeout(Duration::from_secs(120), child.wait_with_output())
-            .await
-            .expect("the app ends within 2 minutes")
-            .expect("the app runs");
-        App(output)
-    }
-
-    async fn output(&self, mut command: Command) -> App {
-        // tokio's `output` inherits stdin: no app may wait on the test's input
-        command
-            .current_dir(&self.0)
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::null());
-        let output = timeout(Duration::from_secs(120), command.output())
-            .await
-            .expect("the app ends within 2 minutes")
-            .expect("the app starts");
-        App(output)
-    }
-}
-
-impl Drop for AppDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-pub(crate) struct App(Output);
-
-impl App {
-    pub(crate) fn code(&self) -> Option<i32> {
-        self.0.status.code()
-    }
-
-    pub(crate) fn stdout(&self) -> String {
-        String::from_utf8_lossy(&self.0.stdout).into_owned()
-    }
-
-    pub(crate) fn stderr(&self) -> String {
-        String::from_utf8_lossy(&self.0.stderr).into_owned()
-    }
-
-    pub(crate) fn assert_ok(&self, stdout: &str) {
-        assert_eq!(self.code(), Some(0), "stderr: {}", self.stderr());
-        assert_eq!(self.stdout().trim(), stdout, "stderr: {}", self.stderr());
-    }
-
-    /// Exit code 1, `message` on stderr, no panic, the body never ran.
-    fn assert_failed(&self, message: &str) {
-        let stderr = self.stderr();
-        assert_eq!(self.code(), Some(1), "stderr: {stderr}");
-        assert!(stderr.contains(message), "stderr: {stderr}");
-        assert!(!stderr.contains("panicked"), "stderr: {stderr}");
-        assert!(self.stdout().is_empty(), "stdout: {}", self.stdout());
-    }
-}
-
-/// Nothing at all in the database, not even Canyon's tables.
-pub(crate) async fn assert_untouched(db: &TestDb) {
-    let catalog = read(db, &[]).await;
-    assert!(catalog.model.tables.is_empty(), "{:?}", catalog.model);
-    assert!(
-        catalog.canyon_tables.is_empty(),
-        "{:?}",
-        catalog.canyon_tables
-    );
-}
-
-pub(crate) fn tables(catalog: &canyon_migrations::introspect::Catalog) -> Vec<String> {
-    (catalog.model.tables.keys())
-        .map(|t| t.to_string())
-        .collect()
-}
 
 /// Steps 1 to 3: the first run creates both tables and the typed FK, the second is a
 /// no-op, and with `at_startup = false` nothing is read or written.
-pub(crate) async fn migrates_once_at_startup(datasource: &str) -> CanyonResult<()> {
+async fn migrates_once_at_startup(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "startup", async |db| {
         let dir = AppDir::new(
             db.name(),
@@ -233,11 +61,11 @@ pub(crate) async fn migrates_once_at_startup(datasource: &str) -> CanyonResult<(
     })
     .await
 }
-per_backend!(migrates_once_at_startup, super::migrates_once_at_startup);
+per_backend!(migrates_once_at_startup);
 
 /// With a `tracing` subscriber set before the startup, the summary is a `tracing` event
 /// only: it shows once, on every run, never also on stderr on its own.
-pub(crate) async fn startup_report_goes_through_tracing(datasource: &str) -> CanyonResult<()> {
+async fn startup_report_goes_through_tracing(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "startup_traced", async |db| {
         let dir = AppDir::new(
             db.name(),
@@ -262,15 +90,12 @@ pub(crate) async fn startup_report_goes_through_tracing(datasource: &str) -> Can
     })
     .await
 }
-per_backend!(
-    startup_report_goes_through_tracing,
-    super::startup_report_goes_through_tracing
-);
+per_backend!(startup_report_goes_through_tracing);
 
 /// Without a transaction (MySQL) the plan's warnings are shown before the first
 /// statement, and the summary after the run doesn't repeat them. Elsewhere they're in
 /// the summary.
-pub(crate) async fn startup_warnings_before_a_mysql_run(datasource: &str) -> CanyonResult<()> {
+async fn startup_warnings_before_a_mysql_run(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "startup_warn", async |db| {
         let dir = AppDir::new(
             db.name(),
@@ -278,19 +103,16 @@ pub(crate) async fn startup_warnings_before_a_mysql_run(datasource: &str) -> Can
         );
         dir.run(APP, None).await.assert_ok("started");
         // `name` narrower than its field (a warning), the foreign key gone (one statement)
-        let (narrow, drop_fk) = match db.db_type() {
-            #[cfg(feature = "mysql")]
-            DatabaseType::MySQL => (
+        let (narrow, drop_fk) = match db.backend() {
+            Backend::Mysql => (
                 "ALTER TABLE startup_leagues MODIFY COLUMN name varchar(100) NOT NULL",
                 "ALTER TABLE startup_players DROP FOREIGN KEY startup_players_league_fkey",
             ),
-            #[cfg(feature = "postgres")]
-            DatabaseType::PostgreSql => (
+            Backend::Pg => (
                 "ALTER TABLE startup_leagues ALTER COLUMN name TYPE varchar(100)",
                 "ALTER TABLE startup_players DROP CONSTRAINT startup_players_league_fkey",
             ),
-            #[cfg(feature = "mssql")]
-            DatabaseType::SqlServer => (
+            Backend::Mssql => (
                 "ALTER TABLE startup_leagues ALTER COLUMN name nvarchar(100) NOT NULL",
                 "ALTER TABLE startup_players DROP CONSTRAINT startup_players_league_fkey",
             ),
@@ -307,7 +129,7 @@ pub(crate) async fn startup_warnings_before_a_mysql_run(datasource: &str) -> Can
         let summary = format!("Migrations for datasource `{datasource}`: 1 statement applied");
         let (at_warning, at_summary) = (stderr.find(warning), stderr.find(&summary));
         assert!(at_summary.is_some(), "{stderr}");
-        if is_mysql(db.db_type()) {
+        if db.backend() == Backend::Mysql {
             assert!(stderr.contains(before), "{stderr}");
             assert!(at_warning < at_summary, "shown first: {stderr}");
         } else {
@@ -324,13 +146,10 @@ pub(crate) async fn startup_warnings_before_a_mysql_run(datasource: &str) -> Can
     })
     .await
 }
-per_backend!(
-    startup_warnings_before_a_mysql_run,
-    super::startup_warnings_before_a_mysql_run
-);
+per_backend!(startup_warnings_before_a_mysql_run);
 
 /// `at_startup = false` and `migrations = 'disabled'` leave a new database untouched.
-pub(crate) async fn not_at_startup_touches_nothing(datasource: &str) -> CanyonResult<()> {
+async fn not_at_startup_touches_nothing(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "startup_off", async |db| {
         for migrations in [NOT_AT_STARTUP, "'disabled'"] {
             let dir = AppDir::new(
@@ -344,14 +163,11 @@ pub(crate) async fn not_at_startup_touches_nothing(datasource: &str) -> CanyonRe
     })
     .await
 }
-per_backend!(
-    not_at_startup_touches_nothing,
-    super::not_at_startup_touches_nothing
-);
+per_backend!(not_at_startup_touches_nothing);
 
 /// `run()` in the body, after a startup that didn't migrate, uses the set stored at
 /// startup: the app's own entities.
-pub(crate) async fn run_uses_the_set_stored_at_startup(datasource: &str) -> CanyonResult<()> {
+async fn run_uses_the_set_stored_at_startup(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "startup_run", async |db| {
         let dir = AppDir::new(
             db.name(),
@@ -369,14 +185,11 @@ pub(crate) async fn run_uses_the_set_stored_at_startup(datasource: &str) -> Cany
     })
     .await
 }
-per_backend!(
-    run_uses_the_set_stored_at_startup,
-    super::run_uses_the_set_stored_at_startup
-);
+per_backend!(run_uses_the_set_stored_at_startup);
 
 /// `run_with` migrates exactly its lists; an own entity left out is warned about, by path,
 /// through `tracing` when a subscriber is set, else on stderr.
-pub(crate) async fn run_with_warns_about_unlisted_entities(datasource: &str) -> CanyonResult<()> {
+async fn run_with_warns_about_unlisted_entities(datasource: &str) -> CanyonResult<()> {
     let text = "`startup_app::StartupPlayer` has `#[canyon_entity]` but isn't migrated: list it in `run_with`";
     for (mode, warning) in [
         ("run_with_league", format!("WARN {text}")),
@@ -400,13 +213,10 @@ pub(crate) async fn run_with_warns_about_unlisted_entities(datasource: &str) -> 
     }
     Ok(())
 }
-per_backend!(
-    run_with_warns_about_unlisted_entities,
-    super::run_with_warns_about_unlisted_entities
-);
+per_backend!(run_with_warns_about_unlisted_entities);
 
 /// An app without entities stops at startup with `NoEntities`, before reading anything.
-pub(crate) async fn no_entities_stops_startup(datasource: &str) -> CanyonResult<()> {
+async fn no_entities_stops_startup(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "startup_empty", async |db| {
         let dir = AppDir::new(
             db.name(),
@@ -421,10 +231,10 @@ pub(crate) async fn no_entities_stops_startup(datasource: &str) -> CanyonResult<
     })
     .await
 }
-per_backend!(no_entities_stops_startup, super::no_entities_stops_startup);
+per_backend!(no_entities_stops_startup);
 
 /// Two entities on one table stop startup with `InvalidEntities`, before reading anything.
-pub(crate) async fn invalid_entities_stop_startup(datasource: &str) -> CanyonResult<()> {
+async fn invalid_entities_stop_startup(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "startup_dup", async |db| {
         let dir = AppDir::new(
             db.name(),
@@ -445,13 +255,10 @@ pub(crate) async fn invalid_entities_stop_startup(datasource: &str) -> CanyonRes
     })
     .await
 }
-per_backend!(
-    invalid_entities_stop_startup,
-    super::invalid_entities_stop_startup
-);
+per_backend!(invalid_entities_stop_startup);
 
 /// A port nobody listens on: exit code 1 and a readable message, no panic.
-pub(crate) async fn a_closed_port_exits_with_a_message(datasource: &str) -> CanyonResult<()> {
+async fn a_closed_port_exits_with_a_message(datasource: &str) -> CanyonResult<()> {
     let port = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
         listener.local_addr().expect("a bound port").port()
@@ -473,10 +280,7 @@ pub(crate) async fn a_closed_port_exits_with_a_message(datasource: &str) -> Cany
     app.assert_failed("");
     Ok(())
 }
-per_backend!(
-    a_closed_port_exits_with_a_message,
-    super::a_closed_port_exits_with_a_message
-);
+per_backend!(a_closed_port_exits_with_a_message);
 
 /// A `canyon.toml` syntax error on a password line: exit code 1, the line and column,
 /// never the password.
@@ -526,7 +330,7 @@ fn a_numeric_password_is_not_printed() {
 /// An app that is up to date starts without the migration lock: two at once start while
 /// another session holds it. With work to do, the start waits for the lock (and here
 /// gives up after 1 s), then applies once the lock is free.
-pub(crate) async fn an_up_to_date_start_takes_no_lock(datasource: &str) -> CanyonResult<()> {
+async fn an_up_to_date_start_takes_no_lock(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "startup_nolock", async |db| {
         let dir = AppDir::new(
             db.name(),
@@ -568,17 +372,14 @@ pub(crate) async fn an_up_to_date_start_takes_no_lock(datasource: &str) -> Canyo
     })
     .await
 }
-per_backend!(
-    an_up_to_date_start_takes_no_lock,
-    super::an_up_to_date_start_takes_no_lock
-);
+per_backend!(an_up_to_date_start_takes_no_lock);
 
 /// A guessed rename at startup: `startup_clubs` (`name`, `city`, `country`, `founded` besides the key) migrated
 /// with a row, then `startup_app`, whose `startup_leagues` has `name`: 1 of 4, a guess at
 /// `inferred_rename_threshold = 25`. Startup never asks: it stops and points at
 /// `--canyon-interactive`. With `allow_inferred_renames` it renames and says so. A
 /// threshold out of 1–100 is a config error.
-pub(crate) async fn a_guessed_rename_at_startup(datasource: &str) -> CanyonResult<()> {
+async fn a_guessed_rename_at_startup(datasource: &str) -> CanyonResult<()> {
     const CLUBS: &str = env!("CARGO_BIN_EXE_startup_clubs");
     TestDb::with(datasource, "startup_guess", async |db| {
         let toml = |migrations: &str| startup_toml(datasource, db.name(), migrations, None);
@@ -646,7 +447,4 @@ pub(crate) async fn a_guessed_rename_at_startup(datasource: &str) -> CanyonResul
     })
     .await
 }
-per_backend!(
-    a_guessed_rename_at_startup,
-    super::a_guessed_rename_at_startup
-);
+per_backend!(a_guessed_rename_at_startup);

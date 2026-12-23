@@ -3,7 +3,8 @@ use super::test_db::{
     drop_database, drop_login, is_mysql_test_user, is_safe_name, is_stale, is_valid_schema_suffix,
     list_test_databases, list_test_logins, now_secs, random_suffix, sweep_stale,
 };
-use canyon_sql::connection::{DatabaseType, DbConnection};
+use crate::support::Backend;
+use canyon_sql::connection::DbConnection;
 use canyon_sql::core::Canyon;
 use canyon_sql::runtime::futures::FutureExt;
 use canyon_sql::runtime::futures::future::join_all;
@@ -131,7 +132,7 @@ async fn create_use_and_drop(datasource: &str) -> CanyonResult<()> {
     assert!(!list_test_databases(datasource).await?.contains(&name));
     Ok(())
 }
-per_backend!(harness_create_use_and_drop, super::create_use_and_drop);
+per_backend!(create_use_and_drop);
 
 async fn test_db_is_isolated_from_the_datasource_db(datasource: &str) -> CanyonResult<()> {
     let seen_from_datasource_db = TestDb::with(datasource, "harness_isolation", async |db| {
@@ -139,18 +140,15 @@ async fn test_db_is_isolated_from_the_datasource_db(datasource: &str) -> CanyonR
             .execute("CREATE TABLE harness_isolation_probe (c INT)", &[])
             .await?;
         let admin = Canyon::instance()?.get_connection(datasource)?;
-        let lookup = match admin.get_db_type() {
-            #[cfg(feature = "postgres")]
-            DatabaseType::PostgreSql => {
+        let lookup = match Backend::of(admin.get_db_type()) {
+            Backend::Pg => {
                 "SELECT table_name FROM information_schema.tables WHERE table_name = 'harness_isolation_probe'"
             }
-            #[cfg(feature = "mssql")]
-            DatabaseType::SqlServer => {
+            Backend::Mssql => {
                 "SELECT table_name FROM information_schema.tables WHERE table_name = 'harness_isolation_probe'"
             }
             // MySQL's information_schema covers every database of the server
-            #[cfg(feature = "mysql")]
-            DatabaseType::MySQL => {
+            Backend::Mysql => {
                 "SELECT table_name FROM information_schema.tables \
                  WHERE table_name = 'harness_isolation_probe' AND table_schema = DATABASE()"
             }
@@ -161,10 +159,7 @@ async fn test_db_is_isolated_from_the_datasource_db(datasource: &str) -> CanyonR
     assert!(seen_from_datasource_db.is_empty());
     Ok(())
 }
-per_backend!(
-    harness_isolation,
-    super::test_db_is_isolated_from_the_datasource_db
-);
+per_backend!(test_db_is_isolated_from_the_datasource_db);
 
 // Not through `TestDb`, whose `new` sweeps too and would hide a broken `sweep_stale`
 async fn sweep_drops_only_stale_databases(datasource: &str) -> CanyonResult<()> {
@@ -183,7 +178,7 @@ async fn sweep_drops_only_stale_databases(datasource: &str) -> CanyonResult<()> 
     assert!(left.contains(&fresh), "a fresh database must not be swept");
     Ok(())
 }
-per_backend!(harness_sweep, super::sweep_drops_only_stale_databases);
+per_backend!(sweep_drops_only_stale_databases);
 
 #[test]
 fn mysql_test_users_are_cna_and_8_hex() {
@@ -205,15 +200,12 @@ const SWEEP_PASSWORD: &str = "Sweep-pass-1";
 async fn create_login(datasource: &str, name: &str) -> CanyonResult<()> {
     let admin = Canyon::instance()?.get_connection(datasource)?;
     let p = SWEEP_PASSWORD;
-    let sql = match admin.get_db_type() {
-        #[cfg(feature = "postgres")]
-        DatabaseType::PostgreSql => format!("CREATE ROLE \"{name}\" LOGIN PASSWORD '{p}'"),
-        #[cfg(feature = "mssql")]
-        DatabaseType::SqlServer => {
+    let sql = match Backend::of(admin.get_db_type()) {
+        Backend::Pg => format!("CREATE ROLE \"{name}\" LOGIN PASSWORD '{p}'"),
+        Backend::Mssql => {
             format!("CREATE LOGIN [{name}] WITH PASSWORD = '{p}', CHECK_POLICY = OFF")
         }
-        #[cfg(feature = "mysql")]
-        DatabaseType::MySQL => format!("CREATE USER '{name}'@'%' IDENTIFIED BY '{p}'"),
+        Backend::Mysql => format!("CREATE USER '{name}'@'%' IDENTIFIED BY '{p}'"),
     };
     admin.execute(&sql, &[]).await.map(|_| ())
 }
@@ -221,11 +213,10 @@ async fn create_login(datasource: &str, name: &str) -> CanyonResult<()> {
 // A stale login (old time in its name) goes, a fresh one stays. MySQL users carry no time
 // in their name (the server's password time counts), so there only the fresh case
 async fn sweep_drops_only_stale_logins(datasource: &str) -> CanyonResult<()> {
-    let mysql = crate::support::is_mysql(
-        Canyon::instance()?
-            .get_connection(datasource)?
-            .get_db_type(),
-    );
+    let db_type = Canyon::instance()?
+        .get_connection(datasource)?
+        .get_db_type();
+    let mysql = Backend::of(db_type) == Backend::Mysql;
     let old = now_secs() - STALE_AFTER_SECS - 60;
     let (stale, fresh) = if mysql {
         (None, format!("cna_{:08x}", random_suffix()))
@@ -259,19 +250,16 @@ async fn sweep_drops_only_stale_logins(datasource: &str) -> CanyonResult<()> {
     );
     Ok(())
 }
-per_backend!(harness_sweep_logins, super::sweep_drops_only_stale_logins);
+per_backend!(sweep_drops_only_stale_logins);
 
 async fn companion_schema_is_cleaned_up(datasource: &str) -> CanyonResult<()> {
     let db = TestDb::new(datasource, "harness_schema").await?;
     let s = db.schema("s1");
-    let create = match db.db_type() {
-        #[cfg(feature = "postgres")]
-        DatabaseType::PostgreSql => format!("CREATE SCHEMA \"{s}\""),
-        #[cfg(feature = "mssql")]
+    let create = match db.backend() {
+        Backend::Pg => format!("CREATE SCHEMA \"{s}\""),
         // CREATE SCHEMA must be alone in its batch: through RPC it fails, through EXEC it works
-        DatabaseType::SqlServer => format!("EXEC(N'CREATE SCHEMA [{s}]')"),
-        #[cfg(feature = "mysql")]
-        DatabaseType::MySQL => format!("CREATE DATABASE `{s}`"),
+        Backend::Mssql => format!("EXEC(N'CREATE SCHEMA [{s}]')"),
+        Backend::Mysql => format!("CREATE DATABASE `{s}`"),
     };
     let created = db.conn().execute(&create, &[]).await;
     let name = db.name().to_owned();
@@ -281,10 +269,7 @@ async fn companion_schema_is_cleaned_up(datasource: &str) -> CanyonResult<()> {
     assert!(left.iter().all(|n| !n.starts_with(&name)), "{left:?}");
     Ok(())
 }
-per_backend!(
-    harness_companion_schema,
-    super::companion_schema_is_cleaned_up
-);
+per_backend!(companion_schema_is_cleaned_up);
 
 async fn with_drops_the_database_when_the_body_fails(datasource: &str) -> CanyonResult<()> {
     let mut name = String::new();
@@ -298,10 +283,7 @@ async fn with_drops_the_database_when_the_body_fails(datasource: &str) -> Canyon
     assert!(!list_test_databases(datasource).await?.contains(&name));
     Ok(())
 }
-per_backend!(
-    harness_with_body_error,
-    super::with_drops_the_database_when_the_body_fails
-);
+per_backend!(with_drops_the_database_when_the_body_fails);
 
 async fn with_drops_the_database_when_the_body_panics(datasource: &str) -> CanyonResult<()> {
     let mut name = String::new();
@@ -321,10 +303,7 @@ async fn with_drops_the_database_when_the_body_panics(datasource: &str) -> Canyo
     assert!(!list_test_databases(datasource).await?.contains(&name));
     Ok(())
 }
-per_backend!(
-    harness_with_body_panic,
-    super::with_drops_the_database_when_the_body_panics
-);
+per_backend!(with_drops_the_database_when_the_body_panics);
 
 // CI runs one test at a time, so the SQL Server drop lock only gets raced here
 async fn concurrent_drops_of_one_database_all_succeed(datasource: &str) -> CanyonResult<()> {
@@ -336,7 +315,4 @@ async fn concurrent_drops_of_one_database_all_succeed(datasource: &str) -> Canyo
     assert!(!list_test_databases(datasource).await?.contains(&name));
     Ok(())
 }
-per_backend!(
-    harness_concurrent_drop,
-    super::concurrent_drops_of_one_database_all_succeed
-);
+per_backend!(concurrent_drops_of_one_database_all_succeed);

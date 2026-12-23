@@ -38,3 +38,17 @@ pub mod registry;
 pub mod report;
 #[doc(hidden)]
 pub mod runner;
+#[cfg(test)]
+mod test_support;
+
+/// What the exported macros name, so the crate that calls them needs no `canyon_core`.
+#[doc(hidden)]
+pub mod __private {
+    pub use canyon_core::connection::database_type::DatabaseType;
+    #[cfg(feature = "mssql")]
+    pub use canyon_core::query::querybuilder::syntax::dialect::MsSql;
+    #[cfg(feature = "mysql")]
+    pub use canyon_core::query::querybuilder::syntax::dialect::MySql;
+    #[cfg(feature = "postgres")]
+    pub use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
+}

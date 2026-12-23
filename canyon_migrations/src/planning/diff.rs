@@ -1183,7 +1183,7 @@ mod tests {
     use super::*;
     use crate::model::*;
     use crate::planning::rename::{Previous, Renames};
-    use crate::planning::test_support::{id, introspected, q};
+    use crate::test_support::{id, introspected, models, q};
     use canyon_core::types::SqlType::{self, *};
 
     fn table(cols: &[(&str, SqlType, bool)]) -> TableDef {
@@ -1195,9 +1195,6 @@ mod tests {
     }
     fn model(t: TableDef) -> SchemaModel {
         SchemaModel::from_tables(vec![t]).unwrap()
-    }
-    fn models(tables: Vec<TableDef>) -> SchemaModel {
-        SchemaModel::from_tables(tables).unwrap()
     }
     fn run(desired: &SchemaModel, actual: &SchemaModel) -> DiffOutput {
         diff(

@@ -1,7 +1,7 @@
 //! Every `ColumnType` round-trips through its canonical column type on every backend.
 //! Values are microsecond-exact on purpose: drivers truncate or round anything finer.
 
-use crate::support::per_backend;
+use crate::support::db_test;
 use crate::support::test_db::TestDb;
 use canyon_sql::CanyonResult;
 use canyon_sql::connection::{DatabaseType, DbConnection};
@@ -57,14 +57,7 @@ pub fn canonical(db: DatabaseType, ty: SqlType) -> String {
 
 /// `INSERT INTO <table> (c) VALUES (<first placeholder>)`.
 fn insert_into(db: &TestDb, table: &str) -> String {
-    let placeholder = match db.db_type() {
-        #[cfg(feature = "postgres")]
-        DatabaseType::PostgreSql => "$1",
-        #[cfg(feature = "mssql")]
-        DatabaseType::SqlServer => "@P1",
-        #[cfg(feature = "mysql")]
-        DatabaseType::MySQL => "?",
-    };
+    let placeholder = db.backend().placeholder(1);
     format!("INSERT INTO {table} (c) VALUES ({placeholder})")
 }
 
@@ -156,18 +149,14 @@ fn timestamp(d: NaiveDate, t: NaiveTime) -> NaiveDateTime {
     NaiveDateTime::new(d, t)
 }
 
-async fn scalars_round_trip(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "types_scalars", async |db| {
-        let c = |ty| canonical(db.db_type(), ty);
-        round_trips!(db, c(SqlType::Bool), bool, [false, true]);
-        round_trips!(db, c(SqlType::SmallInt), i16, [i16::MIN, -1, 0, i16::MAX]);
-        round_trips!(db, c(SqlType::Int), i32, [i32::MIN, 0, i32::MAX]);
-        round_trips!(db, c(SqlType::BigInt), i64, [i64::MIN, 0, i64::MAX]);
-        Ok(())
-    })
-    .await
-}
-per_backend!(types_scalars_round_trip, super::scalars_round_trip);
+db_test!(scalars_round_trip, async |db| {
+    let c = |ty| canonical(db.db_type(), ty);
+    round_trips!(db, c(SqlType::Bool), bool, [false, true]);
+    round_trips!(db, c(SqlType::SmallInt), i16, [i16::MIN, -1, 0, i16::MAX]);
+    round_trips!(db, c(SqlType::Int), i32, [i32::MIN, 0, i32::MAX]);
+    round_trips!(db, c(SqlType::BigInt), i64, [i64::MIN, 0, i64::MAX]);
+    Ok(())
+});
 
 fn text_samples() -> Vec<String> {
     [
@@ -180,128 +169,112 @@ fn text_samples() -> Vec<String> {
     .to_vec()
 }
 
-async fn text_round_trip(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "types_text", async |db| {
-        let unlimited = canonical(db.db_type(), SqlType::Text { max_len: None });
-        let hundred = canonical(db.db_type(), SqlType::Text { max_len: Some(100) });
-        round_trips!(db, &unlimited, String, text_samples());
-        round_trips!(db, &unlimited, String, ["x".repeat(10_000)]);
-        round_trips!(db, &hundred, String, text_samples());
-        // 50 emoji fit everywhere: SQL Server counts them as 100 UTF-16 code units
-        round_trips!(db, &hundred, String, ["é".repeat(100), "😀".repeat(50)]);
-        Ok(())
-    })
-    .await
-}
-per_backend!(types_text_round_trip, super::text_round_trip);
+db_test!(text_round_trip, async |db| {
+    let unlimited = canonical(db.db_type(), SqlType::Text { max_len: None });
+    let hundred = canonical(db.db_type(), SqlType::Text { max_len: Some(100) });
+    round_trips!(db, &unlimited, String, text_samples());
+    round_trips!(db, &unlimited, String, ["x".repeat(10_000)]);
+    round_trips!(db, &hundred, String, text_samples());
+    // 50 emoji fit everywhere: SQL Server counts them as 100 UTF-16 code units
+    round_trips!(db, &hundred, String, ["é".repeat(100), "😀".repeat(50)]);
+    Ok(())
+});
 
-/// `length` counts characters on PostgreSQL and MySQL but UTF-16 code units on SQL
-/// Server, so 100 emoji only fit in a length-100 column outside SQL Server.
-async fn text_length_units(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "types_text_len", async |db| {
-        let hundred = canonical(db.db_type(), SqlType::Text { max_len: Some(100) });
-        let emoji = "😀".repeat(100);
-        db.conn()
-            .execute(&format!("CREATE TABLE rt (c {hundred})"), &[])
-            .await?;
-        // Rejected, or cut short on the way in
-        let stored_whole = match db.conn().execute(&insert_into(db, "rt"), &[&emoji]).await {
-            Ok(_) => {
-                db.conn()
-                    .query_one_for::<String>("SELECT c FROM rt", &[])
-                    .await?
-                    == emoji
-            }
-            Err(_) => false,
-        };
-        #[cfg(feature = "mssql")]
-        let counts_code_units = matches!(db.db_type(), DatabaseType::SqlServer);
-        #[cfg(not(feature = "mssql"))]
-        let counts_code_units = false;
-        assert_eq!(
-            stored_whole, !counts_code_units,
-            "100 emoji through {hundred}"
-        );
-        Ok(())
-    })
-    .await
-}
-per_backend!(types_text_length_units, super::text_length_units);
+// `length` counts characters on PostgreSQL and MySQL but UTF-16 code units on SQL
+// Server, so 100 emoji only fit in a length-100 column outside SQL Server.
+db_test!(text_length_units, async |db| {
+    let hundred = canonical(db.db_type(), SqlType::Text { max_len: Some(100) });
+    let emoji = "😀".repeat(100);
+    db.conn()
+        .execute(&format!("CREATE TABLE rt (c {hundred})"), &[])
+        .await?;
+    // Rejected, or cut short on the way in
+    let stored_whole = match db.conn().execute(&insert_into(db, "rt"), &[&emoji]).await {
+        Ok(_) => {
+            db.conn()
+                .query_one_for::<String>("SELECT c FROM rt", &[])
+                .await?
+                == emoji
+        }
+        Err(_) => false,
+    };
+    #[cfg(feature = "mssql")]
+    let counts_code_units = matches!(db.db_type(), DatabaseType::SqlServer);
+    #[cfg(not(feature = "mssql"))]
+    let counts_code_units = false;
+    assert_eq!(
+        stored_whole, !counts_code_units,
+        "100 emoji through {hundred}"
+    );
+    Ok(())
+});
 
-async fn temporal_round_trip(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "types_temporal", async |db| {
-        let k = db.db_type();
-        let p = SqlType::DEFAULT_PRECISION;
-        // MySQL's supported DATE / DATETIME range starts at 1000-01-01
-        round_trips!(
-            db,
-            canonical(k, SqlType::Date),
-            NaiveDate,
-            [
-                date(1000, 1, 1),
-                date(1970, 1, 1),
-                date(2026, 10, 19),
-                date(9999, 12, 31),
-            ]
-        );
-        round_trips!(
-            db,
-            canonical(k, SqlType::Time { precision: p }),
-            NaiveTime,
-            [
-                time(0, 0, 0, 0),
-                time(12, 34, 56, 123_456),
-                time(23, 59, 59, 999_999),
-            ]
-        );
-        round_trips!(
-            db,
-            canonical(k, SqlType::Timestamp { precision: p }),
-            NaiveDateTime,
-            [
-                timestamp(date(1000, 1, 1), time(0, 0, 0, 0)),
-                timestamp(date(2026, 10, 19), time(12, 34, 56, 123_456)),
-                timestamp(date(9999, 12, 31), time(23, 59, 59, 999_999)),
-            ]
-        );
-        Ok(())
-    })
-    .await
-}
-per_backend!(types_temporal_round_trip, super::temporal_round_trip);
+db_test!(temporal_round_trip, async |db| {
+    let k = db.db_type();
+    let p = SqlType::DEFAULT_PRECISION;
+    // MySQL's supported DATE / DATETIME range starts at 1000-01-01
+    round_trips!(
+        db,
+        canonical(k, SqlType::Date),
+        NaiveDate,
+        [
+            date(1000, 1, 1),
+            date(1970, 1, 1),
+            date(2026, 10, 19),
+            date(9999, 12, 31),
+        ]
+    );
+    round_trips!(
+        db,
+        canonical(k, SqlType::Time { precision: p }),
+        NaiveTime,
+        [
+            time(0, 0, 0, 0),
+            time(12, 34, 56, 123_456),
+            time(23, 59, 59, 999_999),
+        ]
+    );
+    round_trips!(
+        db,
+        canonical(k, SqlType::Timestamp { precision: p }),
+        NaiveDateTime,
+        [
+            timestamp(date(1000, 1, 1), time(0, 0, 0, 0)),
+            timestamp(date(2026, 10, 19), time(12, 34, 56, 123_456)),
+            timestamp(date(9999, 12, 31), time(23, 59, 59, 999_999)),
+        ]
+    );
+    Ok(())
+});
 
-async fn options_round_trip(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "types_options", async |db| {
-        let c = |ty| canonical(db.db_type(), ty);
-        let p = SqlType::DEFAULT_PRECISION;
-        option_round_trips!(db, c(SqlType::Bool), opt_bool, true);
-        option_round_trips!(db, c(SqlType::SmallInt), opt_i16, -7_i16);
-        option_round_trips!(db, c(SqlType::Int), opt_i32, 7_i32);
-        option_round_trips!(db, c(SqlType::BigInt), opt_i64, 7_i64);
-        option_round_trips!(
-            db,
-            c(SqlType::Text { max_len: None }),
-            opt_string,
-            "x".to_owned()
-        );
-        option_round_trips!(db, c(SqlType::Date), opt_date, date(2026, 10, 19));
-        option_round_trips!(
-            db,
-            c(SqlType::Time { precision: p }),
-            opt_time,
-            time(1, 2, 3, 4)
-        );
-        option_round_trips!(
-            db,
-            c(SqlType::Timestamp { precision: p }),
-            opt_timestamp,
-            timestamp(date(2026, 10, 19), time(1, 2, 3, 4))
-        );
-        Ok(())
-    })
-    .await
-}
-per_backend!(types_options_round_trip, super::options_round_trip);
+db_test!(options_round_trip, async |db| {
+    let c = |ty| canonical(db.db_type(), ty);
+    let p = SqlType::DEFAULT_PRECISION;
+    option_round_trips!(db, c(SqlType::Bool), opt_bool, true);
+    option_round_trips!(db, c(SqlType::SmallInt), opt_i16, -7_i16);
+    option_round_trips!(db, c(SqlType::Int), opt_i32, 7_i32);
+    option_round_trips!(db, c(SqlType::BigInt), opt_i64, 7_i64);
+    option_round_trips!(
+        db,
+        c(SqlType::Text { max_len: None }),
+        opt_string,
+        "x".to_owned()
+    );
+    option_round_trips!(db, c(SqlType::Date), opt_date, date(2026, 10, 19));
+    option_round_trips!(
+        db,
+        c(SqlType::Time { precision: p }),
+        opt_time,
+        time(1, 2, 3, 4)
+    );
+    option_round_trips!(
+        db,
+        c(SqlType::Timestamp { precision: p }),
+        opt_timestamp,
+        timestamp(date(2026, 10, 19), time(1, 2, 3, 4))
+    );
+    Ok(())
+});
 
 /// Writes `$value` into a `$native` column, reads it back as `$ty` and checks that the
 /// backend's driver is strict where it should be (`check_strict`).
@@ -373,17 +346,10 @@ fn check_strict<T: std::fmt::Debug>(
     }
 }
 
-/// Integers only match their exact width: a narrower field on a wider column fails on
-/// PostgreSQL (write) and SQL Server (read). MySQL converts.
-async fn integer_widths_are_strict(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "types_widths", async |db| {
-        cross_width!(db, "INT", i16, 7);
-        cross_width!(db, "BIGINT", i32, 7);
-        Ok(())
-    })
-    .await
-}
-per_backend!(
-    types_integer_widths_are_strict,
-    super::integer_widths_are_strict
-);
+// Integers only match their exact width: a narrower field on a wider column fails on
+// PostgreSQL (write) and SQL Server (read). MySQL converts.
+db_test!(integer_widths_are_strict, async |db| {
+    cross_width!(db, "INT", i16, 7);
+    cross_width!(db, "BIGINT", i32, 7);
+    Ok(())
+});

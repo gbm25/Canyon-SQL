@@ -1,13 +1,13 @@
 //! A field named with a raw identifier (`r#type`): the migrations make the column `type`,
 //! and the CRUD queries, the field enums and the row mapping use that name too.
 
-use super::runner::settings;
+use crate::support::migrations::*;
 use crate::support::per_backend;
 use crate::support::test_db::TestDb;
 use canyon_sql::CanyonResult;
 use canyon_sql::crud::{Delete, Insert, Read, Update};
 use canyon_sql::macros::*;
-use canyon_sql::migrations::{DbIdentity, EntitySchema, Target, run_models};
+use canyon_sql::migrations::{EntitySchema, run_models};
 use canyon_sql::query::operators::Operator;
 use canyon_sql::query::querybuilder::QueryBuilderExt;
 
@@ -20,14 +20,9 @@ pub struct Gadget {
     label: Option<String>,
 }
 
-async fn crud_round_trip(datasource: &str) -> CanyonResult<()> {
+async fn crud_on_a_raw_identifier_column(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "raw_ident", async |db| {
-        let target = Target {
-            datasource,
-            conn: db.conn(),
-            settings: settings(5),
-            identity: DbIdentity::default(),
-        };
+        let target = target_of(datasource, db.conn(), settings(5));
         run_models(&[target], &[Gadget::table().expect("a valid entity")]).await?;
 
         let mut gadget = Gadget {
@@ -61,4 +56,4 @@ async fn crud_round_trip(datasource: &str) -> CanyonResult<()> {
     .await
 }
 
-per_backend!(crud_on_a_raw_identifier_column, super::crud_round_trip);
+per_backend!(crud_on_a_raw_identifier_column);

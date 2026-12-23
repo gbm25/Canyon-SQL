@@ -153,17 +153,24 @@ impl DdlWriter<canyon_core::query::querybuilder::syntax::dialect::MySql> {
     }
 }
 
-// Compares the three dialects, so it needs all of them
-#[cfg(all(test, feature = "postgres", feature = "mssql", feature = "mysql"))]
+#[cfg(test)]
 mod tests {
+    // Each test is gated by the backends it names: with fewer backends some helpers go unused
+    #![cfg_attr(
+        not(all(feature = "postgres", feature = "mssql", feature = "mysql")),
+        allow(dead_code, unused_imports)
+    )]
     use super::*;
-    use crate::model::{Ident, QualifiedName};
-    use canyon_core::query::querybuilder::syntax::dialect::{MsSql, MySql, PgDialect};
+    use crate::model::Ident;
+    use crate::test_support::q;
+    #[cfg(feature = "mssql")]
+    use canyon_core::query::querybuilder::syntax::dialect::MsSql;
+    #[cfg(feature = "mysql")]
+    use canyon_core::query::querybuilder::syntax::dialect::MySql;
+    #[cfg(feature = "postgres")]
+    use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
 
-    fn q(s: &str) -> QualifiedName {
-        QualifiedName::parse(s).unwrap()
-    }
-
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn idents_are_quoted_per_dialect() {
         let mut pg = DdlWriter::<PgDialect>::new();
@@ -179,6 +186,7 @@ mod tests {
         assert_eq!(my.finish().sql, "DROP TABLE `player`");
     }
 
+    #[cfg(feature = "mssql")]
     #[test]
     fn catalog_names_are_escaped() {
         let mut ms = DdlWriter::<MsSql>::new();
@@ -186,6 +194,7 @@ mod tests {
         assert_eq!(ms.finish().sql, "DROP TABLE [we]]ird]");
     }
 
+    #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn params_are_numbered_per_dialect() {
         let mut pg = DdlWriter::<PgDialect>::new();
@@ -209,6 +218,7 @@ mod tests {
         assert_eq!(my.finish().sql, "SELECT ?");
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn ident_lists() {
         let mut pg = DdlWriter::<PgDialect>::new();

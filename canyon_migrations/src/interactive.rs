@@ -457,10 +457,10 @@ impl Prompt for StdinPrompt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialect::fixtures::{id, q};
-    use crate::model::{NativeType, TableDef};
+    use crate::model::NativeType;
     use crate::op::Op;
     use crate::planning::ModelIssue;
+    use crate::test_support::{id, q};
     use std::io::Cursor;
 
     /// Answers in order; remembers what it was asked.
@@ -507,11 +507,7 @@ mod tests {
     }
 
     fn col(name: &str, ty: SqlType) -> ColumnDef {
-        let t = TableDef::builder("T", "t")
-            .column(name, ty, true)
-            .build()
-            .unwrap();
-        t.columns[0].clone()
+        crate::test_support::col(name, ty, true)
     }
 
     fn ask_all(conflicts: &[Conflict]) -> Result<Vec<Question>, Vec<Conflict>> {

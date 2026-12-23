@@ -973,17 +973,11 @@ impl fmt::Display for Warning {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ColumnDef, ColumnExtra, Logical, NativeType};
-    use crate::planning::test_support::{id, q};
+    use crate::model::{ColumnDef, Logical, NativeType};
+    use crate::test_support::{id, q};
 
     fn col(name: &str, ty: SqlType) -> ColumnDef {
-        ColumnDef {
-            name: id(name),
-            ty: Logical::Known(ty),
-            nullable: true,
-            default: None,
-            extra: ColumnExtra::default(),
-        }
+        crate::test_support::col(name, ty, true)
     }
 
     fn every_conflict() -> Vec<Conflict> {

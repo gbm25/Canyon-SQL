@@ -378,23 +378,12 @@ pub(crate) fn satisfies(result: &SchemaModel, desired: &SchemaModel) -> Result<(
 mod tests {
     use super::*;
     use crate::dialect::{fk_name, pk_name};
-    use crate::model::{ColumnDef, ForeignKey, ForeignKeyExtra, Ident, PrimaryKey, UniqueKey};
-    use crate::planning::test_support::{id, q};
+    use crate::model::{ForeignKey, ForeignKeyExtra, Ident, PrimaryKey, UniqueKey};
+    use crate::test_support::{col, id, models, q};
     use canyon_core::types::SqlType;
 
-    fn col(name: &str, ty: SqlType, nullable: bool) -> ColumnDef {
-        TableDef::builder("E", "x")
-            .column(name, ty, nullable)
-            .build()
-            .unwrap()
-            .columns
-            .remove(0)
-    }
-    fn model(tables: Vec<TableDef>) -> SchemaModel {
-        SchemaModel::from_tables(tables).unwrap()
-    }
     fn base() -> SchemaModel {
-        model(vec![
+        models(vec![
             TableDef::builder("P", "parent")
                 .column("id", SqlType::Int, false)
                 .primary_key(None)
@@ -973,7 +962,7 @@ mod tests {
             .build()
             .unwrap();
         t.columns[0].extra.collation = Some(crate::model::CatalogSql::new("latin1_bin"));
-        let m = model(vec![t]);
+        let m = models(vec![t]);
         let out = apply(
             &m,
             Op::AlterColumnType {

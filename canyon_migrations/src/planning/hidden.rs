@@ -190,7 +190,7 @@ pub(crate) fn conflicts<'a>(
 mod tests {
     use super::*;
     use crate::model::{PrimaryKey, TableDef, UniqueKey};
-    use crate::planning::test_support::{id, introspected, q};
+    use crate::test_support::{id, introspected, q};
     use canyon_core::types::SqlType::{BigInt, Int};
 
     /// `t0 (id_old INT PK, id INT)`, a UNIQUE `t0_id_old_hand` on `id_old` when `unique`.

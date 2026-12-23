@@ -269,9 +269,7 @@ mod tests {
     use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
     use canyon_core::types::SqlType;
 
-    fn model(tables: Vec<TableDef>) -> SchemaModel {
-        SchemaModel::from_tables(tables).unwrap()
-    }
+    use crate::test_support::models;
 
     fn issues<D: DdlDialect>(m: &SchemaModel) -> Vec<Conflict> {
         validate::<D>(m, &SchemaModel::default())
@@ -279,7 +277,7 @@ mod tests {
 
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     fn text_key(len: Option<u32>) -> SchemaModel {
-        model(vec![
+        models(vec![
             TableDef::builder("T", "t")
                 .column("slug", SqlType::Text { max_len: len }, false)
                 .primary_key(None)
@@ -290,7 +288,7 @@ mod tests {
 
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     fn text_column(len: u32) -> SchemaModel {
-        model(vec![
+        models(vec![
             TableDef::builder("T", "t")
                 .column("body", SqlType::Text { max_len: Some(len) }, true)
                 .build()
@@ -300,7 +298,7 @@ mod tests {
 
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     fn timestamp_column(precision: u8) -> SchemaModel {
-        model(vec![
+        models(vec![
             TableDef::builder("T", "t")
                 .column("at", SqlType::Timestamp { precision }, true)
                 .build()
@@ -313,8 +311,8 @@ mod tests {
         matches!(found, [Conflict::InvalidModel(ModelIssue::Limit { .. })])
     }
 
-    #[test]
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
+    #[test]
     fn text_key_without_length_is_fine_on_postgres_only() {
         let m = text_key(None);
         assert!(issues::<PgDialect>(&m).is_empty());
@@ -322,8 +320,8 @@ mod tests {
         assert!(is_limit(&issues::<MySql>(&m)));
     }
 
-    #[test]
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
+    #[test]
     fn key_length_limits() {
         let m = text_key(Some(450));
         assert!(issues::<MsSql>(&m).is_empty());
@@ -336,8 +334,8 @@ mod tests {
         assert!(is_limit(&issues::<MySql>(&m)));
     }
 
-    #[test]
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
+    #[test]
     fn length_limits() {
         let m = text_column(4000);
         assert!(issues::<MsSql>(&m).is_empty());
@@ -354,8 +352,8 @@ mod tests {
         assert!(issues::<PgDialect>(&text_column(16_384)).is_empty());
     }
 
-    #[test]
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
+    #[test]
     fn precision_limits() {
         assert!(issues::<MsSql>(&timestamp_column(7)).is_empty());
         assert!(is_limit(&issues::<MsSql>(&timestamp_column(8))));
@@ -364,8 +362,8 @@ mod tests {
         assert!(is_limit(&issues::<MySql>(&timestamp_column(7))));
     }
 
-    #[test]
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
+    #[test]
     fn limit_messages_name_this_backend_and_its_number() {
         let text = |found: Vec<Conflict>| found.iter().map(|c| c.to_string()).collect::<Vec<_>>();
         assert_eq!(
@@ -389,7 +387,7 @@ mod tests {
     #[test]
     #[cfg(feature = "postgres")]
     fn zero_length_is_refused() {
-        let m = model(vec![
+        let m = models(vec![
             TableDef::builder("T", "t")
                 .column("body", SqlType::Text { max_len: Some(0) }, true)
                 .build()
@@ -409,7 +407,7 @@ mod tests {
     #[test]
     #[cfg(feature = "postgres")]
     fn a_nullable_key_column_is_refused() {
-        let m = model(vec![
+        let m = models(vec![
             TableDef::builder("T", "t")
                 .column("id", SqlType::Int, true)
                 .primary_key(None)
@@ -428,7 +426,7 @@ mod tests {
     #[test]
     #[cfg(feature = "postgres")]
     fn case_collision() {
-        let m = model(vec![
+        let m = models(vec![
             TableDef::builder("A", "player")
                 .column("id", SqlType::Int, false)
                 .build()
@@ -461,16 +459,16 @@ mod tests {
             .foreign_key("league", "id")
             .build()
             .unwrap();
-        let m = model(vec![player.clone()]);
+        let m = models(vec![player.clone()]);
         assert!(matches!(
             issues::<PgDialect>(&m)[..],
             [Conflict::InvalidModel(ModelIssue::ForeignKeyTarget { .. })]
         ));
         // A table only the database has is a valid target
-        let actual = model(vec![league()]);
+        let actual = models(vec![league()]);
         assert!(validate::<PgDialect>(&m, &actual).is_empty());
         // A missing column on an existing table is not
-        let m = model(vec![
+        let m = models(vec![
             league(),
             TableDef::builder("Player", "player")
                 .column("league", SqlType::Int, true)
@@ -500,23 +498,23 @@ mod tests {
             .column("code", SqlType::Int, false)
             .build()
             .unwrap();
-        let m = model(vec![keyed.clone(), player("code")]);
+        let m = models(vec![keyed.clone(), player("code")]);
         assert!(matches!(
             issues::<PgDialect>(&m)[..],
             [Conflict::InvalidModel(ModelIssue::ForeignKeyNotKey { .. })]
         ));
-        assert!(issues::<PgDialect>(&model(vec![keyed.clone(), player("id")])).is_empty());
+        assert!(issues::<PgDialect>(&models(vec![keyed.clone(), player("id")])).is_empty());
         // No primary key at all; the target may come from the database
         let keyless = TableDef::builder("League", "league")
             .column("id", SqlType::Int, false)
             .build()
             .unwrap();
-        let m = model(vec![player("id")]);
+        let m = models(vec![player("id")]);
         assert!(matches!(
-            validate::<PgDialect>(&m, &model(vec![keyless]))[..],
+            validate::<PgDialect>(&m, &models(vec![keyless]))[..],
             [Conflict::InvalidModel(ModelIssue::ForeignKeyNotKey { .. })]
         ));
-        assert!(validate::<PgDialect>(&m, &model(vec![keyed])).is_empty());
+        assert!(validate::<PgDialect>(&m, &models(vec![keyed])).is_empty());
     }
 
     #[cfg(feature = "postgres")]
@@ -560,13 +558,13 @@ mod tests {
     #[cfg(feature = "postgres")]
     fn fk_may_reference_a_unique_constraint_in_the_database() {
         // The target only in the database, with a UNIQUE on `code`
-        let desired = model(vec![entry("code")]);
-        let with_unique = model(vec![details(Some(("details_code_key", &["code"])))]);
+        let desired = models(vec![entry("code")]);
+        let with_unique = models(vec![details(Some(("details_code_key", &["code"])))]);
         assert!(validate::<PgDialect>(&desired, &with_unique).is_empty());
-        let without = model(vec![details(None)]);
+        let without = models(vec![details(None)]);
         assert!(not_key(&validate::<PgDialect>(&desired, &without)));
         // The target managed too: the database's UNIQUE still counts
-        let desired = model(vec![details(None), entry("code")]);
+        let desired = models(vec![details(None), entry("code")]);
         assert!(validate::<PgDialect>(&desired, &with_unique).is_empty());
         assert!(not_key(&validate::<PgDialect>(&desired, &without)));
     }
@@ -574,15 +572,15 @@ mod tests {
     #[test]
     #[cfg(feature = "postgres")]
     fn a_target_created_in_this_run_has_no_unique_from_the_database() {
-        let desired = model(vec![details(None), entry("code")]);
+        let desired = models(vec![details(None), entry("code")]);
         assert!(not_key(&issues::<PgDialect>(&desired)));
     }
 
     #[test]
     #[cfg(feature = "postgres")]
     fn a_unique_on_more_columns_is_not_the_foreign_key_target() {
-        let desired = model(vec![entry("code")]);
-        let actual = model(vec![details(Some(("details_hand", &["code", "season"])))]);
+        let desired = models(vec![entry("code")]);
+        let actual = models(vec![details(Some(("details_hand", &["code", "season"])))]);
         assert!(not_key(&validate::<PgDialect>(&desired, &actual)));
     }
 
@@ -595,28 +593,28 @@ mod tests {
             name: None,
             columns: vec![Ident::new("code").unwrap()],
         });
-        assert!(issues::<PgDialect>(&model(vec![declared.clone(), entry("code")])).is_empty());
+        assert!(issues::<PgDialect>(&models(vec![declared.clone(), entry("code")])).is_empty());
         // Declared, and the database has it under another name: adopted
-        let actual = model(vec![details(Some(("details_code_key", &["code"])))]);
-        assert!(validate::<PgDialect>(&model(vec![declared, entry("code")]), &actual).is_empty());
+        let actual = models(vec![details(Some(("details_code_key", &["code"])))]);
+        assert!(validate::<PgDialect>(&models(vec![declared, entry("code")]), &actual).is_empty());
     }
 
     #[test]
     #[cfg(feature = "postgres")]
     fn a_canyon_unique_this_plan_drops_is_no_target() {
         // Canyon's own, no longer declared: the plan drops it
-        let desired = model(vec![details(None), entry("code")]);
-        let canyon = model(vec![details(Some(("details_code_ukey", &["code"])))]);
+        let desired = models(vec![details(None), entry("code")]);
+        let canyon = models(vec![details(Some(("details_code_ukey", &["code"])))]);
         assert!(not_key(&validate::<PgDialect>(&desired, &canyon)));
         // A table no entity has keeps all its uniques
-        assert!(validate::<PgDialect>(&model(vec![entry("code")]), &canyon).is_empty());
+        assert!(validate::<PgDialect>(&models(vec![entry("code")]), &canyon).is_empty());
     }
 
-    #[test]
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
+    #[test]
     fn unique_text_columns_have_the_key_limits() {
         let slug = |len| {
-            model(vec![
+            models(vec![
                 TableDef::builder("T", "t")
                     .column("slug", SqlType::Text { max_len: len }, false)
                     .unique()
@@ -646,20 +644,20 @@ mod tests {
                 .unwrap()
         };
         assert!(matches!(
-            issues::<PgDialect>(&model(vec![t("a_b", "c", None), t("a", "b_c", None)]))[..],
+            issues::<PgDialect>(&models(vec![t("a_b", "c", None), t("a", "b_c", None)]))[..],
             [Conflict::InvalidModel(
                 ModelIssue::DuplicateUniqueName { .. }
             )]
         ));
-        let apart = model(vec![t("a_b", "c", Some("one")), t("a", "b_c", Some("two"))]);
+        let apart = models(vec![t("a_b", "c", Some("one")), t("a", "b_c", Some("two"))]);
         assert!(issues::<PgDialect>(&apart).is_empty());
     }
 
     #[test]
     #[cfg(feature = "postgres")]
     fn fk_type_mismatch() {
-        use crate::planning::test_support::{id, q};
-        let m = model(vec![
+        use crate::test_support::{id, q};
+        let m = models(vec![
             league(),
             TableDef::builder("Player", "player")
                 .column("league", SqlType::BigInt, true)
@@ -688,7 +686,7 @@ mod tests {
 
     /// The hint line of a foreign key type conflict from `column` to `target`.
     fn fk_hint(column: ShownType, target: ShownType) -> String {
-        use crate::planning::test_support::{id, q};
+        use crate::test_support::{id, q};
         let text = Conflict::InvalidModel(ModelIssue::ForeignKeyType {
             table: q("t"),
             column: id("c"),
@@ -757,7 +755,7 @@ mod tests {
 
     fn flag_column(ty: Logical) -> ColumnDef {
         ColumnDef {
-            name: crate::planning::test_support::id("c"),
+            name: crate::test_support::id("c"),
             ty,
             nullable: false,
             default: None,
@@ -798,7 +796,7 @@ mod tests {
     /// `t` with a primary key on `a` and `b`, texts of those lengths.
     #[cfg(any(feature = "mssql", feature = "mysql"))]
     fn wide_key(a: u32, b: SqlType) -> SchemaModel {
-        model(vec![
+        models(vec![
             TableDef::builder("T", "t")
                 .column("a", SqlType::Text { max_len: Some(a) }, false)
                 .primary_key(None)
@@ -872,7 +870,7 @@ mod tests {
                 name: None,
                 columns: vec![Ident::new("a").unwrap(), Ident::new("b").unwrap()],
             });
-            model(vec![t])
+            models(vec![t])
         };
         assert!(issues::<MsSql>(&unique(400)).is_empty());
         assert_eq!(
@@ -884,7 +882,7 @@ mod tests {
     #[test]
     #[cfg(feature = "postgres")]
     fn postgres_has_no_key_budget() {
-        let m = model(vec![
+        let m = models(vec![
             TableDef::builder("T", "t")
                 .column(
                     "a",
@@ -921,7 +919,7 @@ mod tests {
                 true,
             );
         }
-        let m = model(vec![b.build().unwrap()]);
+        let m = models(vec![b.build().unwrap()]);
         assert!(matches!(
             issues::<MySql>(&m)[..],
             [Conflict::InvalidModel(ModelIssue::RowTooLarge { .. })]
@@ -954,7 +952,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     fn duplicate_fk_name_in_one_schema() {
         // `a_b`.`c` and `a`.`b_c` both give `a_b_c_fkey`
-        let m = model(vec![
+        let m = models(vec![
             self_reference("a_b", "c", None),
             self_reference("a", "b_c", None),
         ]);
@@ -969,7 +967,7 @@ mod tests {
     #[test]
     #[cfg(feature = "postgres")]
     fn same_fk_name_in_two_schemas_is_fine() {
-        let m = model(vec![
+        let m = models(vec![
             self_reference("a", "b_c", Some("one")),
             self_reference("a", "b_c", Some("two")),
         ]);
@@ -996,7 +994,7 @@ mod tests {
 
     #[cfg(any(feature = "postgres", feature = "mssql", feature = "mysql"))]
     fn valid() -> SchemaModel {
-        model(vec![
+        models(vec![
             TableDef::builder("League", "league")
                 .column("id", SqlType::Int, false)
                 .primary_key(None)

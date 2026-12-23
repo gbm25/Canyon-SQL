@@ -260,7 +260,11 @@ fn mutate(desired: &SchemaModel, muts: &[Mutation]) -> SchemaModel {
 
 /// `m` the way introspection reads it back: no structs, every constraint named.
 fn introspected(m: &SchemaModel) -> SchemaModel {
-    let tables = m.tables.values().cloned().map(test_support::introspected);
+    let tables = m
+        .tables
+        .values()
+        .cloned()
+        .map(crate::test_support::introspected);
     SchemaModel::from_tables(tables.collect()).unwrap()
 }
 
@@ -450,34 +454,37 @@ fn ops(plan: &Plan) -> Vec<Op> {
     plan.ops.iter().map(|p| p.op.clone()).collect()
 }
 
-/// With every destructive op allowed and an empty database there is always a plan, it
-/// applies and its result meets `desired`.
-/// A table no entity has keeps a foreign key to a key the plan drops (or that a
-/// rebuild loses): no plan exists, and the conflict says so.
+/// The table no entity has that a conflict blames: it keeps a foreign key to a key the
+/// plan drops (or that a rebuild loses), or one whose target column changes type while
+/// the key's column keeps the old one.
+fn unmanaged_blocker(c: &Conflict) -> Option<&QualifiedName> {
+    match c {
+        Conflict::KeyReferenced { referenced_by, .. }
+        | Conflict::UniqueReferenced { referenced_by, .. }
+        | Conflict::RebuildLosesKey { referenced_by, .. } => Some(referenced_by),
+        Conflict::ForeignKeyNotRestorable {
+            table,
+            reason: NotRestorable::TypeChange { .. },
+            ..
+        } => Some(table),
+        _ => None,
+    }
+}
+
+/// Every conflict is an `unmanaged_blocker` on a table `desired` doesn't have: no plan
+/// exists, and the conflict says so.
 fn blocked_by_unmanaged(s: &Scenario, conflicts: &[Conflict]) -> bool {
     !conflicts.is_empty()
-        && conflicts.iter().all(|c| match c {
-            Conflict::KeyReferenced { referenced_by, .. }
-            | Conflict::UniqueReferenced { referenced_by, .. }
-            | Conflict::RebuildLosesKey { referenced_by, .. } => {
-                s.desired.table(referenced_by).is_none()
-            }
-            _ => false,
-        })
+        && (conflicts.iter())
+            .all(|c| unmanaged_blocker(c).is_some_and(|t| s.desired.table(t).is_none()))
 }
 
 /// A `blocked_by_unmanaged` stop is real: without the foreign keys of the tables that
 /// block, there is a plan, and at least one of those keys (renamed the way the plan
-/// renames) can't be added back to its result: nothing holds what it points at.
+/// renames) can't be added back to its result: nothing holds what it points at, or a
+/// column of the key and the one it points at have different types.
 fn justified<D: DdlDialect>(s: &Scenario, conflicts: &[Conflict]) -> Result<(), TestCaseError> {
-    let blockers: Vec<&QualifiedName> = (conflicts.iter())
-        .filter_map(|c| match c {
-            Conflict::KeyReferenced { referenced_by, .. }
-            | Conflict::UniqueReferenced { referenced_by, .. }
-            | Conflict::RebuildLosesKey { referenced_by, .. } => Some(referenced_by),
-            _ => None,
-        })
-        .collect();
+    let blockers: Vec<&QualifiedName> = conflicts.iter().filter_map(unmanaged_blocker).collect();
     let mut freed = s.actual.clone();
     for t in freed.tables.values_mut() {
         if blockers.contains(&&t.name) {
@@ -511,6 +518,7 @@ fn justified<D: DdlDialect>(s: &Scenario, conflicts: &[Conflict]) -> Result<(), 
                 key: key.clone(),
             };
             apply_in_memory_for::<D>(&result, &[add]).is_err()
+                || type_left_behind(&renamed, &result, blocker, key)
         });
         prop_assert!(
             refused,
@@ -518,6 +526,24 @@ fn justified<D: DdlDialect>(s: &Scenario, conflicts: &[Conflict]) -> Result<(), 
         );
     }
     Ok(())
+}
+
+/// The plan changes the type of a column `table`'s `key` points at (from `before` to
+/// `after`), and the key's own column isn't the new type: the key can't come back. A
+/// mismatch already in `before` doesn't count: the plan didn't make it.
+fn type_left_behind(
+    before: &SchemaModel,
+    after: &SchemaModel,
+    table: &QualifiedName,
+    key: &ForeignKey,
+) -> bool {
+    let ty = |m: &SchemaModel, t: &QualifiedName, c: &Ident| {
+        m.table(t)?.column(c.as_str()).map(|c| c.ty.clone())
+    };
+    (key.columns.iter().zip(&key.ref_columns)).any(|(c, r)| {
+        let now = ty(after, &key.ref_table, r);
+        ty(before, &key.ref_table, r) != now && ty(after, table, c) != now
+    })
 }
 
 /// Canyon owns what ends in `_ukey`: in the result, no table of `desired` keeps one the
@@ -702,13 +728,22 @@ fn no_changes_for_an_identical_model<D: DdlDialect>(m: &SchemaModel) -> Result<(
     Ok(())
 }
 
+/// 256 cases per property; `PROPTEST_CASES` sets another number (an explicit
+/// `with_cases` would win over it).
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256)
+}
+
 #[cfg(feature = "postgres")]
 mod postgres {
     use super::*;
     use canyon_core::query::querybuilder::syntax::dialect::PgDialect as D;
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
+        #![proptest_config(ProptestConfig::with_cases(cases()))]
 
         #[test]
         fn no_changes_for_an_identical_model(m in model()) {
@@ -743,7 +778,7 @@ mod sql_server {
     use canyon_core::query::querybuilder::syntax::dialect::MsSql as D;
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
+        #![proptest_config(ProptestConfig::with_cases(cases()))]
 
         #[test]
         fn no_changes_for_an_identical_model(m in model()) {
@@ -782,7 +817,7 @@ mod mysql {
     use canyon_core::query::querybuilder::syntax::dialect::MySql as D;
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
+        #![proptest_config(ProptestConfig::with_cases(cases()))]
 
         #[test]
         fn no_changes_for_an_identical_model(m in model()) {
@@ -813,7 +848,6 @@ mod mysql {
 
 // Shrunk cases the properties found, kept as plain tests.
 
-#[cfg(feature = "mssql")]
 fn table(name: &str, cols: &[(&str, SqlType, bool)], pk: Option<Option<Generated>>) -> TableDef {
     let mut b = TableDef::builder(&name.replace('t', "E"), name);
     for (c, ty, nullable) in cols {
@@ -848,4 +882,65 @@ fn a_held_back_key_is_not_a_planner_bug() {
         matches!(&err[..], [Conflict::DuplicateKeyValues { .. }]),
         "{err:?}"
     );
+}
+
+/// A table no entity has keeps a `BigInt` foreign key to a key the model turns into
+/// `Int`: the plan stops with `ForeignKeyNotRestorable { TypeChange }`, and that stop is
+/// real. The oracle used to call it a planner bug (the shrunk case is also in
+/// `proptest-regressions/planning/proptests.txt`).
+#[test]
+fn an_unmanaged_key_left_on_the_old_type_stops_the_plan() {
+    use SqlType::{BigInt, Bool, Int};
+    let t0 = |ty: SqlType, c0: bool| {
+        let b = TableDef::builder("E0", "t0")
+            .schema("s1")
+            .column("id", ty, false);
+        let b = b.primary_key(None);
+        let b = if c0 { b.column("c0", Bool, false) } else { b };
+        b.build().unwrap()
+    };
+    let t1 = |name: &str, ty: SqlType| {
+        let mut t = table(name, &[("id", ty, true), ("c0", Bool, false)], None);
+        t.foreign_keys.push(ForeignKey {
+            name: None,
+            columns: vec![Ident::new("id").unwrap()],
+            ref_table: QualifiedName::parse("s1.t0").unwrap(),
+            ref_columns: vec![Ident::new("id").unwrap()],
+            extra: ForeignKeyExtra::default(),
+        });
+        t
+    };
+    let desired = SchemaModel::from_tables(vec![t1("t1", Int), t0(Int, true)]).unwrap();
+    let before =
+        SchemaModel::from_tables(vec![t1("t1_old_old", BigInt), t0(BigInt, false)]).unwrap();
+    let s = Scenario {
+        actual: introspected(&before),
+        previous: Previous::Snapshot(desired.clone()),
+        desired,
+    };
+    #[cfg(feature = "postgres")]
+    stops_on_the_old_type::<canyon_core::query::querybuilder::syntax::dialect::PgDialect>(&s);
+    #[cfg(feature = "mssql")]
+    stops_on_the_old_type::<canyon_core::query::querybuilder::syntax::dialect::MsSql>(&s);
+    #[cfg(feature = "mysql")]
+    stops_on_the_old_type::<canyon_core::query::querybuilder::syntax::dialect::MySql>(&s);
+}
+
+/// The plan stops with `ForeignKeyNotRestorable { TypeChange }`, and the oracle takes
+/// the stop as real.
+fn stops_on_the_old_type<D: DdlDialect>(s: &Scenario) {
+    let found = run::<D>(s, everything_allowed(), |_| 0).expect_err("the plan stops");
+    let type_change = |c: &Conflict| {
+        matches!(
+            c,
+            Conflict::ForeignKeyNotRestorable {
+                reason: NotRestorable::TypeChange { .. },
+                ..
+            }
+        )
+    };
+    assert!(found.iter().any(type_change), "{found:?}");
+    if let Err(e) = reaches::<D>(s).map(|plan| assert!(plan.is_none(), "a plan")) {
+        panic!("{e}");
+    }
 }

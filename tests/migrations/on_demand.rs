@@ -3,9 +3,8 @@
 //! (`at_startup` or not) and exit before the app's body runs. The apps in
 //! `tests/fixtures/` print `started` in their body.
 
-use super::introspection::read;
-use super::runner::{q, rows};
-use super::startup::{APP, AppDir, EMPTY, NOT_AT_STARTUP, assert_untouched, startup_toml, tables};
+use crate::support::migrations::apps::*;
+use crate::support::migrations::*;
 use crate::support::per_backend;
 use crate::support::test_db::TestDb;
 use canyon_sql::CanyonResult;
@@ -19,7 +18,7 @@ fn body_ran(stdout: &str) -> bool {
 }
 
 /// `--canyon-plan` shows the plan and writes nothing, with work to do and without.
-pub(crate) async fn plan_flag_changes_nothing(datasource: &str) -> CanyonResult<()> {
+async fn plan_flag_changes_nothing(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "flag_plan", async |db| {
         let dir = AppDir::new(
             db.name(),
@@ -48,11 +47,11 @@ pub(crate) async fn plan_flag_changes_nothing(datasource: &str) -> CanyonResult<
     })
     .await
 }
-per_backend!(plan_flag_changes_nothing, super::plan_flag_changes_nothing);
+per_backend!(plan_flag_changes_nothing);
 
 /// `--canyon-run` applies with `at_startup = false` and exits without the body; the app
 /// started without a flag runs its body.
-pub(crate) async fn run_flag_applies_and_exits(datasource: &str) -> CanyonResult<()> {
+async fn run_flag_applies_and_exits(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "flag_run", async |db| {
         let dir = AppDir::new(
             db.name(),
@@ -82,16 +81,13 @@ pub(crate) async fn run_flag_applies_and_exits(datasource: &str) -> CanyonResult
     })
     .await
 }
-per_backend!(
-    run_flag_applies_and_exits,
-    super::run_flag_applies_and_exits
-);
+per_backend!(run_flag_applies_and_exits);
 
 /// `startup_clubs` migrated with a row, then `startup_app`: `startup_clubs` lost its
 /// struct and `startup_leagues` shares `name` with it, so Canyon asks whether it's a
 /// rename. `--canyon-plan` shows the question, `--canyon-run` stops with code 1, a closed
 /// stdin stops `--canyon-interactive`, and answers on stdin apply it.
-pub(crate) async fn a_rename_question_on_demand(datasource: &str) -> CanyonResult<()> {
+async fn a_rename_question_on_demand(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "flag_ask", async |db| {
         let dir = AppDir::new(
             db.name(),
@@ -162,15 +158,11 @@ pub(crate) async fn a_rename_question_on_demand(datasource: &str) -> CanyonResul
     })
     .await
 }
-per_backend!(
-    a_rename_question_on_demand,
-    super::a_rename_question_on_demand
-);
+per_backend!(a_rename_question_on_demand);
 
-/// A typo exits 2 and touches nothing; no entities makes `--canyon-plan` exit 1; with
-/// migrations disabled there is nothing to do.
-pub(crate) async fn flag_edges(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "flag_edges", async |db| {
+/// A typo in a flag exits 2 and touches nothing.
+async fn an_unknown_flag_exits_2_and_changes_nothing(datasource: &str) -> CanyonResult<()> {
+    TestDb::with(datasource, "flag_typo", async |db| {
         let dir = AppDir::new(
             db.name(),
             &startup_toml(datasource, db.name(), NOT_AT_STARTUP, None),
@@ -184,7 +176,19 @@ pub(crate) async fn flag_edges(datasource: &str) -> CanyonResult<()> {
         );
         assert!(app.stdout().is_empty(), "stdout: {}", app.stdout());
         assert_untouched(db).await;
+        Ok(())
+    })
+    .await
+}
+per_backend!(an_unknown_flag_exits_2_and_changes_nothing);
 
+/// `--canyon-plan` with no entities exits 1, and the program's body doesn't run.
+async fn plan_flag_with_no_entities_exits_1(datasource: &str) -> CanyonResult<()> {
+    TestDb::with(datasource, "flag_no_entities", async |db| {
+        let dir = AppDir::new(
+            db.name(),
+            &startup_toml(datasource, db.name(), NOT_AT_STARTUP, None),
+        );
         let app = dir.run_args(EMPTY, &["--canyon-plan"]).await;
         assert_eq!(app.code(), Some(1), "stdout: {}", app.stdout());
         assert!(
@@ -193,8 +197,19 @@ pub(crate) async fn flag_edges(datasource: &str) -> CanyonResult<()> {
             app.stderr()
         );
         assert!(!body_ran(&app.stdout()), "stdout: {}", app.stdout());
+        Ok(())
+    })
+    .await
+}
+per_backend!(plan_flag_with_no_entities_exits_1);
 
-        dir.write(&startup_toml(datasource, db.name(), "'disabled'", None));
+/// `--canyon-run` with migrations disabled has nothing to do and touches nothing.
+async fn run_flag_with_migrations_disabled_does_nothing(datasource: &str) -> CanyonResult<()> {
+    TestDb::with(datasource, "flag_disabled", async |db| {
+        let dir = AppDir::new(
+            db.name(),
+            &startup_toml(datasource, db.name(), "'disabled'", None),
+        );
         (dir.run_args(APP, &["--canyon-run"]).await)
             .assert_ok("No datasource has migrations enabled: nothing to do.");
         assert_untouched(db).await;
@@ -202,4 +217,4 @@ pub(crate) async fn flag_edges(datasource: &str) -> CanyonResult<()> {
     })
     .await
 }
-per_backend!(flag_edges, super::flag_edges);
+per_backend!(run_flag_with_migrations_disabled_does_nothing);

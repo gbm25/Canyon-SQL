@@ -1,10 +1,10 @@
 //! The API over several datasources (two throwaway databases on the same server): plan,
 //! all-or-nothing run, and the interactive loop with a scripted prompt.
 
-use super::introspection::{apply as run_op, read};
-use super::runner::{id, league, lock_for, params, q, rows, settings};
-use crate::support::per_backend;
+use crate::support::migrations::apply as run_op;
+use crate::support::migrations::*;
 use crate::support::test_db::TestDb;
+use crate::support::{db_test, per_backend};
 use canyon_migrations::interactive::{Answer, Prompt, Question};
 use canyon_migrations::memory::SnapshotDoc;
 use canyon_migrations::model::{Logical, TableDef};
@@ -13,22 +13,15 @@ use canyon_migrations::planning::Conflict;
 use canyon_sql::connection::{DatabaseConnector, DbConnection};
 use canyon_sql::core::{Canyon, SqlType};
 use canyon_sql::migrations::{
-    ApplyOptions, DbIdentity, MAX_ROUNDS, MigrationError, Report, Target, interactive_models,
-    plan_models, run_models, run_models_with,
+    ApplyOptions, MAX_ROUNDS, MigrationError, Report, Target, interactive_models, plan_models,
+    run_models, run_models_with,
 };
 use canyon_sql::runtime::tokio;
 use canyon_sql::{CanyonError, CanyonResult};
 use std::sync::{Arc, Mutex};
 
-const SNAPSHOT: &str = "canyon_schema_snapshot";
-
 fn target<'a>(name: &'a str, db: &'a TestDb) -> Target<'a> {
-    Target {
-        datasource: name,
-        conn: db.conn(),
-        settings: settings(5),
-        identity: DbIdentity::default(),
-    }
+    target_of(name, db.conn(), settings(5))
 }
 
 /// `player (id, name)` plus nullable text columns `extra`.
@@ -55,20 +48,6 @@ fn with_score() -> TableDef {
         .expect("a valid table")
 }
 
-/// Another session takes the migration lock at once: no waiting for it.
-pub(crate) async fn lock_free_now(db: &TestDb) -> CanyonResult<bool> {
-    let (try_lock, unlock) = lock_for(db.db_type());
-    let session = db.conn().acquire().await?;
-    let taken: i64 = session
-        .query_one_for(&try_lock.sql, &params(&try_lock))
-        .await?;
-    if taken == 1 {
-        session.query_rows(&unlock.sql, &params(&unlock)).await?;
-    }
-    session.release().await?;
-    Ok(taken == 1)
-}
-
 fn column_names(table: Option<&TableDef>) -> Vec<String> {
     (table.into_iter())
         .flat_map(|t| t.columns.iter())
@@ -76,32 +55,28 @@ fn column_names(table: Option<&TableDef>) -> Vec<String> {
         .collect()
 }
 
-pub(crate) async fn plan_writes_nothing(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "api_plan", async |db| {
-        let plan = plan_models(&[target("a", db)], &[league()]).await?;
-        assert_eq!(plan.datasources.len(), 1);
-        let ops = plan.datasources[0].outcome.as_ref().expect("no conflicts");
-        let described: Vec<&str> = ops.iter().map(|o| o.description.as_str()).collect();
-        assert_eq!(
-            described,
-            [
-                "create table canyon_schema_snapshot",
-                "create table canyon_migration_history",
-                "create table league"
-            ]
-        );
-        assert!(plan.to_string().contains("create table league"));
-        let after = read(db, &[]).await;
-        assert!(after.model.tables.is_empty(), "{:?}", after.model);
-        assert!(after.canyon_tables.is_empty());
-        assert!(lock_free_now(db).await?);
-        Ok(())
-    })
-    .await
-}
-per_backend!(plan_writes_nothing, super::plan_writes_nothing);
+db_test!(plan_writes_nothing, async |db| {
+    let plan = plan_models(&[target("a", db)], &[league()]).await?;
+    assert_eq!(plan.datasources.len(), 1);
+    let ops = plan.datasources[0].outcome.as_ref().expect("no conflicts");
+    let described: Vec<&str> = ops.iter().map(|o| o.description.as_str()).collect();
+    assert_eq!(
+        described,
+        [
+            "create table canyon_schema_snapshot",
+            "create table canyon_migration_history",
+            "create table league"
+        ]
+    );
+    assert!(plan.to_string().contains("create table league"));
+    let after = read(db, &[]).await;
+    assert!(after.model.tables.is_empty(), "{:?}", after.model);
+    assert!(after.canyon_tables.is_empty());
+    assert!(lock_free_now(db).await?);
+    Ok(())
+});
 
-pub(crate) async fn one_conflict_writes_nowhere(datasource: &str) -> CanyonResult<()> {
+async fn one_conflict_writes_nowhere(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "api_clean", async |clean| {
         TestDb::with(datasource, "api_rows", async |busy| {
             for db in [clean, busy] {
@@ -166,10 +141,7 @@ pub(crate) async fn one_conflict_writes_nowhere(datasource: &str) -> CanyonResul
     })
     .await
 }
-per_backend!(
-    one_conflict_writes_nowhere,
-    super::one_conflict_writes_nowhere
-);
+per_backend!(one_conflict_writes_nowhere);
 
 type Asked = Arc<Mutex<Vec<Question>>>;
 
@@ -248,12 +220,7 @@ async fn interactive_on_current_thread(
             .expect("a current-thread runtime");
         runtime.block_on(async move {
             let conn = DatabaseConnector::new(&config).await?;
-            let targets = [Target {
-                datasource: "a",
-                conn: &conn,
-                settings: settings(5),
-                identity: DbIdentity::default(),
-            }];
+            let targets = [target_of("a", &conn, settings(5))];
             Ok::<_, CanyonError>(interactive_models(&targets, &desired, prompt).await)
         })
     });
@@ -263,7 +230,7 @@ async fn interactive_on_current_thread(
         .expect("the current-thread test thread")
 }
 
-pub(crate) async fn interactive_answers_a_rename(datasource: &str) -> CanyonResult<()> {
+async fn interactive_answers_a_rename(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "api_rename", async |db| {
         run_models(&[target("a", db)], &[player(true, &[])]).await?;
         db.conn()
@@ -306,122 +273,98 @@ pub(crate) async fn interactive_answers_a_rename(datasource: &str) -> CanyonResu
     })
     .await
 }
-per_backend!(
-    interactive_answers_a_rename,
-    super::interactive_answers_a_rename
-);
+per_backend!(interactive_answers_a_rename);
 
-pub(crate) async fn a_no_stops_with_the_conflict(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "api_no", async |db| {
-        run_models(&[target("a", db)], &[player(true, &[])]).await?;
-        let before = read(db, &[]).await;
-        let (prompt, log) = scripted(vec![Answer::No]);
-        let err = interactive_models(&[target("a", db)], &[player(false, &[])], prompt)
-            .await
-            .expect_err("the drop isn't confirmed");
-        let MigrationError::Conflicts(conflicts) = &err else {
-            panic!("expected conflicts, got {err}");
-        };
-        assert!(
-            matches!(&conflicts[..], [(ds, c)] if ds == "a"
-                && matches!(&c[..], [Conflict::Destructive { .. }])),
-            "{err}"
-        );
-        assert!(
-            matches!(&asked(&log)[..], [Question::Confirm { .. }]),
-            "asked once"
-        );
-        assert_eq!(read(db, &[]).await.model, before.model);
-        assert_eq!(rows(db, &format!("SELECT 1 FROM {SNAPSHOT}")).await?, 1);
-        assert!(lock_free_now(db).await?);
-        Ok(())
-    })
-    .await
-}
-per_backend!(
-    a_no_stops_with_the_conflict,
-    super::a_no_stops_with_the_conflict
-);
+db_test!(a_no_stops_with_the_conflict, async |db| {
+    run_models(&[target("a", db)], &[player(true, &[])]).await?;
+    let before = read(db, &[]).await;
+    let (prompt, log) = scripted(vec![Answer::No]);
+    let err = interactive_models(&[target("a", db)], &[player(false, &[])], prompt)
+        .await
+        .expect_err("the drop isn't confirmed");
+    let MigrationError::Conflicts(conflicts) = &err else {
+        panic!("expected conflicts, got {err}");
+    };
+    assert!(
+        matches!(&conflicts[..], [(ds, c)] if ds == "a"
+            && matches!(&c[..], [Conflict::Destructive { .. }])),
+        "{err}"
+    );
+    assert!(
+        matches!(&asked(&log)[..], [Question::Confirm { .. }]),
+        "asked once"
+    );
+    assert_eq!(read(db, &[]).await.model, before.model);
+    assert_eq!(rows(db, &format!("SELECT 1 FROM {SNAPSHOT}")).await?, 1);
+    assert!(lock_free_now(db).await?);
+    Ok(())
+});
 
-pub(crate) async fn a_value_for_existing_rows_is_never_asked(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "api_no_fill", async |db| {
-        run_models(&[target("a", db)], &[player(true, &[])]).await?;
-        db.conn()
-            .execute("INSERT INTO player (id, name) VALUES (1, 'a')", &[])
-            .await?;
-        let before = read(db, &[]).await;
-        // A NOT NULL column on a table with rows: stops like `run`, nothing asked
-        let (prompt, log) = scripted(vec![Answer::Yes]);
-        let err = interactive_models(&[target("a", db)], &[with_score()], prompt)
-            .await
-            .expect_err("no value for the existing rows");
-        let MigrationError::Conflicts(conflicts) = &err else {
-            panic!("expected conflicts, got {err}");
-        };
-        assert_eq!(
-            conflicts,
-            &[(
-                "a".to_owned(),
-                vec![Conflict::NotNullOnTableWithRows {
-                    table: q("player"),
-                    column: id("score"),
-                }]
-            )]
-        );
-        assert!(asked(&log).is_empty(), "{:?}", asked(&log));
-        assert_eq!(read(db, &[]).await.model, before.model);
-        assert!(lock_free_now(db).await?);
-        Ok(())
-    })
-    .await
-}
-per_backend!(
-    a_value_for_existing_rows_is_never_asked,
-    super::a_value_for_existing_rows_is_never_asked
-);
+db_test!(a_value_for_existing_rows_is_never_asked, async |db| {
+    run_models(&[target("a", db)], &[player(true, &[])]).await?;
+    db.conn()
+        .execute("INSERT INTO player (id, name) VALUES (1, 'a')", &[])
+        .await?;
+    let before = read(db, &[]).await;
+    // A NOT NULL column on a table with rows: stops like `run`, nothing asked
+    let (prompt, log) = scripted(vec![Answer::Yes]);
+    let err = interactive_models(&[target("a", db)], &[with_score()], prompt)
+        .await
+        .expect_err("no value for the existing rows");
+    let MigrationError::Conflicts(conflicts) = &err else {
+        panic!("expected conflicts, got {err}");
+    };
+    assert_eq!(
+        conflicts,
+        &[(
+            "a".to_owned(),
+            vec![Conflict::NotNullOnTableWithRows {
+                table: q("player"),
+                column: id("score"),
+            }]
+        )]
+    );
+    assert!(asked(&log).is_empty(), "{:?}", asked(&log));
+    assert_eq!(read(db, &[]).await.model, before.model);
+    assert!(lock_free_now(db).await?);
+    Ok(())
+});
 
-pub(crate) async fn nulls_blocking_not_null_are_never_asked(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "api_no_fill_nulls", async |db| {
-        run_models(&[target("a", db)], &[player(true, &[])]).await?;
-        db.conn()
-            .execute("INSERT INTO player (id, name) VALUES (1, NULL)", &[])
-            .await?;
-        let before = read(db, &[]).await;
-        // `name` becomes NOT NULL over a NULL: stops, nothing asked
-        let required = TableDef::builder("Player", "player")
-            .column("id", SqlType::Int, false)
-            .primary_key(None)
-            .column("name", SqlType::Text { max_len: Some(50) }, false)
-            .build()
-            .expect("a valid table");
-        let (prompt, log) = scripted(vec![Answer::Yes]);
-        let err = interactive_models(&[target("a", db)], &[required], prompt)
-            .await
-            .expect_err("no value for the NULL rows");
-        let MigrationError::Conflicts(conflicts) = &err else {
-            panic!("expected conflicts, got {err}");
-        };
-        assert_eq!(
-            conflicts,
-            &[(
-                "a".to_owned(),
-                vec![Conflict::NullsBlockNotNull {
-                    table: q("player"),
-                    column: id("name"),
-                }]
-            )]
-        );
-        assert!(asked(&log).is_empty(), "{:?}", asked(&log));
-        assert_eq!(read(db, &[]).await.model, before.model);
-        assert!(lock_free_now(db).await?);
-        Ok(())
-    })
-    .await
-}
-per_backend!(
-    nulls_blocking_not_null_are_never_asked,
-    super::nulls_blocking_not_null_are_never_asked
-);
+db_test!(nulls_blocking_not_null_are_never_asked, async |db| {
+    run_models(&[target("a", db)], &[player(true, &[])]).await?;
+    db.conn()
+        .execute("INSERT INTO player (id, name) VALUES (1, NULL)", &[])
+        .await?;
+    let before = read(db, &[]).await;
+    // `name` becomes NOT NULL over a NULL: stops, nothing asked
+    let required = TableDef::builder("Player", "player")
+        .column("id", SqlType::Int, false)
+        .primary_key(None)
+        .column("name", SqlType::Text { max_len: Some(50) }, false)
+        .build()
+        .expect("a valid table");
+    let (prompt, log) = scripted(vec![Answer::Yes]);
+    let err = interactive_models(&[target("a", db)], &[required], prompt)
+        .await
+        .expect_err("no value for the NULL rows");
+    let MigrationError::Conflicts(conflicts) = &err else {
+        panic!("expected conflicts, got {err}");
+    };
+    assert_eq!(
+        conflicts,
+        &[(
+            "a".to_owned(),
+            vec![Conflict::NullsBlockNotNull {
+                table: q("player"),
+                column: id("name"),
+            }]
+        )]
+    );
+    assert!(asked(&log).is_empty(), "{:?}", asked(&log));
+    assert_eq!(read(db, &[]).await.model, before.model);
+    assert!(lock_free_now(db).await?);
+    Ok(())
+});
 
 /// `player (id, x)` with one row, then `x` gone and `y`, `z` (NOT NULL) added.
 async fn rename_or_not_null(
@@ -451,9 +394,7 @@ async fn rename_or_not_null(
     Ok((outcome, asked(&log)))
 }
 
-pub(crate) async fn a_rename_is_asked_before_a_not_null_conflict(
-    datasource: &str,
-) -> CanyonResult<()> {
+async fn a_rename_is_asked_before_a_not_null_conflict(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "api_rename_z", async |db| {
         // `x` → `z`: no column added, the conflict goes away
         let (outcome, questions) = rename_or_not_null(db, 1).await?;
@@ -505,10 +446,7 @@ pub(crate) async fn a_rename_is_asked_before_a_not_null_conflict(
     })
     .await
 }
-per_backend!(
-    a_rename_is_asked_before_a_not_null_conflict,
-    super::a_rename_is_asked_before_a_not_null_conflict
-);
+per_backend!(a_rename_is_asked_before_a_not_null_conflict);
 
 /// Each "yes" is followed by someone adding a column, which the locked plan then wants
 /// to drop: asked again each round. `added` columns are added in all.
@@ -540,7 +478,7 @@ async fn meddled(
     Ok(outcome)
 }
 
-pub(crate) async fn new_conflicts_are_asked_again(datasource: &str) -> CanyonResult<()> {
+async fn new_conflicts_are_asked_again(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "api_meddled", async |db| {
         // One column added while asking: asked about too, then everything goes
         meddled(datasource, db, 1).await??;
@@ -563,65 +501,55 @@ pub(crate) async fn new_conflicts_are_asked_again(datasource: &str) -> CanyonRes
     })
     .await
 }
-per_backend!(
-    new_conflicts_are_asked_again,
-    super::new_conflicts_are_asked_again
-);
+per_backend!(new_conflicts_are_asked_again);
 
-pub(crate) async fn a_declined_tighten_is_remembered(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "api_tighten", async |db| {
-        // The database's `name` is wider than the field: offered, declined
-        let wide = TableDef::builder("Player", "player")
-            .column("id", SqlType::Int, false)
-            .primary_key(None)
-            .column("name", SqlType::Text { max_len: Some(100) }, true)
-            .build()
-            .expect("a valid table");
-        run_op(db, &Op::CreateTable(wide)).await?;
-        let desired = [player(true, &[])];
-        let (prompt, log) = scripted(vec![Answer::No]);
-        interactive_models(&[target("a", db)], &desired, prompt).await?;
-        assert!(
-            matches!(&asked(&log)[..], [Question::Tighten { column, .. }] if *column == id("name")),
-            "{:?}",
-            asked(&log)
-        );
-        let json: String = db
-            .conn()
-            .query_one_for(&format!("SELECT model FROM {SNAPSHOT}"), &[])
-            .await?;
-        let doc = SnapshotDoc::from_json(&json).expect("a readable snapshot");
-        let declined: Vec<_> = (doc.declined_tighten.iter())
-            .map(|d| (d.table.clone(), d.column.clone()))
-            .collect();
-        assert_eq!(declined, [(q("player"), id("name"))]);
-        let model = read(db, &[]).await.model;
-        let name = (model.table(&q("player")).into_iter())
-            .flat_map(|t| t.columns.iter())
-            .find(|c| c.name == id("name"))
-            .map(|c| c.ty.clone());
-        assert_eq!(
-            name,
-            Some(Logical::Known(SqlType::Text { max_len: Some(100) })),
-            "left as it was"
-        );
+db_test!(a_declined_tighten_is_remembered, async |db| {
+    // The database's `name` is wider than the field: offered, declined
+    let wide = TableDef::builder("Player", "player")
+        .column("id", SqlType::Int, false)
+        .primary_key(None)
+        .column("name", SqlType::Text { max_len: Some(100) }, true)
+        .build()
+        .expect("a valid table");
+    run_op(db, &Op::CreateTable(wide)).await?;
+    let desired = [player(true, &[])];
+    let (prompt, log) = scripted(vec![Answer::No]);
+    interactive_models(&[target("a", db)], &desired, prompt).await?;
+    assert!(
+        matches!(&asked(&log)[..], [Question::Tighten { column, .. }] if *column == id("name")),
+        "{:?}",
+        asked(&log)
+    );
+    let json: String = db
+        .conn()
+        .query_one_for(&format!("SELECT model FROM {SNAPSHOT}"), &[])
+        .await?;
+    let doc = SnapshotDoc::from_json(&json).expect("a readable snapshot");
+    let declined: Vec<_> = (doc.declined_tighten.iter())
+        .map(|d| (d.table.clone(), d.column.clone()))
+        .collect();
+    assert_eq!(declined, [(q("player"), id("name"))]);
+    let model = read(db, &[]).await.model;
+    let name = (model.table(&q("player")).into_iter())
+        .flat_map(|t| t.columns.iter())
+        .find(|c| c.name == id("name"))
+        .map(|c| c.ty.clone());
+    assert_eq!(
+        name,
+        Some(Logical::Known(SqlType::Text { max_len: Some(100) })),
+        "left as it was"
+    );
 
-        // Not asked again while the field stays the same
-        let (prompt, log) = scripted(Vec::new());
-        let report = interactive_models(&[target("a", db)], &desired, prompt).await?;
-        assert!(asked(&log).is_empty(), "{:?}", asked(&log));
-        assert_eq!(report.datasources[0].statements, 0);
-        assert!(lock_free_now(db).await?);
-        Ok(())
-    })
-    .await
-}
-per_backend!(
-    a_declined_tighten_is_remembered,
-    super::a_declined_tighten_is_remembered
-);
+    // Not asked again while the field stays the same
+    let (prompt, log) = scripted(Vec::new());
+    let report = interactive_models(&[target("a", db)], &desired, prompt).await?;
+    assert!(asked(&log).is_empty(), "{:?}", asked(&log));
+    assert_eq!(report.datasources[0].statements, 0);
+    assert!(lock_free_now(db).await?);
+    Ok(())
+});
 
-pub(crate) async fn a_later_failure_keeps_what_was_applied(datasource: &str) -> CanyonResult<()> {
+async fn a_later_failure_keeps_what_was_applied(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "api_part_a", async |a| {
         TestDb::with(datasource, "api_part_b", async |b| {
             TestDb::with(datasource, "api_part_c", async |c| {
@@ -699,7 +627,4 @@ pub(crate) async fn a_later_failure_keeps_what_was_applied(datasource: &str) -> 
     })
     .await
 }
-per_backend!(
-    a_later_failure_keeps_what_was_applied,
-    super::a_later_failure_keeps_what_was_applied
-);
+per_backend!(a_later_failure_keeps_what_was_applied);

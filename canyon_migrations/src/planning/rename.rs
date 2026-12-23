@@ -460,7 +460,7 @@ fn columns(
 mod tests {
     use super::*;
     use crate::model::TableDef;
-    use crate::planning::test_support::q;
+    use crate::test_support::q;
     use canyon_core::types::SqlType::*;
 
     fn t(entity: &str, name: &str, cols: &[(&str, canyon_core::types::SqlType)]) -> TableDef {

@@ -6,11 +6,10 @@
 //! database of the server, outside the test database: these tests take turns and drop it
 //! before and after each run.
 
-use super::introspection::read;
-use super::runner::{id, q};
-use super::startup::{AppDir, ENABLED, assert_untouched, startup_toml, tables};
-use crate::support::per_backend;
+use crate::support::migrations::apps::*;
+use crate::support::migrations::*;
 use crate::support::test_db::{TestDb, with_fixed_schema};
+use crate::support::{Backend, per_backend};
 use canyon_sql::CanyonResult;
 use canyon_sql::runtime::tokio::sync::Mutex;
 
@@ -35,7 +34,7 @@ async fn with_lib_db(
     body: impl AsyncFnOnce(&TestDb, &AppDir) -> CanyonResult<()>,
 ) -> CanyonResult<()> {
     static MYSQL_LIB_SCHEMA: Mutex<()> = Mutex::const_new(());
-    let mysql = is_mysql_datasource(datasource);
+    let mysql = Backend::of_datasource(datasource)? == Backend::Mysql;
     let _turn = match mysql {
         true => Some(MYSQL_LIB_SCHEMA.lock().await),
         false => None,
@@ -48,15 +47,6 @@ async fn with_lib_db(
         body(db, &dir).await
     })
     .await
-}
-
-fn is_mysql_datasource(datasource: &str) -> bool {
-    #[cfg(feature = "mysql")]
-    if datasource == crate::constants::MYSQL_DS {
-        return true;
-    }
-    let _ = datasource;
-    false
 }
 
 /// The tables of the test database and `canyon_test_lib_schema`.
@@ -73,7 +63,7 @@ fn statements(stdout: &str, prefix: &str) -> usize {
 /// `run_with(&[entity_lib::ENTITIES])`: the lib's tables (schema and FK included), not
 /// the app's own `AppOnly`, which is warned about by path. Listing the lib twice is the
 /// same set, the same statements.
-pub(crate) async fn run_with_migrates_another_crate(datasource: &str) -> CanyonResult<()> {
+async fn run_with_migrates_another_crate(datasource: &str) -> CanyonResult<()> {
     let mut counts = Vec::new();
     for mode in ["run_with", "twice"] {
         with_lib_db(datasource, "set_run_with", async |db, dir| {
@@ -103,14 +93,11 @@ pub(crate) async fn run_with_migrates_another_crate(datasource: &str) -> CanyonR
     assert_eq!(counts[0], counts[1], "a list given twice is one set");
     Ok(())
 }
-per_backend!(
-    run_with_migrates_another_crate,
-    super::run_with_migrates_another_crate
-);
+per_backend!(run_with_migrates_another_crate);
 
 /// `run()` with no `#[canyon_sql::main]` and `run_with(&[])`: `NoEntities`, the database
 /// untouched (not even Canyon's tables).
-pub(crate) async fn no_set_is_no_entities(datasource: &str) -> CanyonResult<()> {
+async fn no_set_is_no_entities(datasource: &str) -> CanyonResult<()> {
     for mode in ["run", "empty"] {
         with_lib_db(datasource, "set_none", async |db, dir| {
             let app = dir.run_args(MIGRATOR, &[mode]).await;
@@ -132,13 +119,11 @@ pub(crate) async fn no_set_is_no_entities(datasource: &str) -> CanyonResult<()> 
     }
     Ok(())
 }
-per_backend!(no_set_is_no_entities, super::no_set_is_no_entities);
+per_backend!(no_set_is_no_entities);
 
 /// `run_with(&[entity_lib::PARTIAL])`: only `lib_entity`. The lib's other entities are
 /// registered here (the binary also names `ENTITIES`): warned, never created.
-pub(crate) async fn a_partial_list_migrates_only_its_entities(
-    datasource: &str,
-) -> CanyonResult<()> {
+async fn a_partial_list_migrates_only_its_entities(datasource: &str) -> CanyonResult<()> {
     with_lib_db(datasource, "set_partial", async |db, dir| {
         let app = dir.run_args(MIGRATOR, &["partial"]).await;
         assert_eq!(app.code(), Some(0), "stderr: {}", app.stderr());
@@ -158,14 +143,11 @@ pub(crate) async fn a_partial_list_migrates_only_its_entities(
     })
     .await
 }
-per_backend!(
-    a_partial_list_migrates_only_its_entities,
-    super::a_partial_list_migrates_only_its_entities
-);
+per_backend!(a_partial_list_migrates_only_its_entities);
 
 /// The app lists its own entity next to the lib's: all created, no warning for it (only
 /// for `AppClash`, left out).
-pub(crate) async fn own_entities_listed_with_the_lib(datasource: &str) -> CanyonResult<()> {
+async fn own_entities_listed_with_the_lib(datasource: &str) -> CanyonResult<()> {
     with_lib_db(datasource, "set_with_app", async |db, dir| {
         let app = dir.run_args(MIGRATOR, &["with_app"]).await;
         assert_eq!(app.code(), Some(0), "stderr: {}", app.stderr());
@@ -182,13 +164,10 @@ pub(crate) async fn own_entities_listed_with_the_lib(datasource: &str) -> Canyon
     })
     .await
 }
-per_backend!(
-    own_entities_listed_with_the_lib,
-    super::own_entities_listed_with_the_lib
-);
+per_backend!(own_entities_listed_with_the_lib);
 
 /// Two entities of two lists on one table: `InvalidEntities`, nothing touched.
-pub(crate) async fn a_table_listed_twice_stops_the_run(datasource: &str) -> CanyonResult<()> {
+async fn a_table_listed_twice_stops_the_run(datasource: &str) -> CanyonResult<()> {
     with_lib_db(datasource, "set_clash", async |db, dir| {
         let app = dir.run_args(MIGRATOR, &["clash"]).await;
         let stderr = app.stderr();
@@ -208,13 +187,10 @@ pub(crate) async fn a_table_listed_twice_stops_the_run(datasource: &str) -> Cany
     })
     .await
 }
-per_backend!(
-    a_table_listed_twice_stops_the_run,
-    super::a_table_listed_twice_stops_the_run
-);
+per_backend!(a_table_listed_twice_stops_the_run);
 
 /// `plan_with` shows the statements and writes nothing.
-pub(crate) async fn plan_with_writes_nothing(datasource: &str) -> CanyonResult<()> {
+async fn plan_with_writes_nothing(datasource: &str) -> CanyonResult<()> {
     with_lib_db(datasource, "set_plan", async |db, dir| {
         let app = dir.run_args(MIGRATOR, &["plan_with"]).await;
         assert_eq!(app.code(), Some(0), "stderr: {}", app.stderr());
@@ -225,7 +201,7 @@ pub(crate) async fn plan_with_writes_nothing(datasource: &str) -> CanyonResult<(
     })
     .await
 }
-per_backend!(plan_with_writes_nothing, super::plan_with_writes_nothing);
+per_backend!(plan_with_writes_nothing);
 
 /// What the registry of `migrator_app` holds: the lib's three entities (it names
 /// `ENTITIES`) and its own `AppClash` and `AppOnly`. No database.

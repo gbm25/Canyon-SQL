@@ -12,32 +12,9 @@ pub mod validate;
 #[cfg(test)]
 mod proptests;
 
-/// Helpers the planning tests share.
-#[cfg(test)]
-pub(crate) mod test_support {
-    pub(crate) use crate::dialect::fixtures::{id, q};
-    use crate::dialect::{fk_name, pk_name, uq_name};
-    use crate::model::TableDef;
-
-    /// The table as introspection returns it: no entity, every constraint named.
-    pub(crate) fn introspected(mut t: TableDef) -> TableDef {
-        t.entity = None;
-        if let Some(pk) = t.primary_key.as_mut() {
-            pk.name.get_or_insert_with(|| pk_name(&t.name));
-        }
-        for fk in &mut t.foreign_keys {
-            fk.name.get_or_insert_with(|| fk_name(&t.name, &fk.columns));
-        }
-        for u in &mut t.unique_keys {
-            u.name.get_or_insert_with(|| uq_name(&t.name, &u.columns));
-        }
-        t
-    }
-}
-
 pub use conflict::{Conflict, Info, ModelIssue, NotRestorable, ShownType, Warning};
 pub use decisions::Decisions;
-pub use diff::{KeyNames, Precheck};
+pub use diff::{KeyNames, KeyValue, Precheck};
 pub use plan::PrecheckResults;
 pub use validate::{mysql_row_bytes, validate};
 
@@ -246,9 +223,9 @@ fn normalise_decisions(decisions: &Decisions, default_schema: &str) -> Decisions
 
 #[cfg(all(test, feature = "postgres"))]
 mod tests {
-    use super::test_support::q;
     use super::*;
     use crate::model::{Generated, TableDef, UniqueKey};
+    use crate::test_support::q;
     use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
     use canyon_core::types::SqlType::*;
 

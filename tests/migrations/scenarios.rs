@@ -3,31 +3,26 @@
 //! planned ops, then the database after the run: it reads back as the target (a second
 //! plan is empty) and the data survived.
 
-use super::introspection::read;
-use super::runner::{id, q, settings};
-use crate::support::per_backend;
+use crate::support::migrations::*;
 use crate::support::test_db::TestDb;
+use crate::support::{Backend, db_test, db_test_on, per_backend};
 use canyon_migrations::memory::SnapshotDoc;
 use canyon_migrations::model::{Generated, Ident, TableDef};
 use canyon_migrations::op::Param;
 use canyon_migrations::planning::{Conflict, Decisions, Info};
-use canyon_migrations::report::{DatasourcePlan, PlanReport};
-use canyon_migrations::runner::{ApplyOptions, MigrationsConfig, prepare_one};
+use canyon_migrations::runner::{ApplyOptions, MigrationsConfig};
 use canyon_sql::CanyonResult;
-use canyon_sql::connection::{DatabaseType, DbConnection};
+use canyon_sql::connection::DbConnection;
 use canyon_sql::core::SqlType;
 use canyon_sql::date_time::NaiveDate;
-use canyon_sql::migrations::{DbIdentity, MigrationError, Target, plan_models, run_models_with};
+use canyon_sql::migrations::{MigrationError, run_models_with};
 use canyon_sql::query::QueryParameter;
 use std::future::Future;
 use std::pin::Pin;
 
-const HISTORY: &str = "canyon_migration_history";
-const SNAPSHOT: &str = "canyon_schema_snapshot";
-
 type Check = for<'a> fn(&'a TestDb, usize) -> Pin<Box<dyn Future<Output = CanyonResult<()>> + 'a>>;
 
-pub(crate) struct Scenario {
+struct Scenario {
     /// Applied first, with `allow_destructive`.
     start: Vec<TableDef>,
     /// Table, then (column, value).
@@ -38,7 +33,7 @@ pub(crate) struct Scenario {
     expect: Expect,
 }
 
-pub(crate) enum Expect {
+enum Expect {
     /// `Op::describe()` of the planned ops, in order (Canyon's own tables left out). The
     /// check gets the statements the run executed.
     Applies {
@@ -47,8 +42,8 @@ pub(crate) enum Expect {
         mysql_ops: Option<Vec<&'static str>>,
         then: Option<Check>,
     },
-    /// The `Conflict` variants, in order.
-    Conflicts(Vec<&'static str>),
+    /// The conflicts, in order.
+    Conflicts(Vec<IsConflict>),
 }
 
 impl Scenario {
@@ -103,8 +98,8 @@ fn applies_then(ops: &[&'static str], then: Check) -> Expect {
     }
 }
 
-fn conflicts(names: &[&'static str]) -> Expect {
-    Expect::Conflicts(names.to_vec())
+fn conflicts(want: &[IsConflict]) -> Expect {
+    Expect::Conflicts(want.to_vec())
 }
 
 // ---- model helpers
@@ -162,13 +157,7 @@ fn table(entity: &str, name: &str, cols: Vec<Col>) -> TableDef {
     b.build().expect("a valid table")
 }
 
-const INT: SqlType = SqlType::Int;
-const BIG: SqlType = SqlType::BigInt;
 const SMALL: SqlType = SqlType::SmallInt;
-
-fn text(n: u32) -> SqlType {
-    SqlType::Text { max_len: Some(n) }
-}
 
 fn i(v: i32) -> Param {
     Param::Int(v)
@@ -210,32 +199,8 @@ fn tournament_t(league_ty: SqlType, fk: bool) -> TableDef {
 
 // ---- the harness
 
-fn is_mssql(db: &TestDb) -> bool {
-    #[cfg(feature = "mssql")]
-    {
-        db.db_type() == DatabaseType::SqlServer
-    }
-    #[cfg(not(feature = "mssql"))]
-    {
-        let _ = db;
-        false
-    }
-}
-
 fn placeholders(db: &TestDb, n: usize) -> Vec<String> {
-    (1..=n)
-        .map(|k| match db.db_type() {
-            #[cfg(feature = "postgres")]
-            DatabaseType::PostgreSql => format!("${k}"),
-            #[cfg(feature = "mssql")]
-            DatabaseType::SqlServer => format!("@P{k}"),
-            #[cfg(feature = "mysql")]
-            DatabaseType::MySQL => {
-                let _ = k;
-                "?".to_owned()
-            }
-        })
-        .collect()
+    (1..=n).map(|k| db.backend().placeholder(k)).collect()
 }
 
 async fn insert(db: &TestDb, table: &str, values: &[(&str, Param)]) -> CanyonResult<()> {
@@ -250,122 +215,10 @@ async fn insert(db: &TestDb, table: &str, values: &[(&str, Param)]) -> CanyonRes
     Ok(())
 }
 
-/// One number: `SELECT CAST(<expr> AS bigint) FROM <from>`.
-pub(crate) async fn num(db: &TestDb, expr: &str, from: &str) -> CanyonResult<i64> {
-    let ty = match db.db_type() {
-        #[cfg(feature = "mysql")]
-        DatabaseType::MySQL => "SIGNED",
-        #[cfg(any(feature = "postgres", feature = "mssql"))]
-        _ => "BIGINT",
-    };
-    db.conn()
-        .query_one_for(&format!("SELECT CAST({expr} AS {ty}) FROM {from}"), &[])
-        .await
-}
-
-async fn count(db: &TestDb, from: &str) -> CanyonResult<i64> {
-    num(db, "COUNT(*)", from).await
-}
-
 async fn string(db: &TestDb, expr: &str, from: &str) -> CanyonResult<String> {
     db.conn()
         .query_one_for(&format!("SELECT {expr} FROM {from}"), &[])
         .await
-}
-
-/// Rows of Canyon's history and snapshot tables (0 for one that isn't there yet).
-async fn canyon_rows(
-    db: &TestDb,
-    catalog: &canyon_migrations::introspect::Catalog,
-) -> CanyonResult<(i64, i64)> {
-    let mut found = [0, 0];
-    for (slot, table) in found.iter_mut().zip([HISTORY, SNAPSHOT]) {
-        if catalog.canyon_tables.iter().any(|t| t == table) {
-            *slot = count(db, table).await?;
-        }
-    }
-    Ok((found[0], found[1]))
-}
-
-fn conflict_name(c: &Conflict) -> String {
-    format!("{c:?}")
-        .split(['{', '(', ' '])
-        .next()
-        .unwrap_or_default()
-        .to_owned()
-}
-
-pub(crate) fn target<'a>(db: &'a TestDb, settings: MigrationsConfig) -> [Target<'a>; 1] {
-    [Target {
-        datasource: "scenario",
-        conn: db.conn(),
-        settings,
-        identity: DbIdentity::default(),
-    }]
-}
-
-/// What `plan_models` plans, without Canyon's own tables.
-pub(crate) async fn planned(
-    db: &TestDb,
-    settings: &MigrationsConfig,
-    desired: &[TableDef],
-    decisions: Option<&Decisions>,
-) -> CanyonResult<(Result<Vec<String>, Vec<String>>, Vec<Info>)> {
-    // `plan_models` takes its decisions from the settings only
-    let plan = match decisions {
-        None => plan_models(&target(db, *settings), desired).await?,
-        Some(decisions) => plan_with(db, settings, desired, decisions).await?,
-    };
-    let one = &plan.datasources[0];
-    let outcome = match &one.outcome {
-        Ok(ops) => Ok(ops
-            .iter()
-            .map(|o| o.description.clone())
-            .filter(|d| {
-                // Canyon's own tables; a schema named `canyon_…` must not match
-                d != &format!("create table {HISTORY}") && d != &format!("create table {SNAPSHOT}")
-            })
-            .collect()),
-        Err(c) => Err(c.iter().map(conflict_name).collect()),
-    };
-    Ok((outcome, one.infos.clone()))
-}
-
-async fn plan_with(
-    db: &TestDb,
-    settings: &MigrationsConfig,
-    desired: &[TableDef],
-    decisions: &Decisions,
-) -> Result<PlanReport, MigrationError> {
-    use canyon_sql::query::querybuilder::syntax::dialect::*;
-    macro_rules! stage {
-        ($d:ty) => {{
-            let staged =
-                prepare_one::<$d>(db.conn(), "scenario", desired, settings, decisions, false)
-                    .await?;
-            let outcome = match staged.conflicts() {
-                [] => staged.render::<$d>().map(Ok)?,
-                conflicts => Err(conflicts.to_vec()),
-            };
-            DatasourcePlan {
-                datasource: "scenario".to_owned(),
-                outcome,
-                infos: staged.infos().to_vec(),
-                warnings: staged.warnings().to_vec(),
-            }
-        }};
-    }
-    let one = match db.db_type() {
-        #[cfg(feature = "postgres")]
-        DatabaseType::PostgreSql => stage!(PgDialect),
-        #[cfg(feature = "mssql")]
-        DatabaseType::SqlServer => stage!(MsSql),
-        #[cfg(feature = "mysql")]
-        DatabaseType::MySQL => stage!(MySql),
-    };
-    Ok(PlanReport {
-        datasources: vec![one],
-    })
 }
 
 async fn run(
@@ -383,7 +236,7 @@ async fn run(
     .await
 }
 
-pub(crate) async fn run_scenario(datasource: &str, name: &str, s: Scenario) -> CanyonResult<()> {
+async fn run_scenario(datasource: &str, name: &str, s: Scenario) -> CanyonResult<()> {
     TestDb::with(datasource, name, async |db| exec(db, name, &s).await).await
 }
 
@@ -409,8 +262,8 @@ async fn exec(db: &TestDb, name: &str, s: &Scenario) -> CanyonResult<()> {
                 mysql_ops,
                 then,
             } => {
-                let want = match (is_mssql(db), mssql_ops, on_mysql(db), mysql_ops) {
-                    (true, Some(ops), ..) | (_, _, true, Some(ops)) => ops,
+                let want = match (db.backend(), mssql_ops, mysql_ops) {
+                    (Backend::Mssql, Some(ops), _) | (Backend::Mysql, _, Some(ops)) => ops,
                     _ => ops,
                 };
                 assert_eq!(
@@ -436,19 +289,20 @@ async fn exec(db: &TestDb, name: &str, s: &Scenario) -> CanyonResult<()> {
                 }
             }
             Expect::Conflicts(want) => {
-                let want: Vec<String> = want.iter().map(|c| (*c).to_owned()).collect();
-                assert_eq!(outcome, Err(want.clone()), "{name}: planned conflicts");
+                match &outcome {
+                    Err(found) => {
+                        assert_conflicts(&format!("{name}: planned conflicts"), found, want)
+                    }
+                    Ok(ops) => panic!("{name}: planned {ops:?} instead of the conflicts {want:?}"),
+                }
                 let err = run(db, &s.settings, &s.target, s.decisions.as_ref())
                     .await
                     .expect_err("a plan with conflicts");
                 let MigrationError::Conflicts(found) = &err else {
                     panic!("{name}: not a conflicts error: {err}");
                 };
-                let found: Vec<String> = found
-                    .iter()
-                    .flat_map(|(_, c)| c.iter().map(conflict_name))
-                    .collect();
-                assert_eq!(found, want, "{name}: conflicts of the run");
+                let found: Vec<Conflict> = found.iter().flat_map(|(_, c)| c.clone()).collect();
+                assert_conflicts(&format!("{name}: conflicts of the run"), &found, want);
                 let after = read(db, &[]).await;
                 assert_eq!(
                     canyon_rows(db, &after).await?,
@@ -469,11 +323,11 @@ async fn exec(db: &TestDb, name: &str, s: &Scenario) -> CanyonResult<()> {
 /// A test per backend for a scenario built by `$build`.
 macro_rules! scenario {
     ($name:ident, $build:expr) => {
-        pub(crate) async fn $name(datasource: &str) -> CanyonResult<()> {
+        async fn $name(datasource: &str) -> CanyonResult<()> {
             let build: fn() -> Scenario = $build;
             run_scenario(datasource, stringify!($name), build()).await
         }
-        per_backend!($name, super::$name);
+        per_backend!($name);
     };
 }
 
@@ -514,7 +368,7 @@ fn two_players() -> Vec<Vec<(&'static str, Param)>> {
 scenario!(add_not_null_with_rows, || Scenario::new(
     vec![player(id_name())],
     vec![player(with(id_name(), col("score", INT)))],
-    conflicts(&["NotNullOnTableWithRows"]),
+    conflicts(&[kind!(NotNullOnTableWithRows)]),
 )
 .rows("player", two_players()));
 
@@ -559,7 +413,7 @@ fn with_nick() -> Vec<Col> {
 scenario!(drop_column_needs_confirmation, || Scenario::new(
     vec![player(with_nick())],
     vec![player(id_name())],
-    conflicts(&["Destructive"]),
+    conflicts(&[kind!(Destructive)]),
 ));
 
 scenario!(drop_column_when_allowed, || Scenario::new(
@@ -610,7 +464,7 @@ scenario!(rename_struct_same_columns, || Scenario::new(
 scenario!(a_guessed_rename_is_asked, || Scenario::new(
     vec![player(id_name())],
     vec![table("Gamer", "gamer", id_name())],
-    conflicts(&["AmbiguousTableRename"]),
+    conflicts(&[kind!(AmbiguousTableRename)]),
 )
 .rows("player", two_players()));
 
@@ -642,7 +496,7 @@ scenario!(a_keyless_table_guessed, || Scenario::new(
 scenario!(a_keyless_guess_is_asked, || Scenario::new(
     vec![keyless("Note", "note")],
     vec![keyless("Memo", "memo")],
-    conflicts(&["AmbiguousTableRename"]),
+    conflicts(&[kind!(AmbiguousTableRename)]),
 )
 .rows("note", two_players()));
 
@@ -782,7 +636,7 @@ scenario!(rename_column_with_foreign_key, || Scenario::new(
             Box::pin(async move {
                 assert_eq!(count(db, "tournament").await?, 1);
                 // MySQL can't rename a key and keeps it rather than copy the table
-                let name = if on_mysql(db) {
+                let name = if db.backend() == Backend::Mysql {
                     "tournament_league_fkey -> league"
                 } else {
                     "tournament_division_fkey -> league"
@@ -799,7 +653,7 @@ scenario!(rename_column_with_foreign_key, || Scenario::new(
 scenario!(ambiguous_column_rename, || Scenario::new(
     vec![player(with(id_name(), col("age", INT)))],
     vec![player(with(id_name(), col("birth_date", SqlType::Date)))],
-    conflicts(&["AmbiguousColumnRename", "Destructive"]),
+    conflicts(&[kind!(AmbiguousColumnRename), kind!(Destructive)]),
 ));
 
 // Two structs swap their `table_name`: the struct is the table's identity, so it's two
@@ -813,7 +667,7 @@ scenario!(structs_swap_table_names, || Scenario::new(
         table("app::A", "b", id_name()),
         table("app::B", "a", id_name())
     ],
-    conflicts(&["RenameCycle"]),
+    conflicts(&[kind!(RenameCycle)]),
 )
 .rows("a", two_players()));
 
@@ -857,7 +711,7 @@ fn gamer() -> TableDef {
 scenario!(lost_struct_and_new_table_is_asked, || Scenario::new(
     vec![wide_player()],
     vec![gamer()],
-    conflicts(&["AmbiguousTableRename"]),
+    conflicts(&[kind!(AmbiguousTableRename)]),
 )
 .rows("player", two_players()));
 
@@ -916,7 +770,7 @@ scenario!(threshold_just_reached, || Scenario::new(
 scenario!(threshold_just_missed, || Scenario::new(
     vec![wide_player()],
     vec![gamer()],
-    conflicts(&["AmbiguousTableRename"]),
+    conflicts(&[kind!(AmbiguousTableRename)]),
 )
 .rows("player", two_players())
 .settings(|s| {
@@ -927,56 +781,52 @@ scenario!(threshold_just_missed, || Scenario::new(
 
 // Two programs with their own entities on one database: B no longer takes A's table on
 // every start, and A doesn't take it back
-pub(crate) async fn two_programs_keep_their_tables(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "two_programs", async |db| {
-        let s = settings(5);
-        let a = [player(id_name())];
-        let b_same = [table("app::Invoice", "invoice", id_name())];
-        let b = [table(
-            "app::Invoice",
-            "invoice",
-            vec![
-                col("id", INT).pk(),
-                col("amount", INT).null(),
-                col("note", text(200)).null(),
-            ],
-        )];
-        run(db, &s, &a, None).await?;
-        for values in two_players() {
-            insert(db, "player", &values).await?;
+db_test!(two_programs_keep_their_tables, async |db| {
+    let s = settings(5);
+    let a = [player(id_name())];
+    let b_same = [table("app::Invoice", "invoice", id_name())];
+    let b = [table(
+        "app::Invoice",
+        "invoice",
+        vec![
+            col("id", INT).pk(),
+            col("amount", INT).null(),
+            col("note", text(200)).null(),
+        ],
+    )];
+    run(db, &s, &a, None).await?;
+    for values in two_players() {
+        insert(db, "player", &values).await?;
+    }
+    // B with the same columns besides the key: a guess, so it stops
+    let (outcome, _) = planned(db, &s, &b_same, None).await?;
+    assert_conflicts(
+        "the plan",
+        &outcome.expect_err("conflicts"),
+        &[kind!(AmbiguousTableRename)],
+    );
+    // B with its own columns gets its own table
+    let (outcome, _) = planned(db, &s, &b, None).await?;
+    assert_eq!(outcome, Ok(vec!["create table invoice".to_owned()]));
+    run(db, &s, &b, None).await?;
+    // then each start of either has nothing to do
+    for _ in 0..2 {
+        for program in [&a[..], &b[..]] {
+            let (outcome, _) = planned(db, &s, program, None).await?;
+            assert_eq!(outcome, Ok(Vec::new()), "{program:?}");
+            run(db, &s, program, None).await?;
         }
-        // B with the same columns besides the key: a guess, so it stops
-        let (outcome, _) = planned(db, &s, &b_same, None).await?;
-        assert_eq!(outcome, Err(vec!["AmbiguousTableRename".to_owned()]));
-        // B with its own columns gets its own table
-        let (outcome, _) = planned(db, &s, &b, None).await?;
-        assert_eq!(outcome, Ok(vec!["create table invoice".to_owned()]));
-        run(db, &s, &b, None).await?;
-        // then each start of either has nothing to do
-        for _ in 0..2 {
-            for program in [&a[..], &b[..]] {
-                let (outcome, _) = planned(db, &s, program, None).await?;
-                assert_eq!(outcome, Ok(Vec::new()), "{program:?}");
-                run(db, &s, program, None).await?;
-            }
-        }
-        kept_names(db, "player", "name").await?;
-        assert_eq!(count(db, "invoice").await?, 0);
-        Ok(())
-    })
-    .await
-}
-per_backend!(
-    two_programs_keep_their_tables,
-    super::two_programs_keep_their_tables
-);
+    }
+    kept_names(db, "player", "name").await?;
+    assert_eq!(count(db, "invoice").await?, 0);
+    Ok(())
+});
 
 // The same with tables that share `name`: B's first start asks once; after "not a
 // rename" each program finds the other's table in the database and asks nothing
-pub(crate) async fn two_programs_sharing_a_column_keep_their_tables(
-    datasource: &str,
-) -> CanyonResult<()> {
-    TestDb::with(datasource, "two_programs_shared", async |db| {
+db_test!(
+    two_programs_sharing_a_column_keep_their_tables,
+    async |db| {
         let s = settings(5);
         let a = [player(id_name())];
         let b = [table("app::Invoice", "invoice", id_name())];
@@ -985,7 +835,11 @@ pub(crate) async fn two_programs_sharing_a_column_keep_their_tables(
             insert(db, "player", &values).await?;
         }
         let (outcome, _) = planned(db, &s, &b, None).await?;
-        assert_eq!(outcome, Err(vec!["AmbiguousTableRename".to_owned()]));
+        assert_conflicts(
+            "the plan",
+            &outcome.expect_err("conflicts"),
+            &[kind!(AmbiguousTableRename)],
+        );
         let mut not_a_rename = Decisions::from_settings(&s);
         not_a_rename.table_renames.insert(q("player"), None);
         run(db, &s, &b, Some(&not_a_rename)).await?;
@@ -1006,12 +860,7 @@ pub(crate) async fn two_programs_sharing_a_column_keep_their_tables(
         kept_names(db, "player", "name").await?;
         assert_eq!(count(db, "invoice").await?, 0);
         Ok(())
-    })
-    .await
-}
-per_backend!(
-    two_programs_sharing_a_column_keep_their_tables,
-    super::two_programs_sharing_a_column_keep_their_tables
+    }
 );
 
 // Removing an entity and adding one that shares no column with it besides the key just works
@@ -1079,7 +928,7 @@ scenario!(narrow_integer_fits, || Scenario::new(
 scenario!(narrow_integer_out_of_range, || Scenario::new(
     vec![aged(BIG, false)],
     vec![aged(INT, false)],
-    conflicts(&["ValuesOutOfRange"]),
+    conflicts(&[kind!(ValuesOutOfRange)]),
 )
 .rows("player", ages(&[(1, big(1)), (2, big(1 << 40))])));
 
@@ -1096,7 +945,7 @@ scenario!(narrow_int_to_smallint, || Scenario::new(
 scenario!(narrow_int_to_smallint_out_of_range, || Scenario::new(
     vec![aged(INT, false)],
     vec![aged(SMALL, false)],
-    conflicts(&["ValuesOutOfRange"]),
+    conflicts(&[kind!(ValuesOutOfRange)]),
 )
 .rows("player", ages(&[(1, i(1)), (2, i(40_000))])));
 
@@ -1125,16 +974,16 @@ scenario!(text_shorter_fits, || Scenario::new(
 scenario!(text_shorter_too_long, || Scenario::new(
     vec![named(200)],
     vec![named(5)],
-    conflicts(&["ValuesTooLong"]),
+    conflicts(&[kind!(ValuesTooLong)]),
 )
 .rows("player", vec![vec![("id", i(1)), ("name", t("toolong"))]]));
 
 // Trailing spaces past the new length: PostgreSQL and SQL Server cut them when the
 // column shrinks, MySQL refuses (1265), so the plan counts them there
-pub(crate) async fn text_shorter_with_trailing_spaces(datasource: &str) -> CanyonResult<()> {
+async fn text_shorter_with_trailing_spaces(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "trailing_spaces", async |db| {
-        let expect = if on_mysql(db) {
-            conflicts(&["ValuesTooLong"])
+        let expect = if db.backend() == Backend::Mysql {
+            conflicts(&[kind!(ValuesTooLong)])
         } else {
             applies_then(&["change type of player.name to text(2)"], |db, _| {
                 Box::pin(async move {
@@ -1149,15 +998,12 @@ pub(crate) async fn text_shorter_with_trailing_spaces(datasource: &str) -> Canyo
     })
     .await
 }
-per_backend!(
-    text_shorter_with_trailing_spaces,
-    super::text_shorter_with_trailing_spaces
-);
+per_backend!(text_shorter_with_trailing_spaces);
 
 scenario!(not_null_with_nulls, || Scenario::new(
     vec![aged(INT, true)],
     vec![aged(INT, false)],
-    conflicts(&["NullsBlockNotNull"]),
+    conflicts(&[kind!(NullsBlockNotNull)]),
 )
 .rows(
     "player",
@@ -1204,7 +1050,7 @@ scenario!(primary_key_add, || Scenario::new(
 scenario!(primary_key_add_duplicates, || Scenario::new(
     vec![no_pk()],
     vec![player(id_name())],
-    conflicts(&["DuplicateKeyValues"]),
+    conflicts(&[kind!(DuplicateKeyValues)]),
 )
 .rows(
     "player",
@@ -1237,7 +1083,7 @@ fn filled_new_key(rows: usize) -> Scenario {
             },
         )
     } else {
-        conflicts(&["DuplicateKeyValues"])
+        conflicts(&[kind!(DuplicateKeyValues)])
     };
     let mut s = Scenario::new(vec![no_pk()], vec![target], expect)
         .rows("player", two_players().into_iter().take(rows).collect());
@@ -1299,10 +1145,10 @@ fn zero_and_five() -> Vec<Vec<(&'static str, Param)>> {
 
 // MySQL gives a 0 a new number when the column becomes AUTO_INCREMENT: the plan stops
 // first. The others keep the values as they are
-pub(crate) async fn identity_add_over_a_zero(datasource: &str) -> CanyonResult<()> {
+async fn identity_add_over_a_zero(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "identity_zero", async |db| {
-        let expect = if on_mysql(db) {
-            conflicts(&["ZeroInIdentity"])
+        let expect = if db.backend() == Backend::Mysql {
+            conflicts(&[kind!(ZeroInIdentity)])
         } else {
             Expect::Applies {
                 ops: vec!["make player.id generated by the database"],
@@ -1326,7 +1172,7 @@ pub(crate) async fn identity_add_over_a_zero(datasource: &str) -> CanyonResult<(
     })
     .await
 }
-per_backend!(identity_add_over_a_zero, super::identity_add_over_a_zero);
+per_backend!(identity_add_over_a_zero);
 
 scenario!(identity_drop, || Scenario::new(
     vec![identity_player(true)],
@@ -1421,7 +1267,7 @@ fn player_in_league(fk: bool) -> TableDef {
 scenario!(foreign_key_add_orphan, || Scenario::new(
     vec![league_t(false, INT), player_in_league(false)],
     vec![league_t(false, INT), player_in_league(true)],
-    conflicts(&["OrphanRows"]),
+    conflicts(&[kind!(OrphanRows)]),
 )
 .rows("league", league_rows())
 .rows(
@@ -1568,33 +1414,26 @@ scenario!(unmanaged_table_kept, || Scenario::new(
     }),
 ));
 
-pub(crate) async fn unmanaged_table_is_reported(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "unmanaged_info", async |db| {
-        let mut start = settings(5);
-        start.allow_destructive = true;
-        let old = table("Old", "old_t", vec![col("id", INT).pk()]);
-        run(db, &start, &[player(id_name()), old], None).await?;
-        let (outcome, infos) = planned(db, &settings(5), &[player(id_name())], None).await?;
-        assert_eq!(outcome, Ok(Vec::new()));
-        assert_eq!(infos, [Info::Unmanaged { table: q("old_t") }]);
-        Ok(())
-    })
-    .await
-}
-per_backend!(
-    unmanaged_table_is_reported,
-    super::unmanaged_table_is_reported
-);
+db_test!(unmanaged_table_is_reported, async |db| {
+    let mut start = settings(5);
+    start.allow_destructive = true;
+    let old = table("Old", "old_t", vec![col("id", INT).pk()]);
+    run(db, &start, &[player(id_name()), old], None).await?;
+    let (outcome, infos) = planned(db, &settings(5), &[player(id_name())], None).await?;
+    assert_eq!(outcome, Ok(Vec::new()));
+    assert_eq!(infos, [Info::Unmanaged { table: q("old_t") }]);
+    Ok(())
+});
 
 // ---- a big rebuild asks first (SQL Server; the others change the column in place)
 
-pub(crate) async fn large_rebuild_needs_confirmation(datasource: &str) -> CanyonResult<()> {
+async fn large_rebuild_needs_confirmation(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "large_rebuild", async |db| {
         let s = Scenario::new(
             vec![identity_player(false)],
             vec![identity_player(true)],
-            if is_mssql(db) {
-                conflicts(&["LargeRebuild"])
+            if db.backend() == Backend::Mssql {
+                conflicts(&[kind!(LargeRebuild)])
             } else {
                 applies(&["make player.id generated by the database"])
             },
@@ -1605,10 +1444,7 @@ pub(crate) async fn large_rebuild_needs_confirmation(datasource: &str) -> Canyon
     })
     .await
 }
-per_backend!(
-    large_rebuild_needs_confirmation,
-    super::large_rebuild_needs_confirmation
-);
+per_backend!(large_rebuild_needs_confirmation);
 
 // ---- a run that stopped half way (MySQL has no transactional DDL) continues from what is there
 
@@ -1624,7 +1460,7 @@ async fn stops_then_continues(
     all.allow_destructive = true;
     run(db, &all, start, None).await?;
     insert(db, "player", &[("id", i(1)), ("name", t("a"))]).await?;
-    let want = |d: &[&str]| -> Result<Vec<String>, Vec<String>> {
+    let want = |d: &[&str]| -> Result<Vec<String>, Vec<Conflict>> {
         Ok(d.iter().map(|d| (*d).to_owned()).collect())
     };
     assert_eq!(planned(db, &all, target_models, None).await?.0, want(first));
@@ -1639,7 +1475,7 @@ async fn stops_then_continues(
     )
     .await
     .expect_err("a forced failure");
-    if !on_mysql(db) {
+    if db.backend() != Backend::Mysql {
         // One transaction (or its SQL Server equivalent): the failure leaves nothing behind
         assert!(
             matches!(
@@ -1678,25 +1514,12 @@ async fn stops_then_continues(
     Ok(())
 }
 
-fn on_mysql(db: &TestDb) -> bool {
-    #[cfg(feature = "mysql")]
-    {
-        db.db_type() == DatabaseType::MySQL
-    }
-    #[cfg(not(feature = "mysql"))]
-    {
-        let _ = db;
-        false
-    }
-}
-
 // MySQL: a run that fails after the rename sees the key it dropped for it and adds it
 // back against the renamed table, under the name the plan gives it
-#[cfg(feature = "mysql")]
-pub(crate) async fn mysql_failed_rename_adds_back_the_self_reference(
-    datasource: &str,
-) -> CanyonResult<()> {
-    TestDb::with(datasource, "rename_restore", async |db| {
+db_test_on!(
+    mysql_failed_rename_adds_back_the_self_reference,
+    mysql,
+    async |db| {
         let mut all = settings(5);
         all.allow_destructive = true;
         run(db, &all, &[with_captain("player")], None).await?;
@@ -1747,24 +1570,15 @@ pub(crate) async fn mysql_failed_rename_adds_back_the_self_reference(
             Ok(Vec::new())
         );
         Ok(())
-    })
-    .await
-}
-#[cfg(feature = "mysql")]
-mod mysql_failed_rename_adds_back_the_self_reference {
-    #[canyon_sql::macros::canyon_tokio_test]
-    fn mysql() {
-        super::mysql_failed_rename_adds_back_the_self_reference(crate::constants::MYSQL_DS).await?;
     }
-}
+);
 
 // MySQL: `longtext` only takes a default in parentheses; the type change writes the
 // column's literal default back that way (1101 before)
-#[cfg(feature = "mysql")]
-pub(crate) async fn mysql_text_with_a_default_becomes_unbounded(
-    datasource: &str,
-) -> CanyonResult<()> {
-    TestDb::with(datasource, "longtext_default", async |db| {
+db_test_on!(
+    mysql_text_with_a_default_becomes_unbounded,
+    mysql,
+    async |db| {
         let with_name = |ty| player(vec![col("id", INT).pk(), col("name", ty)]);
         run(db, &settings(5), &[with_name(text(20))], None).await?;
         db.conn()
@@ -1783,29 +1597,20 @@ pub(crate) async fn mysql_text_with_a_default_becomes_unbounded(
         assert_eq!(string(db, "name", "player WHERE id = 2").await?, "x");
         assert_eq!(string(db, "name", "player WHERE id = 1").await?, "a");
         Ok(())
-    })
-    .await
-}
-#[cfg(feature = "mysql")]
-mod mysql_text_with_a_default_becomes_unbounded {
-    #[canyon_sql::macros::canyon_tokio_test]
-    fn mysql() {
-        super::mysql_text_with_a_default_becomes_unbounded(crate::constants::MYSQL_DS).await?;
     }
-}
+);
 
 // MySQL: a key with options Canyon doesn't write can't be added back as it was, so a
 // table rename leaves it to MySQL, which keeps it (old name, options and all)
-#[cfg(feature = "mysql")]
-pub(crate) async fn mysql_table_rename_keeps_a_key_with_options(
-    datasource: &str,
-) -> CanyonResult<()> {
-    TestDb::with(datasource, "rename_options", async |db| {
+db_test_on!(
+    mysql_table_rename_keeps_a_key_with_options,
+    mysql,
+    async |db| {
         run(db, &settings(5), &[with_captain("player")], None).await?;
         for sql in [
             "ALTER TABLE player DROP FOREIGN KEY player_captain_fkey",
             "ALTER TABLE player ADD CONSTRAINT player_captain_fkey FOREIGN KEY (captain) \
-             REFERENCES player (id) ON DELETE CASCADE",
+         REFERENCES player (id) ON DELETE CASCADE",
         ] {
             db.conn().execute(sql, &[]).await?;
         }
@@ -1829,71 +1634,55 @@ pub(crate) async fn mysql_table_rename_keeps_a_key_with_options(
             "{fks:?}"
         );
         Ok(())
-    })
-    .await
-}
-#[cfg(feature = "mysql")]
-mod mysql_table_rename_keeps_a_key_with_options {
-    #[canyon_sql::macros::canyon_tokio_test]
-    fn mysql() {
-        super::mysql_table_rename_keeps_a_key_with_options(crate::constants::MYSQL_DS).await?;
     }
-}
+);
 
-pub(crate) async fn resume_after_move(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "resume_move", async |db| {
-        let s1 = db.schema("s1");
-        let moved = TableDef::builder("Player", "gamer")
-            .schema(&s1)
-            .column("id", INT, false)
-            .primary_key(None)
-            .column("name", text(100), false)
-            .build()
-            .expect("a valid table");
-        let create = format!("create schema {s1}");
-        let mv = format!("move table player to schema {s1}");
-        let rename = format!("rename table {s1}.player to gamer");
-        stops_then_continues(
-            db,
-            &[player(id_name())],
-            &[moved],
-            &[&create, &mv, &rename],
-            2,
-            &[&rename],
-        )
-        .await?;
-        assert_eq!(count(db, &format!("{s1}.gamer")).await?, 1, "rows kept");
-        Ok(())
-    })
-    .await
-}
-per_backend!(resume_after_move, super::resume_after_move);
+db_test!(resume_after_move, async |db| {
+    let s1 = db.schema("s1");
+    let moved = TableDef::builder("Player", "gamer")
+        .schema(&s1)
+        .column("id", INT, false)
+        .primary_key(None)
+        .column("name", text(100), false)
+        .build()
+        .expect("a valid table");
+    let create = format!("create schema {s1}");
+    let mv = format!("move table player to schema {s1}");
+    let rename = format!("rename table {s1}.player to gamer");
+    stops_then_continues(
+        db,
+        &[player(id_name())],
+        &[moved],
+        &[&create, &mv, &rename],
+        2,
+        &[&rename],
+    )
+    .await?;
+    assert_eq!(count(db, &format!("{s1}.gamer")).await?, 1, "rows kept");
+    Ok(())
+});
 
-pub(crate) async fn resume_after_table_rename(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "resume_rename", async |db| {
-        let target = table(
-            "Player",
-            "gamer",
-            vec![col("id", INT).pk(), col("full_name", text(100))],
-        );
-        stops_then_continues(
-            db,
-            &[player(id_name())],
-            &[target],
-            &[
-                "rename table player to gamer",
-                "rename column gamer.name to full_name",
-            ],
-            1,
-            &["rename column gamer.name to full_name"],
-        )
-        .await?;
-        assert_eq!(string(db, "full_name", "gamer").await?, "a");
-        Ok(())
-    })
-    .await
-}
-per_backend!(resume_after_table_rename, super::resume_after_table_rename);
+db_test!(resume_after_table_rename, async |db| {
+    let target = table(
+        "Player",
+        "gamer",
+        vec![col("id", INT).pk(), col("full_name", text(100))],
+    );
+    stops_then_continues(
+        db,
+        &[player(id_name())],
+        &[target],
+        &[
+            "rename table player to gamer",
+            "rename column gamer.name to full_name",
+        ],
+        1,
+        &["rename column gamer.name to full_name"],
+    )
+    .await?;
+    assert_eq!(string(db, "full_name", "gamer").await?, "a");
+    Ok(())
+});
 
 // ---- identity on a column that has a foreign key itself
 
@@ -1939,7 +1728,7 @@ scenario!(identity_add_on_a_foreign_key_column, || {
 scenario!(incompatible_type_text_to_int, || Scenario::new(
     vec![named(20)],
     vec![player(vec![col("id", INT).pk(), col("name", INT)])],
-    conflicts(&["Destructive"]),
+    conflicts(&[kind!(Destructive)]),
 )
 .rows("player", two_players()));
 
@@ -1990,7 +1779,7 @@ scenario!(primary_key_drop, || Scenario::new(
 scenario!(primary_key_drop_needs_confirmation, || Scenario::new(
     vec![keyed_by(&["id"])],
     vec![keyed_by(&[])],
-    conflicts(&["Destructive"]),
+    conflicts(&[kind!(Destructive)]),
 )
 .rows("player", id_code_rows()));
 
@@ -2011,7 +1800,7 @@ scenario!(primary_key_change, || Scenario::new(
 scenario!(primary_key_change_duplicates, || Scenario::new(
     vec![keyed_by(&["id"])],
     vec![keyed_by(&["code"])],
-    conflicts(&["DuplicateKeyValues"]),
+    conflicts(&[kind!(DuplicateKeyValues)]),
 )
 .settings(|s| s.allow_destructive = true)
 .rows(
@@ -2041,7 +1830,7 @@ scenario!(timestamp_precision_narrower_needs_confirmation, || {
     Scenario::new(
         vec![stamped(6)],
         vec![stamped(3)],
-        conflicts(&["Destructive"]),
+        conflicts(&[kind!(Destructive)]),
     )
     .rows("player", vec![vec![("id", i(1)), ("at", stamp())]])
 });
@@ -2068,35 +1857,26 @@ scenario!(timestamp_precision_wider, || Scenario::new(
 )
 .rows("player", vec![vec![("id", i(1)), ("at", stamp())]]));
 
-/// Confirmed, but the database can't convert the values: the run fails in that one
-/// statement and leaves the table and its rows as they were.
-pub(crate) async fn incompatible_type_with_text_rows_fails_cleanly(
-    datasource: &str,
-) -> CanyonResult<()> {
-    TestDb::with(datasource, "incompatible_rows", async |db| {
-        let mut all = settings(5);
-        all.allow_destructive = true;
-        run(db, &all, &[named(20)], None).await?;
-        for values in &two_players() {
-            insert(db, "player", values).await?;
-        }
-        let before = read(db, &[]).await;
-        let desired = [player(vec![col("id", INT).pk(), col("name", INT)])];
-        let err = run(db, &all, &desired, None)
-            .await
-            .expect_err("'a' is not a number");
-        assert!(matches!(err, MigrationError::Apply { .. }), "{err}");
-        let after = read(db, &[]).await;
-        assert_eq!(after.model, before.model);
-        assert_eq!(string(db, "name", "player WHERE id = 2").await?, "b");
-        Ok(())
-    })
-    .await
-}
-per_backend!(
-    incompatible_type_with_text_rows_fails_cleanly,
-    super::incompatible_type_with_text_rows_fails_cleanly
-);
+// Confirmed, but the database can't convert the values: the run fails in that one
+// statement and leaves the table and its rows as they were.
+db_test!(incompatible_type_with_text_rows_fails_cleanly, async |db| {
+    let mut all = settings(5);
+    all.allow_destructive = true;
+    run(db, &all, &[named(20)], None).await?;
+    for values in &two_players() {
+        insert(db, "player", values).await?;
+    }
+    let before = read(db, &[]).await;
+    let desired = [player(vec![col("id", INT).pk(), col("name", INT)])];
+    let err = run(db, &all, &desired, None)
+        .await
+        .expect_err("'a' is not a number");
+    assert!(matches!(err, MigrationError::Apply { .. }), "{err}");
+    let after = read(db, &[]).await;
+    assert_eq!(after.model, before.model);
+    assert_eq!(string(db, "name", "player WHERE id = 2").await?, "b");
+    Ok(())
+});
 
 // ---- 27-32 and the two-pass read: schemas (their names depend on the database)
 
@@ -2152,124 +1932,100 @@ fn row_1() -> Vec<(&'static str, Vec<(&'static str, Param)>)> {
     vec![("player", vec![("id", i(1)), ("name", t("a"))])]
 }
 
-pub(crate) async fn create_in_schema(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "schema_create", async |db| {
-        let s1 = db.schema("s1");
-        let want = [
-            format!("create schema {s1}"),
-            format!("create table {s1}.player"),
-        ];
-        schema_case(
-            db,
-            &[],
-            &[],
-            &[in_schema(&s1, "Player", "player", id_name())],
-            &want,
-        )
-        .await?;
-        assert!(schema_exists(db, &s1).await?);
-        assert_eq!(count(db, &format!("{s1}.player")).await?, 0);
-        Ok(())
-    })
-    .await
-}
-per_backend!(create_in_schema, super::create_in_schema);
+db_test!(create_in_schema, async |db| {
+    let s1 = db.schema("s1");
+    let want = [
+        format!("create schema {s1}"),
+        format!("create table {s1}.player"),
+    ];
+    schema_case(
+        db,
+        &[],
+        &[],
+        &[in_schema(&s1, "Player", "player", id_name())],
+        &want,
+    )
+    .await?;
+    assert!(schema_exists(db, &s1).await?);
+    assert_eq!(count(db, &format!("{s1}.player")).await?, 0);
+    Ok(())
+});
 
-pub(crate) async fn schema_equal_to_default(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "schema_default", async |db| {
-        let default = read(db, &[]).await.default_schema;
-        let explicit = in_schema(&default, "Player", "player", id_name());
-        schema_case(db, &[player(id_name())], &row_1(), &[explicit], &[]).await?;
-        assert_eq!(count(db, "player").await?, 1);
-        Ok(())
-    })
-    .await
-}
-per_backend!(schema_equal_to_default, super::schema_equal_to_default);
+db_test!(schema_equal_to_default, async |db| {
+    let default = read(db, &[]).await.default_schema;
+    let explicit = in_schema(&default, "Player", "player", id_name());
+    schema_case(db, &[player(id_name())], &row_1(), &[explicit], &[]).await?;
+    assert_eq!(count(db, "player").await?, 1);
+    Ok(())
+});
 
-pub(crate) async fn move_between_schemas(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "schema_move", async |db| {
-        let s1 = db.schema("s1");
-        let want = [
-            format!("create schema {s1}"),
-            format!("move table player to schema {s1}"),
-        ];
-        let moved = in_schema(&s1, "Player", "player", id_name());
-        schema_case(db, &[player(id_name())], &row_1(), &[moved], &want).await?;
-        assert_eq!(count(db, &format!("{s1}.player")).await?, 1, "rows kept");
-        Ok(())
-    })
-    .await
-}
-per_backend!(move_between_schemas, super::move_between_schemas);
+db_test!(move_between_schemas, async |db| {
+    let s1 = db.schema("s1");
+    let want = [
+        format!("create schema {s1}"),
+        format!("move table player to schema {s1}"),
+    ];
+    let moved = in_schema(&s1, "Player", "player", id_name());
+    schema_case(db, &[player(id_name())], &row_1(), &[moved], &want).await?;
+    assert_eq!(count(db, &format!("{s1}.player")).await?, 1, "rows kept");
+    Ok(())
+});
 
-pub(crate) async fn move_and_rename(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "schema_move_rename", async |db| {
-        let s1 = db.schema("s1");
-        let want = [
-            format!("create schema {s1}"),
-            format!("move table player to schema {s1}"),
-            format!("rename table {s1}.player to gamer"),
-        ];
-        let moved = in_schema(&s1, "Player", "gamer", id_name());
-        schema_case(db, &[player(id_name())], &row_1(), &[moved], &want).await?;
-        assert_eq!(count(db, &format!("{s1}.gamer")).await?, 1, "rows kept");
-        Ok(())
-    })
-    .await
-}
-per_backend!(move_and_rename, super::move_and_rename);
+db_test!(move_and_rename, async |db| {
+    let s1 = db.schema("s1");
+    let want = [
+        format!("create schema {s1}"),
+        format!("move table player to schema {s1}"),
+        format!("rename table {s1}.player to gamer"),
+    ];
+    let moved = in_schema(&s1, "Player", "gamer", id_name());
+    schema_case(db, &[player(id_name())], &row_1(), &[moved], &want).await?;
+    assert_eq!(count(db, &format!("{s1}.gamer")).await?, 1, "rows kept");
+    Ok(())
+});
 
-pub(crate) async fn fk_across_schemas(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "schema_fk", async |db| {
-        let s1 = db.schema("s1");
-        let tournament = in_schema(
-            &s1,
-            "Tournament",
-            "tournament",
-            vec![col("id", INT).pk(), col("league", INT).fk("league", "id")],
-        );
-        let models = [league_t(false, INT), tournament];
-        let mut all = settings(5);
-        all.allow_destructive = true;
-        run(db, &all, &models, None).await?;
-        let (again, _) = planned(db, &all, &models, None).await?;
-        assert_eq!(again, Ok(Vec::new()));
-        let catalog = read(db, &[Ident::new(&s1).expect("a name")]).await;
-        let found = catalog
-            .model
-            .tables
-            .values()
-            .find(|t| t.name.to_string().ends_with("tournament"))
-            .expect("tournament is read");
-        assert_eq!(
-            found.foreign_keys.len(),
-            1,
-            "the foreign key is introspected"
-        );
-        assert_eq!(found.foreign_keys[0].ref_table.to_string(), "league");
-        Ok(())
-    })
-    .await
-}
-per_backend!(fk_across_schemas, super::fk_across_schemas);
+db_test!(fk_across_schemas, async |db| {
+    let s1 = db.schema("s1");
+    let tournament = in_schema(
+        &s1,
+        "Tournament",
+        "tournament",
+        vec![col("id", INT).pk(), col("league", INT).fk("league", "id")],
+    );
+    let models = [league_t(false, INT), tournament];
+    let mut all = settings(5);
+    all.allow_destructive = true;
+    run(db, &all, &models, None).await?;
+    let (again, _) = planned(db, &all, &models, None).await?;
+    assert_eq!(again, Ok(Vec::new()));
+    let catalog = read(db, &[Ident::new(&s1).expect("a name")]).await;
+    let found = catalog
+        .model
+        .tables
+        .values()
+        .find(|t| t.name.to_string().ends_with("tournament"))
+        .expect("tournament is read");
+    assert_eq!(
+        found.foreign_keys.len(),
+        1,
+        "the foreign key is introspected"
+    );
+    assert_eq!(found.foreign_keys[0].ref_table.to_string(), "league");
+    Ok(())
+});
 
-/// The target does not name `s1` any more: only the snapshot does.
-pub(crate) async fn schema_never_dropped(datasource: &str) -> CanyonResult<()> {
-    TestDb::with(datasource, "schema_kept", async |db| {
-        let s1 = db.schema("s1");
-        let start = in_schema(&s1, "Player", "player", id_name());
-        let want = [format!("move table {s1}.player to the default schema")];
-        let table = format!("{s1}.player");
-        let rows = [(table.as_str(), vec![("id", i(1)), ("name", t("a"))])];
-        schema_case(db, &[start], &rows, &[player(id_name())], &want).await?;
-        assert!(schema_exists(db, &s1).await?, "the schema stays");
-        assert_eq!(count(db, "player").await?, 1, "rows kept");
-        Ok(())
-    })
-    .await
-}
-per_backend!(schema_never_dropped, super::schema_never_dropped);
+// The target does not name `s1` any more: only the snapshot does.
+db_test!(schema_never_dropped, async |db| {
+    let s1 = db.schema("s1");
+    let start = in_schema(&s1, "Player", "player", id_name());
+    let want = [format!("move table {s1}.player to the default schema")];
+    let table = format!("{s1}.player");
+    let rows = [(table.as_str(), vec![("id", i(1)), ("name", t("a"))])];
+    schema_case(db, &[start], &rows, &[player(id_name())], &want).await?;
+    assert!(schema_exists(db, &s1).await?, "the schema stays");
+    assert_eq!(count(db, "player").await?, 1, "rows kept");
+    Ok(())
+});
 
 // ---- a key of two text columns longer than the database's index entry
 
@@ -2284,19 +2040,16 @@ fn wide_key() -> TableDef {
 /// MySQL refuses the `CREATE` (1071), SQL Server makes the table and then refuses every
 /// row that doesn't fit (1946): on both a conflict stops it before anything runs.
 /// PostgreSQL takes the key.
-pub(crate) async fn composite_key_too_long(datasource: &str) -> CanyonResult<()> {
+async fn composite_key_too_long(datasource: &str) -> CanyonResult<()> {
     use canyon_migrations::planning::ModelIssue;
     TestDb::with(datasource, "key_too_long", async |db| {
         let settings = settings(5);
         let desired = [wide_key()];
         let (outcome, _) = planned(db, &settings, &desired, None).await?;
-        let limits = match db.db_type() {
-            #[cfg(feature = "mssql")]
-            DatabaseType::SqlServer => Some((1538, 900, "SQL Server")),
-            #[cfg(feature = "mysql")]
-            DatabaseType::MySQL => Some((3076, 3072, "MySQL")),
-            #[allow(unreachable_patterns)]
-            _ => None,
+        let limits = match db.backend() {
+            Backend::Mssql => Some((1538, 900, "SQL Server")),
+            Backend::Mysql => Some((3076, 3072, "MySQL")),
+            Backend::Pg => None,
         };
         let Some((bytes, max, database)) = limits else {
             assert_eq!(outcome, Ok(vec!["create table code".to_owned()]));
@@ -2305,7 +2058,11 @@ pub(crate) async fn composite_key_too_long(datasource: &str) -> CanyonResult<()>
             assert_eq!(again, Ok(Vec::new()));
             return Ok(());
         };
-        assert_eq!(outcome, Err(vec!["InvalidModel".to_owned()]));
+        assert_conflicts(
+            "the plan",
+            &outcome.expect_err("conflicts"),
+            &[kind!(InvalidModel)],
+        );
         let err = run(db, &settings, &desired, None)
             .await
             .expect_err("a key too long");
@@ -2326,4 +2083,4 @@ pub(crate) async fn composite_key_too_long(datasource: &str) -> CanyonResult<()>
     })
     .await
 }
-per_backend!(composite_key_too_long, super::composite_key_too_long);
+per_backend!(composite_key_too_long);

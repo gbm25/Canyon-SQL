@@ -5,12 +5,7 @@ use crate::model::*;
 use crate::op::{Ctx, Op, Param};
 use canyon_core::types::SqlType;
 
-pub(crate) fn q(s: &str) -> QualifiedName {
-    QualifiedName::parse(s).unwrap()
-}
-pub(crate) fn id(s: &str) -> Ident {
-    Ident::new(s).unwrap()
-}
+pub(crate) use crate::test_support::{id, q};
 
 pub(crate) fn player() -> TableDef {
     TableDef::builder("Player", "player")

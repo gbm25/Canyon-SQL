@@ -4,13 +4,13 @@
 //! The schema name is fixed at compile time. On MySQL a schema is a database outside
 //! the test database: `with_fixed_schema` drops it before and after the run.
 
-use super::runner::settings;
+use crate::support::migrations::*;
 use crate::support::per_backend;
 use crate::support::test_db::{TestDb, with_fixed_schema};
 use canyon_sql::CanyonResult;
 use canyon_sql::crud::{Delete, Insert, Read, Update};
 use canyon_sql::macros::*;
-use canyon_sql::migrations::{DbIdentity, EntitySchema, Target, run_models};
+use canyon_sql::migrations::{EntitySchema, run_models};
 
 // Passes `is_safe_name`, so `drop_database` takes it, and `sweep_stale` never sees it as stale
 const SCHEMA: &str = "canyon_test_crud_schema";
@@ -33,7 +33,7 @@ pub struct Player {
     name: String,
 }
 
-async fn crud_round_trip(datasource: &str) -> CanyonResult<()> {
+async fn crud_on_entities_with_a_schema(datasource: &str) -> CanyonResult<()> {
     with_fixed_schema(datasource, "crud_schema", SCHEMA, async |db| {
         crud_on_the_schema(datasource, db).await
     })
@@ -41,12 +41,7 @@ async fn crud_round_trip(datasource: &str) -> CanyonResult<()> {
 }
 
 async fn crud_on_the_schema(datasource: &str, db: &TestDb) -> CanyonResult<()> {
-    let target = Target {
-        datasource,
-        conn: db.conn(),
-        settings: settings(5),
-        identity: DbIdentity::default(),
-    };
+    let target = target_of(datasource, db.conn(), settings(5));
     let tables = [
         Team::table().expect("a valid entity"),
         Player::table().expect("a valid entity"),
@@ -92,4 +87,4 @@ async fn crud_on_the_schema(datasource: &str, db: &TestDb) -> CanyonResult<()> {
     Ok(())
 }
 
-per_backend!(crud_on_entities_with_a_schema, super::crud_round_trip);
+per_backend!(crud_on_entities_with_a_schema);

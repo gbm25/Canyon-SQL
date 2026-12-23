@@ -770,8 +770,8 @@ mod tests {
 
     /// NULLs never collide in a UNIQUE on PostgreSQL and MySQL, so their rows don't count
     /// there; SQL Server takes one NULL only, so they count.
-    #[test]
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
+    #[test]
     fn unique_duplicates_skip_nulls_where_they_never_collide() {
         use canyon_core::query::querybuilder::syntax::dialect::{MsSql, MySql, PgDialect};
         let p = Precheck::UniqueDuplicates {

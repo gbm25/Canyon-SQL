@@ -294,7 +294,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn batches_split_at_the_limits() {
-        use crate::dialect::fixtures::q;
+        use crate::test_support::q;
         use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
         // 1 parameter each: the precheck limit splits first
         let estimate = |i: usize| Precheck::RowEstimate(q(&format!("t{i}")));
@@ -324,7 +324,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn scans_go_alone() {
-        use crate::dialect::fixtures::{id, q};
+        use crate::test_support::{id, q};
         use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
         let range = |max| Precheck::OutOfRange {
             table: q("t"),
@@ -345,7 +345,7 @@ mod tests {
     #[cfg(feature = "mssql")]
     #[test]
     fn masked_columns_go_alone() {
-        use crate::dialect::fixtures::q;
+        use crate::test_support::q;
         use canyon_core::query::querybuilder::syntax::dialect::MsSql;
         let prechecks = [
             Precheck::MaskedColumns(q("a")),

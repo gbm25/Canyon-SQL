@@ -3,20 +3,12 @@
 //! makes its logins (and roles) with [`as_login`], which drops them after, also when
 //! the test fails.
 
-#[cfg(any(feature = "mysql", feature = "mssql"))]
-use super::engine::texts;
-use super::introspection::read;
-use super::runner::{id, q};
-#[cfg(feature = "mysql")]
-use super::uniques::run_failing_on;
-use super::uniques::{
-    Backend, T0, applies_on, backend, canyon_rows, decisions, exec, other_schema, owned, plan_on,
-    refused, refuses_on, report_on, run_on, shown, t0,
-};
+use crate::support::migrations::plans::*;
+use crate::support::migrations::*;
 use crate::support::test_db::{
     TestDb, db_name, is_mysql_test_user, is_safe_name, now_secs, random_suffix,
 };
-use crate::support::{db_test, db_test_on};
+use crate::support::{Backend, db_test, db_test_on, on_backend};
 #[cfg(feature = "mysql")]
 use canyon_migrations::error::{KeyPlan, Restore};
 use canyon_migrations::model::{Generated, TableDef};
@@ -35,11 +27,11 @@ const PASSWORD: &str = "Canyon-test-pass-1";
 /// name, so the stale sweep finds it. MySQL names take 32 characters at most, so there
 /// it's `cna_<hex>`, the shape the sweep looks for.
 fn principal(db: &TestDb, tag: &str) -> String {
-    let name = match backend(db) {
+    let name = match db.backend() {
         Backend::Mysql => format!("cna_{:08x}", random_suffix()),
         _ => db_name(tag, now_secs(), random_suffix()),
     };
-    let swept = match backend(db) {
+    let swept = match db.backend() {
         Backend::Mysql => is_mysql_test_user(&name),
         _ => is_safe_name(&name),
     };
@@ -70,7 +62,7 @@ impl Grants {
     fn own_database_only(db: &TestDb) -> Self {
         let user = principal(db, "login");
         let p = PASSWORD;
-        let (setup, teardown) = match backend(db) {
+        let (setup, teardown) = match db.backend() {
             Backend::Pg => (
                 vec![
                     format!("CREATE ROLE \"{user}\" LOGIN PASSWORD '{p}'"),
@@ -117,7 +109,7 @@ impl Grants {
     fn no_alter(db: &TestDb, s1: &str) -> Self {
         let mut grants = Self::own_database_only(db);
         let user = &grants.user;
-        let see = match backend(db) {
+        let see = match db.backend() {
             Backend::Pg => format!("GRANT USAGE ON SCHEMA {s1} TO \"{user}\""),
             Backend::Mssql => format!("GRANT VIEW DEFINITION ON SCHEMA::{s1} TO [{user}]"),
             Backend::Mysql => format!("GRANT SELECT ON `{s1}`.t1 TO '{user}'@'%'"),
@@ -133,7 +125,7 @@ impl Grants {
         let mut grants = Self::own_database_only(db);
         let user = grants.user.clone();
         let role = principal(db, "role");
-        let (setup, teardown): (Vec<String>, Vec<String>) = match backend(db) {
+        let (setup, teardown): (Vec<String>, Vec<String>) = match db.backend() {
             Backend::Pg => (
                 vec![
                     format!("CREATE ROLE \"{role}\" NOLOGIN"),
@@ -201,7 +193,7 @@ impl Grants {
     fn select_on_player(db: &TestDb, s1: &str) -> Self {
         let user = principal(db, "login");
         let p = PASSWORD;
-        let (setup, teardown) = match backend(db) {
+        let (setup, teardown) = match db.backend() {
             Backend::Pg => (
                 vec![
                     format!("CREATE ROLE \"{user}\" LOGIN PASSWORD '{p}'"),
@@ -309,17 +301,6 @@ async fn as_login(
     }
 }
 
-/// The names of the foreign keys of `table`, as the test's own login reads them.
-async fn fk_names(db: &TestDb, table: &str) -> Vec<String> {
-    let model = read(db, &[]).await.model;
-    let Some(t) = model.table(&q(table)) else {
-        return Vec::new();
-    };
-    (t.foreign_keys.iter())
-        .filter_map(|fk| fk.name.as_ref().map(ToString::to_string))
-        .collect()
-}
-
 /// The database's error code is in `err`'s text, as the drivers print it (SQL Server
 /// `(code: N,`, MySQL `(N)`).
 fn has_code(err: &(dyn Error + 'static), code: u32) -> bool {
@@ -371,10 +352,8 @@ db_test!(an_fk_the_login_cant_see_with_a_unique_left, async |db| {
     let s1 = fk_from_s1(db, true).await?;
     let t1 = format!("{s1}.t1");
     let d = decisions(true);
-    as_login(
-        db,
-        &Grants::own_database_only(db),
-        async |conn| match backend(db) {
+    as_login(db, &Grants::own_database_only(db), async |conn| {
+        match db.backend() {
             // The catalogs show the key, `has_schema_privilege(s1, 'USAGE')` is false
             Backend::Pg => {
                 let no_alter = Conflict::ForeignKeyNotRestorable {
@@ -394,8 +373,8 @@ db_test!(an_fk_the_login_cant_see_with_a_unique_left, async |db| {
                     .await
                     .map(|_| ())
             }
-        },
-    )
+        }
+    })
     .await?;
     assert_eq!(fk_names(db, &t1).await, ["t1_r_fkey"], "the key is there");
     key_holds(db, &t1).await
@@ -411,7 +390,8 @@ db_test!(an_fk_the_login_cant_see_on_the_key_that_goes, async |db| {
     let d = decisions(true);
     let before = read(db, &[]).await;
     let rows_before = canyon_rows(db, &before).await?;
-    let grants = match backend(db) {
+    let grants = match db.backend() {
+        // `Grants::and` exists on MySQL builds only
         #[cfg(feature = "mysql")]
         Backend::Mysql => {
             Grants::own_database_only(db).and(|u| format!("GRANT PROCESS ON *.* TO '{u}'@'%'"))
@@ -419,7 +399,7 @@ db_test!(an_fk_the_login_cant_see_on_the_key_that_goes, async |db| {
         _ => Grants::own_database_only(db),
     };
     as_login(db, &grants, async |conn| {
-        match backend(db) {
+        match db.backend() {
             Backend::Pg => {
                 let referenced = Conflict::KeyReferenced {
                     table: q("t0"),
@@ -517,7 +497,7 @@ db_test!(rights_on_another_schema_through_a_role, async |db| {
     let t1 = format!("{s1}.t1");
     let d = decisions(true);
     as_login(db, &Grants::s1_through_role(db, &s1), async |conn| {
-        if backend(db) == Backend::Mysql {
+        if db.backend() == Backend::Mysql {
             let no_alter = Conflict::ForeignKeyNotRestorable {
                 table: q(&t1),
                 name: id("t1_r_fkey"),
@@ -546,8 +526,7 @@ db_test!(rights_on_another_schema_through_a_role, async |db| {
 // applies
 db_test_on!(
     mysql_own_database_rights_through_a_role,
-    "mysql",
-    crate::constants::MYSQL_DS,
+    mysql,
     async |db| {
         exec(
             db,
@@ -598,54 +577,48 @@ const NO_PROCESS_UP_TO: (u32, u32, u32) = (8, 0, 16);
 // A login with every right on its database and none on `s1`: `REFERENTIAL_CONSTRAINTS`
 // doesn't show `s1.t1`'s key, `INNODB_FOREIGN` and `INNODB_FOREIGN_COLS` do. 8.0.16 shows
 // them to any login, later versions only with PROCESS (1227 without; seen on 26.7)
-db_test_on!(
-    mysql_innodb_foreign_lists_hidden_fks,
-    "mysql",
-    crate::constants::MYSQL_DS,
-    async |db| {
-        let s1 = fk_from_s1(db, false).await?;
-        let version = mysql_version(db).await?;
-        let fk_id = format!("{s1}/t1_r_fkey");
-        let referential = format!(
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.REFERENTIAL_CONSTRAINTS \
+db_test_on!(mysql_innodb_foreign_lists_hidden_fks, mysql, async |db| {
+    let s1 = fk_from_s1(db, false).await?;
+    let version = mysql_version(db).await?;
+    let fk_id = format!("{s1}/t1_r_fkey");
+    let referential = format!(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.REFERENTIAL_CONSTRAINTS \
          WHERE CONSTRAINT_SCHEMA = '{s1}'"
-        );
-        let innodb = format!(
-            "SELECT CONCAT(f.FOR_NAME, ' ', f.REF_NAME, ' ', c.FOR_COL_NAME, ' ', c.REF_COL_NAME) \
+    );
+    let innodb = format!(
+        "SELECT CONCAT(f.FOR_NAME, ' ', f.REF_NAME, ' ', c.FOR_COL_NAME, ' ', c.REF_COL_NAME) \
          FROM information_schema.INNODB_FOREIGN f \
          JOIN information_schema.INNODB_FOREIGN_COLS c ON c.ID = f.ID WHERE f.ID = '{fk_id}'"
-        );
-        let listed = format!("{s1}/t1 {}/t0 r id_old", db.name());
-        let without = Grants::own_database_only(db);
-        let with =
-            Grants::own_database_only(db).and(|u| format!("GRANT PROCESS ON *.* TO '{u}'@'%'"));
-        for (grants, process) in [(without, false), (with, true)] {
-            as_login(db, &grants, async |conn| {
-                let seen: i64 = conn.query_one_for(&referential, &[]).await?;
-                assert_eq!(seen, 0, "the privilege views hide the key");
-                let found: CanyonResult<String> = conn.query_one_for(&innodb, &[]).await;
-                match found {
-                    Ok(found) => assert_eq!(found, listed),
-                    Err(e) => {
-                        assert!(!process && has_code(&e, 1227), "{e}");
-                        assert!(
-                            version > NO_PROCESS_UP_TO,
-                            "{version:?} asks for PROCESS: move NO_PROCESS_UP_TO below it ({e})"
-                        );
-                        return Ok(());
-                    }
+    );
+    let listed = format!("{s1}/t1 {}/t0 r id_old", db.name());
+    let without = Grants::own_database_only(db);
+    let with = Grants::own_database_only(db).and(|u| format!("GRANT PROCESS ON *.* TO '{u}'@'%'"));
+    for (grants, process) in [(without, false), (with, true)] {
+        as_login(db, &grants, async |conn| {
+            let seen: i64 = conn.query_one_for(&referential, &[]).await?;
+            assert_eq!(seen, 0, "the privilege views hide the key");
+            let found: CanyonResult<String> = conn.query_one_for(&innodb, &[]).await;
+            match found {
+                Ok(found) => assert_eq!(found, listed),
+                Err(e) => {
+                    assert!(!process && has_code(&e, 1227), "{e}");
+                    assert!(
+                        version > NO_PROCESS_UP_TO,
+                        "{version:?} asks for PROCESS: move NO_PROCESS_UP_TO below it ({e})"
+                    );
+                    return Ok(());
                 }
-                assert!(
-                    process || version <= NO_PROCESS_UP_TO,
-                    "listed without PROCESS on {version:?}: move NO_PROCESS_UP_TO up to it"
-                );
-                Ok(())
-            })
-            .await?;
-        }
-        Ok(())
+            }
+            assert!(
+                process || version <= NO_PROCESS_UP_TO,
+                "listed without PROCESS on {version:?}: move NO_PROCESS_UP_TO up to it"
+            );
+            Ok(())
+        })
+        .await?;
     }
-);
+    Ok(())
+});
 
 // ---- MySQL: a run that breaks a key the login can't see (roadmap P17)
 
@@ -675,107 +648,100 @@ fn wider_keys() -> [canyon_migrations::model::TableDef; 2] {
 // read `INNODB_FOREIGN` (any on 8.0.16, with PROCESS on newer) stops at the plan.
 // Without it, the run fails halfway at the type change (3780) after it dropped `t2`'s
 // key: Canyon adds that key back before it returns the error
-db_test_on!(
-    mysql_a_type_change_under_a_hidden_fk,
-    "mysql",
-    crate::constants::MYSQL_DS,
-    async |db| {
-        let s1 = fk_from_s1(db, false).await?;
-        let t1 = format!("{s1}.t1");
-        exec(
-            db,
-            &["CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, r INT NULL, \
+db_test_on!(mysql_a_type_change_under_a_hidden_fk, mysql, async |db| {
+    let s1 = fk_from_s1(db, false).await?;
+    let t1 = format!("{s1}.t1");
+    exec(
+        db,
+        &["CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, r INT NULL, \
                CONSTRAINT t2_r_fkey FOREIGN KEY (r) REFERENCES t0 (id_old))"],
-        )
-        .await?;
-        let desired = wider_keys();
-        let d = decisions(true);
-        let version = mysql_version(db).await?;
-        let with =
-            Grants::own_database_only(db).and(|u| format!("GRANT PROCESS ON *.* TO '{u}'@'%'"));
-        as_login(db, &with, async |conn| {
-            let hidden = hidden_key(&t1, "t0", "id_old");
-            refuses_on(conn, db, &desired, &d, &[hidden]).await
-        })
-        .await?;
-        let before = read(db, &[]).await;
-        as_login(db, &Grants::own_database_only(db), async |conn| {
-            if version <= NO_PROCESS_UP_TO {
-                let hidden = hidden_key(&t1, "t0", "id_old");
-                return refuses_on(conn, db, &desired, &d, &[hidden]).await;
-            }
-            let planned = plan_on(conn, db, &desired, &d).await?;
-            let want = [
-                "1 drop foreign key t2_r_fkey of t2",
-                "7 change type of t0.id_old to bigint",
-                "7 change type of t2.r to bigint",
-                "11 add foreign key t2 (r) to t0",
-            ];
-            assert_eq!(
-                planned.map(|ops| shown(&ops)),
-                Ok(owned(&want)),
-                "planned ops"
-            );
-            let err = run_on(conn, &desired, &d)
-                .await
-                .expect_err("the hidden key keeps the type");
-            let MigrationError::Apply {
-                op,
-                transactional,
-                restore,
-                ..
-            } = &err
-            else {
-                panic!("not an apply error: {err}");
-            };
-            assert_eq!(op, "change type of t0.id_old to bigint");
-            assert!(has_code(&err, 3780), "{err}");
-            assert!(!transactional, "{err}");
-            assert_eq!(
-                keys_back(restore),
-                (owned(&["t2.t2_r_fkey"]), vec![]),
-                "{err}"
-            );
-            assert!(err.to_string().contains("Canyon added back"), "{err}");
-            Ok(())
-        })
-        .await?;
+    )
+    .await?;
+    let desired = wider_keys();
+    let d = decisions(true);
+    let version = mysql_version(db).await?;
+    let with = Grants::own_database_only(db).and(|u| format!("GRANT PROCESS ON *.* TO '{u}'@'%'"));
+    as_login(db, &with, async |conn| {
+        let hidden = hidden_key(&t1, "t0", "id_old");
+        refuses_on(conn, db, &desired, &d, &[hidden]).await
+    })
+    .await?;
+    let before = read(db, &[]).await;
+    as_login(db, &Grants::own_database_only(db), async |conn| {
         if version <= NO_PROCESS_UP_TO {
-            return Ok(());
+            let hidden = hidden_key(&t1, "t0", "id_old");
+            return refuses_on(conn, db, &desired, &d, &[hidden]).await;
         }
-        // The key is back, the rest of the plan didn't run
-        let after = read(db, &[]).await;
-        assert_eq!(fk_names(db, "t2").await, ["t2_r_fkey"], "t2's key is back");
-        assert_eq!(after.model, before.model, "the database is as before");
-        let history = texts(
-            db,
-            "SELECT CONCAT(op, ': ', status) FROM canyon_migration_history ORDER BY id",
-        )
-        .await?;
-        let ran = [
-            "create table canyon_schema_snapshot: ok",
-            "create table canyon_migration_history: ok",
-            "drop foreign key t2_r_fkey of t2: ok",
-            "change type of t0.id_old to bigint: failed",
-            "add back foreign key t2_r_fkey of t2 (the run failed): ok",
+        let planned = plan_on(conn, db, &desired, &d).await?;
+        let want = [
+            "1 drop foreign key t2_r_fkey of t2",
+            "7 change type of t0.id_old to bigint",
+            "7 change type of t2.r to bigint",
+            "11 add foreign key t2 (r) to t0",
         ];
-        let ran: Vec<Option<String>> = ran.iter().map(|r| Some((*r).to_owned())).collect();
-        assert_eq!(history, ran, "the history says what ran");
         assert_eq!(
-            fk_names(db, &t1).await,
-            ["t1_r_fkey"],
-            "the hidden key is there"
+            planned.map(|ops| shown(&ops)),
+            Ok(owned(&want)),
+            "planned ops"
         );
+        let err = run_on(conn, &desired, &d)
+            .await
+            .expect_err("the hidden key keeps the type");
+        let MigrationError::Apply {
+            op,
+            transactional,
+            restore,
+            ..
+        } = &err
+        else {
+            panic!("not an apply error: {err}");
+        };
+        assert_eq!(op, "change type of t0.id_old to bigint");
+        assert!(has_code(&err, 3780), "{err}");
+        assert!(!transactional, "{err}");
+        assert_eq!(
+            keys_back(restore),
+            (owned(&["t2.t2_r_fkey"]), vec![]),
+            "{err}"
+        );
+        assert!(err.to_string().contains("Canyon added back"), "{err}");
         Ok(())
+    })
+    .await?;
+    if version <= NO_PROCESS_UP_TO {
+        return Ok(());
     }
-);
+    // The key is back, the rest of the plan didn't run
+    let after = read(db, &[]).await;
+    assert_eq!(fk_names(db, "t2").await, ["t2_r_fkey"], "t2's key is back");
+    assert_eq!(after.model, before.model, "the database is as before");
+    let history = texts(
+        db,
+        "SELECT CONCAT(op, ': ', status) FROM canyon_migration_history ORDER BY id",
+    )
+    .await?;
+    let ran = [
+        "create table canyon_schema_snapshot: ok",
+        "create table canyon_migration_history: ok",
+        "drop foreign key t2_r_fkey of t2: ok",
+        "change type of t0.id_old to bigint: failed",
+        "add back foreign key t2_r_fkey of t2 (the run failed): ok",
+    ];
+    let ran: Vec<Option<String>> = ran.iter().map(|r| Some((*r).to_owned())).collect();
+    assert_eq!(history, ran, "the history says what ran");
+    assert_eq!(
+        fk_names(db, &t1).await,
+        ["t1_r_fkey"],
+        "the hidden key is there"
+    );
+    Ok(())
+});
 
 // Any MySQL: a run that fails (on purpose) after it dropped `t2`'s key adds it back, and
 // the next run plans the same and applies
 db_test_on!(
     mysql_a_failed_run_adds_back_the_keys_it_dropped,
-    "mysql",
-    crate::constants::MYSQL_DS,
+    mysql,
     async |db| {
         exec(
             db,
@@ -853,8 +819,7 @@ fn keys_back(restore: &Option<Box<Restore>>) -> (Vec<String>, Vec<String>) {
 // changes `t2.r` and adds the key
 db_test_on!(
     mysql_a_key_that_cant_come_back_is_listed,
-    "mysql",
-    crate::constants::MYSQL_DS,
+    mysql,
     async |db| {
         exec(
             db,
@@ -921,8 +886,7 @@ db_test_on!(
 // key (`planning/hidden.rs` `serves`). Only 8.0.16 and 26.7 were checked
 db_test_on!(
     mysql_a_prefix_unique_doesnt_keep_a_key_on_new_servers,
-    "mysql",
-    crate::constants::MYSQL_DS,
+    mysql,
     async |db| {
         let version = mysql_version(db).await?;
         exec(
@@ -959,7 +923,7 @@ async fn mysql_warnings(
     d: &canyon_migrations::planning::Decisions,
 ) -> CanyonResult<Vec<canyon_migrations::planning::Warning>> {
     use canyon_sql::query::querybuilder::syntax::dialect::MySql;
-    let mut s = super::runner::settings(5);
+    let mut s = settings(5);
     s.allow_destructive = d.allow_destructive;
     let staged =
         canyon_migrations::runner::prepare_one::<MySql>(conn, "uniques", desired, &s, d, false)
@@ -985,10 +949,9 @@ fn t0_as(wider: bool, c1: bool) -> canyon_migrations::model::TableDef {
 // `INNODB_FOREIGN` writes them as they are (no `@002d`, also for `résumé`): both hidden
 // keys stop the plan
 #[cfg(feature = "mysql")]
-#[canyon_sql::macros::canyon_tokio_test]
-fn mysql_hidden_keys_with_other_characters() {
+async fn mysql_hidden_keys_with_other_characters(datasource: &str) -> CanyonResult<()> {
     use canyon_migrations::model::Ident;
-    TestDb::with(crate::constants::MYSQL_DS, "hidden-dash", async |db| {
+    TestDb::with(datasource, "hidden-dash", async |db| {
         assert!(db.name().ends_with("_hidden-dash"), "{}", db.name());
         let s1 = db.schema("s1");
         let main = db.name();
@@ -1024,16 +987,16 @@ fn mysql_hidden_keys_with_other_characters() {
         })
         .await
     })
-    .await?;
+    .await
 }
+on_backend!(mysql_hidden_keys_with_other_characters, mysql);
 
 // A login without PROCESS on a server that asks for it: a change that could break a key
 // into `t0` gets a warning that the hidden keys weren't checked; a change that can't
 // doesn't. On 8.0.16 any login reads `INNODB_FOREIGN`: the conflict instead
 db_test_on!(
     mysql_no_process_warns_when_a_key_could_break,
-    "mysql",
-    crate::constants::MYSQL_DS,
+    mysql,
     async |db| {
         use canyon_migrations::planning::Warning;
         let s1 = fk_from_s1(db, false).await?;
@@ -1077,8 +1040,7 @@ db_test_on!(
 // fails (on purpose) after the drop adds it back too, and the next run drops it again
 db_test_on!(
     mysql_a_failed_run_adds_back_a_key_the_plan_drops,
-    "mysql",
-    crate::constants::MYSQL_DS,
+    mysql,
     async |db| {
         use canyon_migrations::model::TableDef;
         use canyon_sql::core::SqlType::Int;
@@ -1176,7 +1138,7 @@ db_test!(grants_after_a_rename_or_a_move, async |db| {
     let d = decisions(false);
     run_on(db.conn(), &[player(None, "player")], &d).await?;
     exec(db, &[&create_schema]).await?;
-    let mysql = backend(db) == Backend::Mysql;
+    let mysql = db.backend() == Backend::Mysql;
     let grants_lost = |from: &str, to: &str| {
         vec![Warning::GrantsDontFollow {
             from: q(from),
@@ -1216,7 +1178,7 @@ db_test!(grants_after_a_rename_or_a_move, async |db| {
         let moved = format!("{s1}.players");
         let report = report_on(db.conn(), &[player(Some(&s1), "players")], &d).await?;
         let warnings = &report.datasources[0].warnings;
-        match backend(db) {
+        match db.backend() {
             Backend::Pg => {
                 assert!(reads(conn, &moved).await, "after the move");
                 assert_eq!(warnings, &[], "move");
@@ -1252,7 +1214,10 @@ db_test!(grants_after_a_rebuild, async |db| {
     let d = decisions(false);
     run_on(db.conn(), &[player_table("player", false)], &d).await?;
     exec(db, &[&create_schema]).await?;
-    let (mssql, mysql) = (backend(db) == Backend::Mssql, backend(db) == Backend::Mysql);
+    let (mssql, mysql) = (
+        db.backend() == Backend::Mssql,
+        db.backend() == Backend::Mysql,
+    );
     let grants = Grants::select_on_player(db, &s1);
     let user = grants.user.clone();
     as_login(db, &grants, async |conn| {
@@ -1300,144 +1265,138 @@ type Found<'a> = Vec<(&'a str, Vec<Option<String>>)>;
 // hand-made index, a trigger, a CHECK, a UNIQUE's options (`DESC`), a column mask, the
 // comments (extended properties) and every GRANT and DENY go with the old table.
 // Keeping them is roadmap P20
-db_test_on!(
-    mssql_what_a_rebuild_loses,
-    "mssql",
-    crate::constants::SQL_SERVER_DS,
-    async |db| {
-        let d = decisions(false);
-        run_on(db.conn(), &[player_table("player", false)], &d).await?;
-        let mut grants = Grants::select_on_player(db, "dbo");
-        let user = grants.user.clone();
-        grants
-            .setup
-            .push(format!("DENY INSERT ON player TO [{user}]"));
-        exec(
-            db,
-            &[
-                "INSERT INTO player (id, name) VALUES (1, N'a')",
-                "CREATE INDEX player_name_idx ON player (name DESC)",
-                "ALTER TABLE player ADD CONSTRAINT player_name_key \
+db_test_on!(mssql_what_a_rebuild_loses, mssql, async |db| {
+    let d = decisions(false);
+    run_on(db.conn(), &[player_table("player", false)], &d).await?;
+    let mut grants = Grants::select_on_player(db, "dbo");
+    let user = grants.user.clone();
+    grants
+        .setup
+        .push(format!("DENY INSERT ON player TO [{user}]"));
+    exec(
+        db,
+        &[
+            "INSERT INTO player (id, name) VALUES (1, N'a')",
+            "CREATE INDEX player_name_idx ON player (name DESC)",
+            "ALTER TABLE player ADD CONSTRAINT player_name_key \
                  UNIQUE NONCLUSTERED (name DESC)",
-                "ALTER TABLE player ADD CONSTRAINT player_name_check CHECK (name <> N'')",
-                "ALTER TABLE player ALTER COLUMN name ADD MASKED WITH (FUNCTION = 'default()')",
-                // Alone in its batch
-                "EXEC('CREATE TRIGGER player_touch ON player AFTER INSERT AS SET NOCOUNT ON')",
-                "EXEC sp_addextendedproperty N'MS_Description', N'the players', \
+            "ALTER TABLE player ADD CONSTRAINT player_name_check CHECK (name <> N'')",
+            "ALTER TABLE player ALTER COLUMN name ADD MASKED WITH (FUNCTION = 'default()')",
+            // Alone in its batch
+            "EXEC('CREATE TRIGGER player_touch ON player AFTER INSERT AS SET NOCOUNT ON')",
+            "EXEC sp_addextendedproperty N'MS_Description', N'the players', \
                  N'SCHEMA', N'dbo', N'TABLE', N'player'",
-                "EXEC sp_addextendedproperty N'MS_Description', N'shown name', \
+            "EXEC sp_addextendedproperty N'MS_Description', N'shown name', \
                  N'SCHEMA', N'dbo', N'TABLE', N'player', N'COLUMN', N'name'",
-            ],
-        )
-        .await?;
-        let of_player = |sql: &str| sql.replace("{t}", "OBJECT_ID(N'dbo.player')");
-        let queries = [
-            (
-                "indexes",
-                of_player(
-                    "SELECT name FROM sys.indexes WHERE object_id = {t} \
+        ],
+    )
+    .await?;
+    let of_player = |sql: &str| sql.replace("{t}", "OBJECT_ID(N'dbo.player')");
+    let queries = [
+        (
+            "indexes",
+            of_player(
+                "SELECT name FROM sys.indexes WHERE object_id = {t} \
                      AND is_primary_key = 0 AND is_unique_constraint = 0 AND name IS NOT NULL",
-                ),
             ),
-            (
-                "uniques",
-                of_player(
-                    "SELECT i.name + CASE WHEN c.is_descending_key = 1 THEN N' desc' ELSE N'' END \
+        ),
+        (
+            "uniques",
+            of_player(
+                "SELECT i.name + CASE WHEN c.is_descending_key = 1 THEN N' desc' ELSE N'' END \
                      FROM sys.indexes i JOIN sys.index_columns c \
                      ON c.object_id = i.object_id AND c.index_id = i.index_id \
                      WHERE i.object_id = {t} AND i.is_unique_constraint = 1",
-                ),
             ),
-            (
-                "checks",
-                of_player("SELECT name FROM sys.check_constraints WHERE parent_object_id = {t}"),
-            ),
-            (
-                "masks",
-                of_player("SELECT name FROM sys.masked_columns WHERE object_id = {t}"),
-            ),
-            (
-                "triggers",
-                of_player("SELECT name FROM sys.triggers WHERE parent_id = {t}"),
-            ),
-            (
-                "comments",
-                of_player(
-                    "SELECT CAST(value AS nvarchar(100)) FROM sys.extended_properties \
+        ),
+        (
+            "checks",
+            of_player("SELECT name FROM sys.check_constraints WHERE parent_object_id = {t}"),
+        ),
+        (
+            "masks",
+            of_player("SELECT name FROM sys.masked_columns WHERE object_id = {t}"),
+        ),
+        (
+            "triggers",
+            of_player("SELECT name FROM sys.triggers WHERE parent_id = {t}"),
+        ),
+        (
+            "comments",
+            of_player(
+                "SELECT CAST(value AS nvarchar(100)) FROM sys.extended_properties \
                      WHERE class = 1 AND major_id = {t} ORDER BY minor_id",
-                ),
             ),
-            (
-                "permissions",
-                of_player(
-                    "SELECT state_desc + N' ' + permission_name FROM sys.database_permissions \
+        ),
+        (
+            "permissions",
+            of_player(
+                "SELECT state_desc + N' ' + permission_name FROM sys.database_permissions \
                      WHERE class = 1 AND major_id = {t} ORDER BY state_desc",
-                ),
             ),
-        ];
-        let read_all = async || -> CanyonResult<Found<'_>> {
-            let mut out = Vec::new();
-            for (what, sql) in &queries {
-                out.push((*what, texts(db, sql).await?));
-            }
-            Ok(out)
-        };
-        as_login(db, &grants, async |conn| {
-            assert_eq!(
-                read_all().await?,
-                [
-                    ("indexes", some(&["player_name_idx"])),
-                    ("uniques", some(&["player_name_key desc"])),
-                    ("checks", some(&["player_name_check"])),
-                    ("masks", some(&["name"])),
-                    ("triggers", some(&["player_touch"])),
-                    ("comments", some(&["the players", "shown name"])),
-                    ("permissions", some(&["DENY INSERT", "GRANT SELECT"])),
-                ],
-                "before the rebuild"
-            );
-            let report = report_on(db.conn(), &[player_table("player", true)], &d).await?;
-            assert_eq!(
-                report.datasources[0].warnings,
-                [
-                    Warning::RebuildDropsMasks {
-                        table: q("player"),
-                        columns: vec![id("name")],
-                    },
-                    Warning::RebuildDropsGrants { table: q("player") }
-                ]
-            );
-            assert_eq!(
-                read_all().await?,
-                [
-                    ("indexes", vec![]),
-                    // The UNIQUE comes back without its options
-                    ("uniques", some(&["player_name_key"])),
-                    ("checks", vec![]),
-                    ("masks", vec![]),
-                    ("triggers", vec![]),
-                    ("comments", vec![]),
-                    ("permissions", vec![]),
-                ],
-                "after the rebuild"
-            );
-            assert!(!reads(conn, "player").await, "the grant is gone");
-            // The rows and the key stay
-            let rows = texts(db, "SELECT name FROM player").await?;
-            assert_eq!(rows, some(&["a"]), "rows");
-            Ok(())
-        })
-        .await
-    }
-);
+        ),
+    ];
+    let read_all = async || -> CanyonResult<Found<'_>> {
+        let mut out = Vec::new();
+        for (what, sql) in &queries {
+            out.push((*what, texts(db, sql).await?));
+        }
+        Ok(out)
+    };
+    as_login(db, &grants, async |conn| {
+        assert_eq!(
+            read_all().await?,
+            [
+                ("indexes", some(&["player_name_idx"])),
+                ("uniques", some(&["player_name_key desc"])),
+                ("checks", some(&["player_name_check"])),
+                ("masks", some(&["name"])),
+                ("triggers", some(&["player_touch"])),
+                ("comments", some(&["the players", "shown name"])),
+                ("permissions", some(&["DENY INSERT", "GRANT SELECT"])),
+            ],
+            "before the rebuild"
+        );
+        let report = report_on(db.conn(), &[player_table("player", true)], &d).await?;
+        assert_eq!(
+            report.datasources[0].warnings,
+            [
+                Warning::RebuildDropsMasks {
+                    table: q("player"),
+                    columns: vec![id("name")],
+                },
+                Warning::RebuildDropsGrants { table: q("player") }
+            ]
+        );
+        assert_eq!(
+            read_all().await?,
+            [
+                ("indexes", vec![]),
+                // The UNIQUE comes back without its options
+                ("uniques", some(&["player_name_key"])),
+                ("checks", vec![]),
+                ("masks", vec![]),
+                ("triggers", vec![]),
+                ("comments", vec![]),
+                ("permissions", vec![]),
+            ],
+            "after the rebuild"
+        );
+        assert!(!reads(conn, "player").await, "the grant is gone");
+        // The rows and the key stay
+        let rows = texts(db, "SELECT name FROM player").await?;
+        assert_eq!(rows, some(&["a"]), "rows");
+        Ok(())
+    })
+    .await
+});
 
 // A login without `UNMASK` reads a masked column as the mask, and a rebuild copies the
 // rows with a plain `INSERT … SELECT`: the new table would get the masked values for
 // good. The plan stops before anything runs
 db_test_on!(
     mssql_a_rebuild_stops_when_the_login_cant_unmask,
-    "mssql",
-    crate::constants::SQL_SERVER_DS,
+    mssql,
     async |db| {
         let d = decisions(false);
         run_on(db.conn(), &[player_table("player", false)], &d).await?;
@@ -1474,8 +1433,7 @@ db_test_on!(
 // (every version), or on 2022 and later on the column, the table or the schema
 db_test_on!(
     mssql_a_rebuild_goes_on_when_the_login_can_unmask,
-    "mssql",
-    crate::constants::SQL_SERVER_DS,
+    mssql,
     async |db| {
         let d = decisions(false);
         let major: Vec<Option<String>> = texts(

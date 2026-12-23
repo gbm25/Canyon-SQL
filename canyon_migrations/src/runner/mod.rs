@@ -503,8 +503,8 @@ fn database(datasource: &str, stage: &'static str, source: CanyonError) -> Migra
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialect::fixtures::{id, q};
     use crate::model::Generated;
+    use crate::test_support::{id, q};
     use canyon_core::types::SqlType;
 
     #[test]

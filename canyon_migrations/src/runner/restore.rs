@@ -225,8 +225,8 @@ fn adds(op: &Op, table: &QualifiedName, key: &ForeignKey) -> bool {
 mod tests {
     use super::*;
     use crate::model::{ForeignKeyExtra, TableDef};
-    use crate::planning::test_support::{id, introspected, q};
     use crate::planning::{Risk, phase};
+    use crate::test_support::{id, introspected, q};
     use canyon_core::types::SqlType::Int;
 
     /// MySQL's, the backend that restores keys.

@@ -60,11 +60,11 @@ pub(super) fn render_ops<D: DdlDialect>(
 #[cfg(all(test, feature = "postgres"))]
 mod tests {
     use super::*;
-    use crate::dialect::fixtures::{id, q};
     use crate::dialect::fk_name;
     use crate::model::{SchemaModel, TableDef};
     use crate::op::{Op, ServerVersion};
     use crate::planning::{Risk, phase};
+    use crate::test_support::{id, q};
     use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
     use canyon_core::types::SqlType;
 

@@ -4,10 +4,10 @@
 //! through a first run), plans, checks the ops or the conflicts, runs, and reads the
 //! database back.
 
-use super::introspection::read;
-use super::runner::{id, q, settings};
+use crate::support::migrations::plans::*;
+use crate::support::migrations::*;
 use crate::support::test_db::TestDb;
-use crate::support::{db_test, db_test_on};
+use crate::support::{Backend, db_test, db_test_on};
 use canyon_migrations::introspect::Catalog;
 use canyon_migrations::model::{Generated, TableDef, TableDefBuilder};
 use canyon_migrations::op::Param;
@@ -15,55 +15,11 @@ use canyon_migrations::planning::{
     Conflict, Decisions, ModelIssue, NotRestorable, ShownType, Warning,
 };
 use canyon_migrations::report::RenderedOp;
-use canyon_migrations::runner::{ApplyOptions, prepare_one};
 use canyon_sql::CanyonResult;
-use canyon_sql::connection::{DatabaseConnector, DatabaseType, DbConnection};
-use canyon_sql::core::SqlType;
-use canyon_sql::migrations::{
-    DbIdentity, MigrationError, Report, Target, plan_models, run_models_with,
-};
-
-const INT: SqlType = SqlType::Int;
-const BIG: SqlType = SqlType::BigInt;
-
-fn text(n: u32) -> SqlType {
-    SqlType::Text { max_len: Some(n) }
-}
+use canyon_sql::connection::DbConnection;
+use canyon_sql::migrations::{MigrationError, plan_models};
 
 // ---- the harness
-
-// Every variant is named in the checks, one is made per enabled feature
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Backend {
-    Pg,
-    Mssql,
-    Mysql,
-}
-
-pub(super) fn backend(db: &TestDb) -> Backend {
-    match db.db_type() {
-        #[cfg(feature = "postgres")]
-        DatabaseType::PostgreSql => Backend::Pg,
-        #[cfg(feature = "mssql")]
-        DatabaseType::SqlServer => Backend::Mssql,
-        #[cfg(feature = "mysql")]
-        DatabaseType::MySQL => Backend::Mysql,
-    }
-}
-
-/// Runs each statement as written, but `VARCHAR(` becomes `NVARCHAR(` on SQL Server
-/// (what Canyon makes for a text column there).
-pub(super) async fn exec(db: &TestDb, statements: &[&str]) -> CanyonResult<()> {
-    for sql in statements {
-        let sql = match backend(db) {
-            Backend::Mssql => sql.replace("VARCHAR(", "NVARCHAR("),
-            _ => (*sql).to_owned(),
-        };
-        db.conn().execute(&sql, &[]).await?;
-    }
-    Ok(())
-}
 
 /// Runs `statements` in one session where MySQL 8.4+ still takes a foreign key to a
 /// key that isn't unique or to its left part (`restrict_fk_on_non_standard_key`, error
@@ -78,49 +34,6 @@ async fn exec_loose_fks(db: &TestDb, statements: &[&str]) -> CanyonResult<()> {
     Ok(())
 }
 
-/// The statement fails because a key refuses the row: a foreign key or UNIQUE / primary
-/// key violation, not any error (a typo, a NOT NULL).
-pub(super) async fn refused(db: &TestDb, sql: &str) {
-    let Err(err) = db.conn().execute(sql, &[]).await else {
-        panic!("the database took `{sql}`");
-    };
-    let text = canyon_sql::core::error_chain(&err);
-    let by_a_key = match backend(db) {
-        // 23503 foreign key, 23505 unique
-        Backend::Pg => {
-            text.contains("violates foreign key constraint")
-                || text.contains("violates unique constraint")
-        }
-        // 547 foreign key (or CHECK: Canyon makes none), 2627 / 2601 unique
-        Backend::Mssql => ["(code: 547,", "(code: 2627,", "(code: 2601,"]
-            .iter()
-            .any(|c| text.contains(c)),
-        // 1452 foreign key, 1062 duplicate
-        Backend::Mysql => text.contains("(1452)") || text.contains("(1062)"),
-    };
-    assert!(by_a_key, "`{sql}` failed, but not on a key: {text}");
-}
-
-async fn count(db: &TestDb, from: &str) -> CanyonResult<i64> {
-    super::scenarios::num(db, "COUNT(*)", from).await
-}
-
-/// The decisions a run takes; `allow_destructive` as given.
-pub(super) fn decisions(allow_destructive: bool) -> Decisions {
-    Decisions::from_config(allow_destructive, Decisions::DEFAULT_REBUILD_CONFIRM_ROWS)
-}
-
-fn target<'a>(conn: &'a DatabaseConnector, d: &Decisions) -> [Target<'a>; 1] {
-    let mut s = settings(5);
-    s.allow_destructive = d.allow_destructive;
-    [Target {
-        datasource: "uniques",
-        conn,
-        settings: s,
-        identity: DbIdentity::default(),
-    }]
-}
-
 /// The plan's ops (Canyon's own tables left out), or its conflicts.
 async fn plan(
     db: &TestDb,
@@ -130,115 +43,21 @@ async fn plan(
     plan_on(db.conn(), db, desired, d).await
 }
 
-/// [`plan`] through `conn`, a connection to `db`.
-pub(super) async fn plan_on(
-    conn: &DatabaseConnector,
-    db: &TestDb,
-    desired: &[TableDef],
-    d: &Decisions,
-) -> CanyonResult<Result<Vec<RenderedOp>, Vec<Conflict>>> {
-    use canyon_sql::query::querybuilder::syntax::dialect::*;
-    let mut s = settings(5);
-    s.allow_destructive = d.allow_destructive;
-    macro_rules! stage {
-        ($d:ty) => {{
-            let staged = prepare_one::<$d>(conn, "uniques", desired, &s, d, false).await?;
-            match staged.conflicts() {
-                [] => Ok(staged.render::<$d>()?),
-                conflicts => Err(conflicts.to_vec()),
-            }
-        }};
-    }
-    let outcome = match db.db_type() {
-        #[cfg(feature = "postgres")]
-        DatabaseType::PostgreSql => stage!(PgDialect),
-        #[cfg(feature = "mssql")]
-        DatabaseType::SqlServer => stage!(MsSql),
-        #[cfg(feature = "mysql")]
-        DatabaseType::MySQL => stage!(MySql),
-    };
-    Ok(outcome.map(|ops: Vec<RenderedOp>| {
-        ops.into_iter()
-            .filter(|o| {
-                o.description != "create table canyon_migration_history"
-                    && o.description != "create table canyon_schema_snapshot"
-            })
-            .collect()
-    }))
-}
-
 /// The plan's warnings.
 async fn plan_warnings(
     db: &TestDb,
     desired: &[TableDef],
     d: &Decisions,
 ) -> CanyonResult<Vec<Warning>> {
-    let plan = plan_models(&target(db.conn(), d), desired).await?;
+    let plan = plan_models(&target_on(db.conn(), d), desired).await?;
     Ok(plan.datasources[0].warnings.clone())
-}
-
-/// The names of the foreign keys of `table`.
-async fn fk_names(db: &TestDb, table: &str) -> Vec<String> {
-    let model = read(db, &[]).await.model;
-    (model
-        .table(&q(table))
-        .expect("the table")
-        .foreign_keys
-        .iter())
-    .filter_map(|fk| fk.name.as_ref().map(ToString::to_string))
-    .collect()
-}
-
-/// `"<phase> <description>"` of each op.
-pub(super) fn shown(ops: &[RenderedOp]) -> Vec<String> {
-    ops.iter()
-        .map(|o| format!("{} {}", o.phase, o.description))
-        .collect()
-}
-
-pub(super) fn owned(ops: &[&str]) -> Vec<String> {
-    ops.iter().map(|o| (*o).to_owned()).collect()
 }
 
 async fn run(db: &TestDb, desired: &[TableDef], d: &Decisions) -> Result<(), MigrationError> {
     run_on(db.conn(), desired, d).await
 }
 
-pub(super) async fn run_on(
-    conn: &DatabaseConnector,
-    desired: &[TableDef],
-    d: &Decisions,
-) -> Result<(), MigrationError> {
-    report_on(conn, desired, d).await.map(|_| ())
-}
-
-/// [`run_on`], with the run's report.
-pub(super) async fn report_on(
-    conn: &DatabaseConnector,
-    desired: &[TableDef],
-    d: &Decisions,
-) -> Result<Report, MigrationError> {
-    run_models_with(&target(conn, d), desired, Some(d), &ApplyOptions::default()).await
-}
-
-/// [`run_on`], failing on purpose once `fail_after` statements ran.
-#[cfg(feature = "mysql")]
-pub(super) async fn run_failing_on(
-    conn: &DatabaseConnector,
-    desired: &[TableDef],
-    d: &Decisions,
-    fail_after: usize,
-) -> Result<(), MigrationError> {
-    let options = ApplyOptions {
-        fail_after: Some(fail_after),
-    };
-    run_models_with(&target(conn, d), desired, Some(d), &options)
-        .await
-        .map(|_| ())
-}
-
-/// Plans `want` (`"<phase> <description>"`), runs it, and plans nothing after. Returns the
-/// rendered ops, for checks on their SQL.
+/// [`applies_on`] through the test database's own connection.
 async fn applies(
     db: &TestDb,
     desired: &[TableDef],
@@ -248,30 +67,7 @@ async fn applies(
     applies_on(db.conn(), db, desired, d, want).await
 }
 
-/// [`applies`], planned and run through `conn`, a connection to `db`.
-pub(super) async fn applies_on(
-    conn: &DatabaseConnector,
-    db: &TestDb,
-    desired: &[TableDef],
-    d: &Decisions,
-    want: &[&str],
-) -> CanyonResult<Vec<RenderedOp>> {
-    let ops = match plan_on(conn, db, desired, d).await? {
-        Ok(ops) => ops,
-        Err(conflicts) => panic!("conflicts instead of {want:?}: {conflicts:#?}"),
-    };
-    assert_eq!(shown(&ops), owned(want), "planned ops");
-    run_on(conn, desired, d).await?;
-    let again = plan_on(conn, db, desired, d).await?.map(|ops| shown(&ops));
-    assert_eq!(
-        again,
-        Ok(Vec::new()),
-        "the database reads back as the target"
-    );
-    Ok(ops)
-}
-
-/// The plan and the run stop with exactly `want`, and the database is unchanged.
+/// [`refuses_on`] through the test database's own connection.
 async fn refuses(
     db: &TestDb,
     desired: &[TableDef],
@@ -279,55 +75,6 @@ async fn refuses(
     want: &[Conflict],
 ) -> CanyonResult<()> {
     refuses_on(db.conn(), db, desired, d, want).await
-}
-
-/// [`refuses`], planned and run through `conn`; the checks read through `db`'s own.
-pub(super) async fn refuses_on(
-    conn: &DatabaseConnector,
-    db: &TestDb,
-    desired: &[TableDef],
-    d: &Decisions,
-    want: &[Conflict],
-) -> CanyonResult<()> {
-    let before = read(db, &[]).await;
-    let rows_before = canyon_rows(db, &before).await?;
-    let planned = plan_on(conn, db, desired, d).await?.map(|ops| shown(&ops));
-    assert_eq!(planned, Err(want.to_vec()), "planned conflicts");
-    let err = run_on(conn, desired, d)
-        .await
-        .expect_err("a plan with conflicts");
-    let MigrationError::Conflicts(found) = &err else {
-        panic!("not a conflicts error: {err}");
-    };
-    let found: Vec<Conflict> = found.iter().flat_map(|(_, c)| c.clone()).collect();
-    assert_eq!(found, want, "conflicts of the run");
-    let after = read(db, &[]).await;
-    assert_eq!(after.model, before.model, "nothing applied");
-    assert_eq!(
-        after.canyon_tables, before.canyon_tables,
-        "no Canyon tables made"
-    );
-    assert_eq!(
-        canyon_rows(db, &after).await?,
-        rows_before,
-        "no history or snapshot rows"
-    );
-    Ok(())
-}
-
-/// `(table, COUNT(*), MAX(id))` of each of Canyon's tables the database has: a run
-/// that wrote history or a snapshot changes them.
-pub(super) async fn canyon_rows(
-    db: &TestDb,
-    catalog: &Catalog,
-) -> CanyonResult<Vec<(String, i64, i64)>> {
-    let mut found = Vec::new();
-    for table in &catalog.canyon_tables {
-        let rows = count(db, table).await?;
-        let last = super::scenarios::num(db, "COALESCE(MAX(id), 0)", table).await?;
-        found.push((table.clone(), rows, last));
-    }
-    Ok(found)
 }
 
 /// `(name, columns)` of each UNIQUE of `table`, sorted by name.
@@ -413,7 +160,7 @@ const HAND_DETAILS: &str =
 db_test!(fk_to_a_hand_made_unique, async |db| {
     exec(db, &[HAND_DETAILS]).await?;
     let hand = only_unique(db, "details").await;
-    match backend(db) {
+    match db.backend() {
         Backend::Pg => assert_eq!(hand, "details_external_id_key"),
         Backend::Mssql => assert!(hand.starts_with("UQ__details__"), "{hand}"),
         Backend::Mysql => assert_eq!(hand, "external_id"),
@@ -475,7 +222,7 @@ db_test!(fk_type_mismatch_names_both_types, async |db| {
         .foreign_key("details", "external_id")
         .build()
         .unwrap();
-    let int = match backend(db) {
+    let int = match db.backend() {
         Backend::Pg => "integer",
         _ => "int",
     };
@@ -621,7 +368,7 @@ db_test!(nullable_unique_and_nulls, async |db| {
     .await?;
     let d = decisions(false);
     let add = ["8 add unique constraint to q (c)"];
-    if backend(db) == Backend::Mssql {
+    if db.backend() == Backend::Mssql {
         refuses(db, &[q_table()], &d, &[duplicates("q", "c")]).await?;
         exec(db, &["DELETE FROM q WHERE id = 2"]).await?;
         applies(db, &[q_table()], &d, &add).await?;
@@ -713,7 +460,7 @@ db_test!(changes_on_unique_columns, async |db| {
         "8 add unique constraint to t (code)",
         "8 add unique constraint to t (nick)",
     ];
-    let want: &[&str] = if backend(db) == Backend::Mssql {
+    let want: &[&str] = if db.backend() == Backend::Mssql {
         &cycled
     } else {
         &in_place
@@ -852,7 +599,7 @@ db_test!(unique_on_a_foreign_key_column, async |db| {
         .foreign_key("d", "id")
         .build()
         .unwrap();
-    let want: &[&str] = if backend(db) == Backend::Mysql {
+    let want: &[&str] = if db.backend() == Backend::Mysql {
         &[
             "1 drop foreign key c_p_fkey of c",
             "6 drop unique constraint c_p_ukey of c",
@@ -865,7 +612,7 @@ db_test!(unique_on_a_foreign_key_column, async |db| {
     assert_eq!(uniques(db, "c").await, []);
     exec(db, &["INSERT INTO c (id, p) VALUES (2, 1)"]).await?;
     refused(db, "INSERT INTO c (id, p) VALUES (3, 9)").await;
-    if backend(db) == Backend::Mysql {
+    if db.backend() == Backend::Mysql {
         let from = "information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() \
                     AND TABLE_NAME = 'c' AND INDEX_NAME = 'c_p_fkey'";
         assert_eq!(count(db, from).await?, 1, "the FK made its own index");
@@ -929,7 +676,7 @@ db_test!(table_rename_renames_the_unique, async |db| {
     let sql: Vec<String> = (ops[0].statements.iter())
         .map(|s| format!("{} {:?}", s.sql, s.params))
         .collect();
-    let renames_it = match backend(db) {
+    let renames_it = match db.backend() {
         Backend::Pg => "RENAME CONSTRAINT",
         Backend::Mssql => "'OBJECT'",
         Backend::Mysql => "RENAME INDEX",
@@ -1000,7 +747,7 @@ db_test!(rebuild_keeps_the_uniques, async |db| {
         .foreign_key("d", "external_id")
         .build()
         .unwrap();
-    let want: &[&str] = if backend(db) == Backend::Mssql {
+    let want: &[&str] = if db.backend() == Backend::Mssql {
         &[
             "1 drop foreign key e_details_id_fkey of e",
             "9 rebuild table d",
@@ -1046,7 +793,7 @@ db_test!(rebuild_would_lose_a_unique_index, async |db| {
         .build()
         .unwrap();
     let d = decisions(false);
-    match backend(db) {
+    match db.backend() {
         Backend::Mssql => {
             refuses(
                 db,
@@ -1072,8 +819,7 @@ db_test!(rebuild_would_lose_a_unique_index, async |db| {
 
 db_test_on!(
     rebuild_after_cycled_keys_would_lose_a_unique_index,
-    "mssql",
-    crate::constants::SQL_SERVER_DS,
+    mssql,
     async |db| {
         exec(
             db,
@@ -1120,110 +866,100 @@ db_test_on!(
 
 // ---- MySQL prefix and functional uniques aren't plain ones
 
-db_test_on!(
-    mysql_prefix_and_functional_uniques,
-    "mysql",
-    crate::constants::MYSQL_DS,
-    async |db| {
-        exec(
-            db,
-            &[
-                "CREATE TABLE p (id INT NOT NULL PRIMARY KEY, s VARCHAR(100) NULL, code INT NULL)",
-                "ALTER TABLE p ADD UNIQUE KEY p_s_ukey (s(10))",
-                "ALTER TABLE p ADD UNIQUE KEY p_f ((code + 1))",
-                "CREATE UNIQUE INDEX p_code_idx ON p (code)",
-            ],
-        )
-        .await?;
-        // Read with no decode error; only the plain one is a UNIQUE
-        assert_eq!(uniques(db, "p").await, [uq("p_code_idx", &["code"])]);
-        let p = |unique_s: bool| {
-            let t = b("P", "p")
-                .column("id", INT, false)
-                .primary_key(None)
-                .column("s", text(100), true);
-            let t = if unique_s { t.unique() } else { t };
-            t.column("code", INT, true).build().unwrap()
-        };
-        let r = |column: &str| {
-            b("R", "r")
-                .column("id", INT, false)
-                .primary_key(None)
-                .column("pv", if column == "s" { text(100) } else { INT }, true)
-                .foreign_key("p", column)
-                .build()
-                .unwrap()
-        };
-        let d = decisions(false);
-        refuses(db, &[p(false), r("s")], &d, &[not_key("r", "pv", "p")]).await?;
-        // The plain unique index is a target
-        applies(
-            db,
-            &[p(false), r("code")],
-            &d,
-            &["3 create table r", "11 add foreign key r (pv) to p"],
-        )
-        .await?;
-        // The prefix unique has Canyon's name: a declared `unique` on `s` takes the next
-        applies(
-            db,
-            &[p(true), r("code")],
-            &d,
-            &["8 add unique constraint to p (s)"],
-        )
-        .await?;
-        assert_eq!(
-            uniques(db, "p").await,
-            [uq("p_code_idx", &["code"]), uq("p_s_2_ukey", &["s"])]
-        );
-        Ok(())
-    }
-);
+db_test_on!(mysql_prefix_and_functional_uniques, mysql, async |db| {
+    exec(
+        db,
+        &[
+            "CREATE TABLE p (id INT NOT NULL PRIMARY KEY, s VARCHAR(100) NULL, code INT NULL)",
+            "ALTER TABLE p ADD UNIQUE KEY p_s_ukey (s(10))",
+            "ALTER TABLE p ADD UNIQUE KEY p_f ((code + 1))",
+            "CREATE UNIQUE INDEX p_code_idx ON p (code)",
+        ],
+    )
+    .await?;
+    // Read with no decode error; only the plain one is a UNIQUE
+    assert_eq!(uniques(db, "p").await, [uq("p_code_idx", &["code"])]);
+    let p = |unique_s: bool| {
+        let t = b("P", "p")
+            .column("id", INT, false)
+            .primary_key(None)
+            .column("s", text(100), true);
+        let t = if unique_s { t.unique() } else { t };
+        t.column("code", INT, true).build().unwrap()
+    };
+    let r = |column: &str| {
+        b("R", "r")
+            .column("id", INT, false)
+            .primary_key(None)
+            .column("pv", if column == "s" { text(100) } else { INT }, true)
+            .foreign_key("p", column)
+            .build()
+            .unwrap()
+    };
+    let d = decisions(false);
+    refuses(db, &[p(false), r("s")], &d, &[not_key("r", "pv", "p")]).await?;
+    // The plain unique index is a target
+    applies(
+        db,
+        &[p(false), r("code")],
+        &d,
+        &["3 create table r", "11 add foreign key r (pv) to p"],
+    )
+    .await?;
+    // The prefix unique has Canyon's name: a declared `unique` on `s` takes the next
+    applies(
+        db,
+        &[p(true), r("code")],
+        &d,
+        &["8 add unique constraint to p (s)"],
+    )
+    .await?;
+    assert_eq!(
+        uniques(db, "p").await,
+        [uq("p_code_idx", &["code"]), uq("p_s_2_ukey", &["s"])]
+    );
+    Ok(())
+});
 
 // ---- a deferrable UNIQUE is no target (PostgreSQL)
 
-db_test_on!(
-    pg_deferrable_unique,
-    "postgres",
-    crate::constants::PSQL_DS,
-    async |db| {
-        exec(
-            db,
-            &[
-                "CREATE TABLE d3 (id INT NOT NULL PRIMARY KEY, code BIGINT NOT NULL, \
+db_test_on!(pg_deferrable_unique, postgres, async |db| {
+    exec(
+        db,
+        &[
+            "CREATE TABLE d3 (id INT NOT NULL PRIMARY KEY, code BIGINT NOT NULL, \
                CONSTRAINT d3_code_ukey UNIQUE (code) DEFERRABLE)",
-            ],
-        )
-        .await?;
-        assert_eq!(uniques(db, "d3").await, []);
-        let d3 = details_code("D3", "d3", false);
-        let e3 = b("E3", "e3")
-            .column("id", INT, false)
-            .primary_key(None)
-            .column("code", BIG, true)
-            .foreign_key("d3", "code")
-            .build()
-            .unwrap();
-        let d = decisions(false);
-        refuses(db, &[d3, e3], &d, &[not_key("e3", "code", "d3")]).await?;
-        // Declared now: the name Canyon would give is the deferrable one's, so it takes
-        // the next
-        applies(
-            db,
-            &[details_code("D3", "d3", true)],
-            &d,
-            &["8 add unique constraint to d3 (code)"],
-        )
-        .await?;
-        assert_eq!(only_unique(db, "d3").await, "d3_code_2_ukey");
-        Ok(())
-    }
-);
+        ],
+    )
+    .await?;
+    assert_eq!(uniques(db, "d3").await, []);
+    let d3 = details_code("D3", "d3", false);
+    let e3 = b("E3", "e3")
+        .column("id", INT, false)
+        .primary_key(None)
+        .column("code", BIG, true)
+        .foreign_key("d3", "code")
+        .build()
+        .unwrap();
+    let d = decisions(false);
+    refuses(db, &[d3, e3], &d, &[not_key("e3", "code", "d3")]).await?;
+    // Declared now: the name Canyon would give is the deferrable one's, so it takes
+    // the next
+    applies(
+        db,
+        &[details_code("D3", "d3", true)],
+        &d,
+        &["8 add unique constraint to d3 (code)"],
+    )
+    .await?;
+    assert_eq!(only_unique(db, "d3").await, "d3_code_2_ukey");
+    Ok(())
+});
 
 // ---- a fill value would repeat in a UNIQUE column
 
 db_test!(fill_into_a_unique_column, async |db| {
-    let second = match backend(db) {
+    let second = match db.backend() {
         // SQL Server holds one NULL only
         Backend::Mssql => "INSERT INTO t (id, code) VALUES (2, 5)",
         _ => "INSERT INTO t (id, code) VALUES (2, NULL)",
@@ -1317,7 +1053,7 @@ db_test!(uniques_read_in_key_order, async |db| {
     )
     .await?;
     assert_eq!(uniques(db, "m").await, [uq("m_ab_ukey", &["b", "a"])]);
-    if backend(db) == Backend::Pg {
+    if db.backend() == Backend::Pg {
         exec(
             db,
             &[
@@ -1345,7 +1081,7 @@ db_test!(uniques_read_in_key_order, async |db| {
 
 fn crud_tables(db: &TestDb) -> &'static [&'static str] {
     // `tests/crud/foreign_key_operations.rs`, without the schema
-    match backend(db) {
+    match db.backend() {
         Backend::Pg => &[
             "CREATE TABLE tournament_details (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, external_id BIGINT NOT NULL UNIQUE, description TEXT NOT NULL)",
             "CREATE TABLE tournament_organizers (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, external_id BIGINT NOT NULL UNIQUE, name TEXT NOT NULL)",
@@ -1460,18 +1196,6 @@ db_test!(hand_made_unique_on_a_renamed_table, async |db| {
 
 // ---- a primary key an unmanaged foreign key needs
 
-pub(super) fn t0(with_old: bool) -> TableDef {
-    let t = b("T0", "t0").column("id", BIG, false).primary_key(None);
-    let t = if with_old {
-        t.column("id_old", INT, false)
-    } else {
-        t
-    };
-    t.column("c0", INT, true).build().unwrap()
-}
-
-pub(super) const T0: &str = "CREATE TABLE t0 (id_old INT NOT NULL PRIMARY KEY, c0 INT NULL)";
-
 /// Destructive ops allowed; `t0.id_old` wasn't renamed to `id`.
 fn not_renamed() -> Decisions {
     let mut d = decisions(true);
@@ -1533,21 +1257,6 @@ db_test!(primary_key_moves_onto_a_unique_left_behind, async |db| {
 });
 
 // ---- the same in another schema: the FK is on a table of a schema the model doesn't name
-
-/// `CREATE SCHEMA` for `s1` (a database on MySQL), and how a table of `s1` names `t0`.
-pub(super) fn other_schema(db: &TestDb, s1: &str) -> (String, String) {
-    let create = match backend(db) {
-        Backend::Mysql => format!("CREATE DATABASE {s1}"),
-        // Alone in its batch
-        Backend::Mssql => format!("EXEC('CREATE SCHEMA {s1}')"),
-        Backend::Pg => format!("CREATE SCHEMA {s1}"),
-    };
-    let parent = match backend(db) {
-        Backend::Mysql => format!("{}.t0", db.name()),
-        _ => "t0".to_owned(),
-    };
-    (create, parent)
-}
 
 db_test!(primary_key_an_fk_in_another_schema_needs, async |db| {
     let s1 = db.schema("s1");
@@ -1862,7 +1571,7 @@ db_test!(unique_name_taken_outside_the_model, async |db| {
         assert_eq!(only_unique(db, "details").await, "details_code_2_ukey");
         Ok(())
     };
-    match backend(db) {
+    match db.backend() {
         Backend::Pg => {
             // An index name is a relation name in the schema
             exec(db, &["CREATE INDEX details_code_ukey ON o (x)"]).await?;
@@ -1928,7 +1637,7 @@ db_test!(foreign_key_name_taken_outside_the_model, async |db| {
         ],
     )
     .await?;
-    let taken = match backend(db) {
+    let taken = match db.backend() {
         // Constraint names are per table on PostgreSQL
         Backend::Pg => {
             "ALTER TABLE entries ADD CONSTRAINT entries_details_fkey CHECK (details > 0)"
@@ -1956,7 +1665,7 @@ db_test!(foreign_key_name_taken_outside_the_model, async |db| {
     let desired = [details, entries];
     // A foreign key isn't an index on PostgreSQL and SQL Server: an index of its name
     // doesn't take it
-    let index = match backend(db) {
+    let index = match db.backend() {
         Backend::Pg => Some((
             "CREATE INDEX entries_details_fkey ON o (x)",
             "DROP INDEX entries_details_fkey",
@@ -2011,10 +1720,10 @@ db_test!(key_names_past_the_ninth, async |db| {
     for n in 1..=11 {
         let name = match n {
             1 => "entries_details_fkey".to_owned(),
-            7 if backend(db) != Backend::Pg => "ENTRIES_DETAILS_7_FKEY".to_owned(),
+            7 if db.backend() != Backend::Pg => "ENTRIES_DETAILS_7_FKEY".to_owned(),
             n => format!("entries_details_{n}_fkey"),
         };
-        let taker = match backend(db) {
+        let taker = match db.backend() {
             Backend::Pg => {
                 format!("ALTER TABLE entries ADD CONSTRAINT {name} CHECK (details > {n})")
             }
@@ -2079,7 +1788,7 @@ db_test!(numbered_names_follow_renames, async |db| {
             format!("{table}_details_fkey"),
             format!("{table}_code_ukey"),
         );
-        match backend(db) {
+        match db.backend() {
             Backend::Pg => vec![
                 format!("ALTER TABLE entries ADD CONSTRAINT {fk} CHECK (details > 0)"),
                 format!("CREATE INDEX {uk} ON o (x)"),
@@ -2135,7 +1844,7 @@ db_test!(numbered_names_follow_renames, async |db| {
         &["2 rename table entries to entry_lines"],
     )
     .await?;
-    let fk = match backend(db) {
+    let fk = match db.backend() {
         Backend::Mysql => "entries_details_2_fkey",
         _ => "entry_lines_details_2_fkey",
     };
@@ -2162,84 +1871,74 @@ db_test!(numbered_names_follow_renames, async |db| {
 
 // ---- MySQL names an unnamed UNIQUE after its column, even one ending in `_ukey`
 
-db_test_on!(
-    mysql_unique_named_like_its_column,
-    "mysql",
-    crate::constants::MYSQL_DS,
-    async |db| {
-        exec(
-            db,
-            &["CREATE TABLE z (id INT NOT NULL PRIMARY KEY, order_ukey INT NULL UNIQUE)"],
-        )
-        .await?;
-        assert_eq!(uniques(db, "z").await, [uq("order_ukey", &["order_ukey"])]);
-        let z = b("Z", "z")
-            .column("id", INT, false)
-            .primary_key(None)
-            .column("order_ukey", INT, true)
-            .build()
-            .unwrap();
-        applies(db, &[z], &decisions(false), &[]).await?;
-        assert_eq!(uniques(db, "z").await, [uq("order_ukey", &["order_ukey"])]);
-        Ok(())
-    }
-);
+db_test_on!(mysql_unique_named_like_its_column, mysql, async |db| {
+    exec(
+        db,
+        &["CREATE TABLE z (id INT NOT NULL PRIMARY KEY, order_ukey INT NULL UNIQUE)"],
+    )
+    .await?;
+    assert_eq!(uniques(db, "z").await, [uq("order_ukey", &["order_ukey"])]);
+    let z = b("Z", "z")
+        .column("id", INT, false)
+        .primary_key(None)
+        .column("order_ukey", INT, true)
+        .build()
+        .unwrap();
+    applies(db, &[z], &decisions(false), &[]).await?;
+    assert_eq!(uniques(db, "z").await, [uq("order_ukey", &["order_ukey"])]);
+    Ok(())
+});
 
 // ---- MySQL foreign keys on the left part of a dropped UNIQUE
 
-db_test_on!(
-    mysql_fk_on_a_left_prefix_of_a_unique,
-    "mysql",
-    crate::constants::MYSQL_DS,
-    async |db| {
-        exec_loose_fks(
-            db,
-            &[
-                "CREATE TABLE details (id INT NOT NULL PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, \
+db_test_on!(mysql_fk_on_a_left_prefix_of_a_unique, mysql, async |db| {
+    exec_loose_fks(
+        db,
+        &[
+            "CREATE TABLE details (id INT NOT NULL PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, \
                  UNIQUE KEY d_ab_hand (a, b))",
-                "CREATE TABLE x (id INT NOT NULL PRIMARY KEY, da INT NULL, \
+            "CREATE TABLE x (id INT NOT NULL PRIMARY KEY, da INT NULL, \
                  CONSTRAINT x_da_fkey FOREIGN KEY (da) REFERENCES details (a))",
-                "INSERT INTO details (id, a, b) VALUES (1, 1, 1)",
-                "INSERT INTO x (id, da) VALUES (1, 1)",
-            ],
-        )
-        .await?;
-        let desired = b("Details", "details")
-            .column("id", INT, false)
-            .primary_key(None)
-            .column("a", INT, false)
-            .build()
-            .unwrap();
-        let d = decisions(true);
-        refuses(
-            db,
-            std::slice::from_ref(&desired),
-            &d,
-            &[Conflict::UniqueReferenced {
-                table: q("details"),
-                columns: vec![id("a"), id("b")],
-                referenced_by: q("x"),
-            }],
-        )
-        .await?;
-        exec(db, &["ALTER TABLE details ADD UNIQUE KEY d_a_hand (a)"]).await?;
-        applies(
-            db,
-            &[desired],
-            &d,
-            &[
-                "1 drop foreign key x_da_fkey of x",
-                "6 drop unique constraint d_ab_hand of details",
-                "10 drop column details.b",
-                "11 add foreign key x (da) to details",
-            ],
-        )
-        .await?;
-        assert_eq!(uniques(db, "details").await, [uq("d_a_hand", &["a"])]);
-        refused(db, "INSERT INTO x (id, da) VALUES (2, 9)").await;
-        Ok(())
-    }
-);
+            "INSERT INTO details (id, a, b) VALUES (1, 1, 1)",
+            "INSERT INTO x (id, da) VALUES (1, 1)",
+        ],
+    )
+    .await?;
+    let desired = b("Details", "details")
+        .column("id", INT, false)
+        .primary_key(None)
+        .column("a", INT, false)
+        .build()
+        .unwrap();
+    let d = decisions(true);
+    refuses(
+        db,
+        std::slice::from_ref(&desired),
+        &d,
+        &[Conflict::UniqueReferenced {
+            table: q("details"),
+            columns: vec![id("a"), id("b")],
+            referenced_by: q("x"),
+        }],
+    )
+    .await?;
+    exec(db, &["ALTER TABLE details ADD UNIQUE KEY d_a_hand (a)"]).await?;
+    applies(
+        db,
+        &[desired],
+        &d,
+        &[
+            "1 drop foreign key x_da_fkey of x",
+            "6 drop unique constraint d_ab_hand of details",
+            "10 drop column details.b",
+            "11 add foreign key x (da) to details",
+        ],
+    )
+    .await?;
+    assert_eq!(uniques(db, "details").await, [uq("d_a_hand", &["a"])]);
+    refused(db, "INSERT INTO x (id, da) VALUES (2, 9)").await;
+    Ok(())
+});
 
 // ---- the name a column rename freed, taken by a new UNIQUE in a run that also
 // cycles a foreign key. One run can't do both: the resolver pairs columns by name first,
@@ -2311,8 +2010,7 @@ db_test!(freed_name_reused_while_a_key_is_cycled, async |db| {
 
 db_test_on!(
     mysql_fk_on_a_left_prefix_of_a_primary_key,
-    "mysql",
-    crate::constants::MYSQL_DS,
+    mysql,
     async |db| {
         exec_loose_fks(
             db,
@@ -2367,45 +2065,40 @@ db_test_on!(
 // ---- SQL Server UNIQUE options. `IGNORE_DUP_KEY` is still a key a foreign key
 // can use; a disabled one isn't (1776), so introspection leaves it out
 
-db_test_on!(
-    mssql_unique_options,
-    "mssql",
-    crate::constants::SQL_SERVER_DS,
-    async |db| {
-        exec(
-            db,
-            &[
-                "CREATE TABLE g (id INT NOT NULL PRIMARY KEY, c BIGINT NOT NULL, \
+db_test_on!(mssql_unique_options, mssql, async |db| {
+    exec(
+        db,
+        &[
+            "CREATE TABLE g (id INT NOT NULL PRIMARY KEY, c BIGINT NOT NULL, \
                  CONSTRAINT g_c_hand UNIQUE (c) WITH (IGNORE_DUP_KEY = ON))",
-                "CREATE TABLE k (id INT NOT NULL PRIMARY KEY, c BIGINT NOT NULL, \
+            "CREATE TABLE k (id INT NOT NULL PRIMARY KEY, c BIGINT NOT NULL, \
                  CONSTRAINT k_c_hand UNIQUE (c))",
-                "ALTER INDEX k_c_hand ON k DISABLE",
-            ],
-        )
-        .await?;
-        assert_eq!(uniques(db, "g").await, [uq("g_c_hand", &["c"])]);
-        assert_eq!(uniques(db, "k").await, []);
-        let child = |target: &str| {
-            b("H", "h")
-                .column("id", INT, false)
-                .primary_key(None)
-                .column("v", BIG, true)
-                .foreign_key(target, "c")
-                .build()
-                .unwrap()
-        };
-        let d = decisions(false);
-        refuses(db, &[child("k")], &d, &[not_key("h", "v", "k")]).await?;
-        applies(
-            db,
-            &[child("g")],
-            &d,
-            &["3 create table h", "11 add foreign key h (v) to g"],
-        )
-        .await?;
-        Ok(())
-    }
-);
+            "ALTER INDEX k_c_hand ON k DISABLE",
+        ],
+    )
+    .await?;
+    assert_eq!(uniques(db, "g").await, [uq("g_c_hand", &["c"])]);
+    assert_eq!(uniques(db, "k").await, []);
+    let child = |target: &str| {
+        b("H", "h")
+            .column("id", INT, false)
+            .primary_key(None)
+            .column("v", BIG, true)
+            .foreign_key(target, "c")
+            .build()
+            .unwrap()
+    };
+    let d = decisions(false);
+    refuses(db, &[child("k")], &d, &[not_key("h", "v", "k")]).await?;
+    applies(
+        db,
+        &[child("g")],
+        &d,
+        &["3 create table h", "11 add foreign key h (v) to g"],
+    )
+    .await?;
+    Ok(())
+});
 
 // ---- DuplicateUniqueName: two declared uniques Canyon would give one name
 
