@@ -30,6 +30,7 @@ Year format is defined as: `YYYY-m-d`
 - The migrations stop before a SQL Server rebuild of a table with masked columns when the login can't read the real values (no `UNMASK`), and warn that the rebuild loses the masks when it can ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/limitations.md#sql-server-rebuilds))
 - On MySQL the plan's warnings show before the first statement, and the error of a failed run repeats them ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/safety.md#when-a-statement-fails))
 - On MySQL the migrations stop when a key that becomes autoincrement holds a `0`, since MySQL would give that row a new number ([book](https://github.com/gbm25/canyon-book/blob/main/src/the_migrations.md#when-they-stop))
+- The migrations read how the database compares names (SQL Server collation, MySQL `lower_case_table_names`). Where `Player` and `player` are one name, a name that only changes case plans nothing. Two fields whose column names only differ in case stop the migrations, like two tables already did ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/what_canyon_manages.md#table-and-column-names-upper-and-lower-case))
 
 ### Changed
 

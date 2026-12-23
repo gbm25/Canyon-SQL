@@ -21,11 +21,12 @@ use crate::introspect::{Catalog, Unreadable, hidden_foreign_keys, introspect};
 use crate::memory::{
     Declined, LEGACY_TABLE, SnapshotDoc, canyon_tables, read_legacy, read_snapshot,
 };
-use crate::model::{Ident, Logical, SchemaModel, TableDef};
+use crate::model::{Ident, Logical, NameRules, SchemaModel, TableDef};
 use crate::op::{Op, Statement};
+use crate::planning::names::line_up;
 use crate::planning::{
     Conflict, Decisions, Info, ModelIssue, PlannedOp, Previous, Risk, Warning, finalize, hidden,
-    phase, prepare, previous_from_database,
+    normalise, phase, prepare, previous_from_database,
 };
 use canyon_core::connection::contracts::DbConnection;
 use canyon_core::connection::database_type::DatabaseType;
@@ -235,8 +236,34 @@ async fn plan<D: DdlDialect>(
             catalog = read(session, datasource, &schemas).await?;
         }
     }
-    let previous_model = match &previous {
-        Some(doc) => Previous::Snapshot(doc.tables.clone()),
+    // Where the server ignores case, the names read here get the entities' spelling (the
+    // previous snapshot's for a table they no longer have): `player` and `Player` are
+    // one table there, and the plan sees them so
+    let mut previous_tables = previous.as_ref().map(|doc| doc.tables.clone());
+    // With the default schema left out, as the catalog has it (`dbo.Player` is `player`)
+    let rules = catalog.names;
+    let local = |m: &SchemaModel| normalise(m, &catalog.default_schema).ok();
+    if rules != NameRules::default()
+        && let Some(desired) = desired.as_ref().ok().and_then(local)
+    {
+        if let Some(tables) = &mut previous_tables
+            && let Some(mut local_tables) = local(tables)
+        {
+            line_up(&mut local_tables, &mut [], &[&desired], rules);
+            *tables = local_tables;
+        }
+        let spellings: Vec<&SchemaModel> = std::iter::once(&desired)
+            .chain(previous_tables.as_ref())
+            .collect();
+        line_up(
+            &mut catalog.model,
+            &mut catalog.existing_schemas,
+            &spellings,
+            rules,
+        );
+    }
+    let previous_model = match previous_tables {
+        Some(tables) => Previous::Snapshot(tables),
         None => {
             let legacy = if catalog.canyon_tables.iter().any(|t| t == LEGACY_TABLE) {
                 read_legacy(session)

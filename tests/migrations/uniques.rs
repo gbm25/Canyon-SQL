@@ -9,7 +9,7 @@ use crate::support::migrations::*;
 use crate::support::test_db::TestDb;
 use crate::support::{Backend, db_test, db_test_on};
 use canyon_migrations::introspect::Catalog;
-use canyon_migrations::model::{Generated, TableDef, TableDefBuilder};
+use canyon_migrations::model::{Case, Generated, TableDef, TableDefBuilder};
 use canyon_migrations::op::Param;
 use canyon_migrations::planning::{
     Conflict, Decisions, ModelIssue, NotRestorable, ShownType, Warning,
@@ -1716,7 +1716,7 @@ db_test!(key_names_past_the_ninth, async |db| {
     )
     .await?;
     // `entries_details_fkey` and `_2_` to `_11_` taken by objects outside the model; on
-    // the servers that ignore case one of them in capitals
+    // MySQL and SQL Server one of them in capitals
     for n in 1..=11 {
         let name = match n {
             1 => "entries_details_fkey".to_owned(),
@@ -1749,12 +1749,19 @@ db_test!(key_names_past_the_ninth, async |db| {
             .build()
             .unwrap(),
     ];
+    // SQL Server with an exact collation: the name in capitals leaves `_7_` free
+    let exact = db.backend() == Backend::Mssql && read(db, &[]).await.names.tables == Case::Exact;
+    let used = if exact {
+        "entries_details_7_fkey"
+    } else {
+        "entries_details_12_fkey"
+    };
     assert_eq!(
         plan_warnings(db, &desired, &d).await?,
         [Warning::NameTaken {
             table: q("entries"),
             wanted: id("entries_details_fkey"),
-            used: id("entries_details_12_fkey"),
+            used: id(used),
         }]
     );
     applies(
@@ -1764,7 +1771,7 @@ db_test!(key_names_past_the_ninth, async |db| {
         &["11 add foreign key entries (details) to details"],
     )
     .await?;
-    assert_eq!(fk_names(db, "entries").await, ["entries_details_12_fkey"]);
+    assert_eq!(fk_names(db, "entries").await, [used]);
     Ok(())
 });
 

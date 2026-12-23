@@ -119,6 +119,12 @@ pub enum ModelIssue {
         first: QualifiedName,
         second: QualifiedName,
     },
+    /// Two columns of one table whose names differ only in case.
+    ColumnCaseCollision {
+        table: QualifiedName,
+        first: Ident,
+        second: Ident,
+    },
     ForeignKeyTarget {
         table: QualifiedName,
         column: Ident,
@@ -192,6 +198,14 @@ impl fmt::Display for ModelIssue {
             Self::CaseCollision { first, second } => write!(
                 f,
                 "tables `{first}` and `{second}` only differ in case.\n     SQL Server and MySQL on Windows/macOS treat them as one table. Rename one of them."
+            ),
+            Self::ColumnCaseCollision {
+                table,
+                first,
+                second,
+            } => write!(
+                f,
+                "columns `{first}` and `{second}` of `{table}` only differ in case.\n     MySQL, and SQL Server with its default collation, treat them as one column. Rename one of them."
             ),
             Self::ForeignKeyTarget {
                 table,
@@ -985,6 +999,11 @@ mod tests {
             Conflict::InvalidModel(ModelIssue::CaseCollision {
                 first: q("Player"),
                 second: q("player"),
+            }),
+            Conflict::InvalidModel(ModelIssue::ColumnCaseCollision {
+                table: q("player"),
+                first: id("name"),
+                second: id("Name"),
             }),
             Conflict::InvalidModel(ModelIssue::ForeignKeyTarget {
                 table: q("player"),

@@ -17,6 +17,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Every database made here starts with it.
 pub const PREFIX: &str = "canyon_test_";
+
+/// Set (e.g. `Latin1_General_CS_AS`), every SQL Server test database gets that collation
+/// instead of the server's: the whole suite runs on a database that compares names
+/// exactly. The other backends ignore it.
+pub const MSSQL_COLLATION_VAR: &str = "CANYON_TEST_MSSQL_COLLATION";
 /// A test database older than this is a leftover of a crashed run.
 pub const STALE_AFTER_SECS: u64 = 60 * 60;
 
@@ -126,7 +131,31 @@ impl TestDb {
         tag: &str,
         body: impl AsyncFnOnce(&TestDb) -> CanyonResult<T>,
     ) -> CanyonResult<T> {
-        let db = TestDb::new(datasource, tag).await?;
+        Self::run_in(TestDb::new(datasource, tag).await?, body).await
+    }
+
+    /// [`TestDb::with`] on a database with `collation` (SQL Server only, e.g.
+    /// `Latin1_General_CS_AS`; the other backends ignore it), whatever
+    /// [`MSSQL_COLLATION_VAR`] says.
+    #[cfg_attr(not(all(feature = "migrations", feature = "mssql")), allow(dead_code))]
+    pub async fn with_collation<T>(
+        datasource: &str,
+        tag: &str,
+        collation: &str,
+        body: impl AsyncFnOnce(&TestDb) -> CanyonResult<T>,
+    ) -> CanyonResult<T> {
+        Self::run_in(
+            TestDb::create(datasource, tag, Some(collation)).await?,
+            body,
+        )
+        .await
+    }
+
+    async fn run_in<T>(
+        db: TestDb,
+        body: impl AsyncFnOnce(&TestDb) -> CanyonResult<T>,
+    ) -> CanyonResult<T> {
+        let datasource = db.datasource.clone();
         let outcome = AssertUnwindSafe(body(&db)).catch_unwind().await;
         let cleaned = db.cleanup().await;
         if let (Err(error), false) = (&cleaned, matches!(outcome, Ok(Ok(_)))) {
@@ -144,8 +173,19 @@ impl TestDb {
 
     /// Creates an empty database next to the datasource's one and connects to it.
     /// Drops stale leftovers first. Prefer [`TestDb::with`]: after `new`, a failing
-    /// test leaves the database behind until [`sweep_stale`] finds it.
+    /// test leaves the database behind until [`sweep_stale`] finds it. On SQL Server it
+    /// takes the collation [`MSSQL_COLLATION_VAR`] names, if set.
     pub async fn new(datasource: &str, tag: &str) -> CanyonResult<Self> {
+        let collation = std::env::var(MSSQL_COLLATION_VAR).ok();
+        Self::create(
+            datasource,
+            tag,
+            collation.as_deref().filter(|c| !c.is_empty()),
+        )
+        .await
+    }
+
+    async fn create(datasource: &str, tag: &str, collation: Option<&str>) -> CanyonResult<Self> {
         // Housekeeping only: a failed sweep must not fail the test
         if let Err(error) = sweep_stale(datasource).await {
             eprintln!("sweeping stale test databases on `{datasource}` failed: {error}");
@@ -158,7 +198,7 @@ impl TestDb {
             .clone();
         let name = db_name(tag, now_secs(), random_suffix());
         config.properties.db_name = name.clone();
-        create_database(datasource, &name).await?;
+        create_database_with(datasource, &name, collation).await?;
 
         // The pools connect lazily: `SELECT 1` makes sure the database is reachable
         let connected = async {
@@ -337,9 +377,21 @@ pub async fn list_test_databases(datasource: &str) -> CanyonResult<Vec<String>> 
 /// # Panics
 /// If `name` doesn't pass [`is_safe_name`].
 pub async fn create_database(datasource: &str, name: &str) -> CanyonResult<()> {
+    create_database_with(datasource, name, None).await
+}
+
+/// [`create_database`] with `collation` on SQL Server (ignored on the other backends).
+///
+/// # Panics
+/// If `name` doesn't pass [`is_safe_name`], or `collation` has more than `[A-Za-z0-9_]`.
+pub async fn create_database_with(
+    datasource: &str,
+    name: &str,
+    collation: Option<&str>,
+) -> CanyonResult<()> {
     let admin = Canyon::instance()?.get_connection(datasource)?;
     admin
-        .execute(&create_sql(admin.get_db_type(), name), &[])
+        .execute(&create_sql(admin.get_db_type(), name, collation), &[])
         .await
         .map(|_| ())
 }
@@ -357,11 +409,18 @@ pub async fn drop_database(datasource: &str, name: &str) -> CanyonResult<()> {
 }
 
 // Database names can't be bound parameters: only names made by `db_name` get here
-fn create_sql(db_type: DatabaseType, name: &str) -> String {
+fn create_sql(db_type: DatabaseType, name: &str, collation: Option<&str>) -> String {
     assert!(is_safe_name(name), "not a test database name: {name}");
     match Backend::of(db_type) {
         Backend::Pg => format!("CREATE DATABASE \"{name}\""),
-        Backend::Mssql => format!("CREATE DATABASE [{name}]"),
+        Backend::Mssql => match collation {
+            Some(c) => {
+                let valid = c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                assert!(valid && !c.is_empty(), "not a collation name: {c}");
+                format!("CREATE DATABASE [{name}] COLLATE {c}")
+            }
+            None => format!("CREATE DATABASE [{name}]"),
+        },
         Backend::Mysql => format!("CREATE DATABASE `{name}`"),
     }
 }

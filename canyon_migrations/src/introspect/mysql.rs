@@ -6,7 +6,7 @@ use super::{bind_list, bind_rows, key, schema_filter, version};
 use crate::dialect::DdlWriter;
 use crate::dialect::mysql::is_bit_value;
 use crate::model::{
-    CatalogSql, ColumnDefault, ColumnExtra, Ident, Length, NativeType, QualifiedName,
+    CatalogSql, ColumnDefault, ColumnExtra, Ident, Length, NameRules, NativeType, QualifiedName,
 };
 use canyon_core::query::querybuilder::syntax::dialect::MySql;
 use canyon_core::rows::CanyonRows;
@@ -16,7 +16,7 @@ use mysql_async::prelude::FromValue;
 pub(super) struct MysqlReader;
 
 const VERSION: &str = "SELECT VERSION(), DATABASE(), \
-    FIND_IN_SET('NO_BACKSLASH_ESCAPES', @@SESSION.sql_mode) > 0";
+    FIND_IN_SET('NO_BACKSLASH_ESCAPES', @@SESSION.sql_mode) > 0, @@lower_case_table_names";
 
 const COLUMNS: &str = "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, \
     c.COLUMN_TYPE, c.CHARACTER_MAXIMUM_LENGTH, c.DATETIME_PRECISION, c.IS_NULLABLE, c.EXTRA, \
@@ -94,12 +94,16 @@ pub(super) fn hidden_keys_query(w: &mut DdlWriter<MySql>, names: &[String]) {
 /// `db/name` split at the first `/`, the default schema as `None`. A database name with
 /// a `/` is split wrong (the name can't tell): only for the table that has the key, so
 /// the key shows under another name and still stops the plan.
-fn split_innodb(value: &str, default_schema: &str) -> Option<(Option<Ident>, Ident)> {
+fn split_innodb(
+    value: &str,
+    default_schema: &str,
+    names: NameRules,
+) -> Option<(Option<Ident>, Ident)> {
     let (db, name) = value.split_once('/')?;
     if db.is_empty() || name.is_empty() {
         return None;
     }
-    let schema = (db != default_schema).then(|| Ident::from_catalog(db));
+    let schema = (!names.same_table(db, default_schema)).then(|| Ident::from_catalog(db));
     Some((schema, Ident::from_catalog(name)))
 }
 
@@ -110,6 +114,9 @@ pub(super) struct HiddenLookup<'a> {
     pub(super) asked: &'a [(String, QualifiedName)],
     /// The `db/name` of every foreign key the catalog shows: not hidden.
     pub(super) seen: &'a [String],
+    /// How the server compares names: on `lower_case_table_names` 1 and 2 InnoDB keeps
+    /// them in lower case, while `asked` and `seen` have the entities' spelling.
+    pub(super) names: NameRules,
 }
 
 /// One key per `ID`, its columns in order, the ones the catalog shows left out. A key
@@ -151,17 +158,18 @@ fn group_hidden(rows: Vec<[String; 5]>, lookup: &HiddenLookup<'_>) -> Vec<Innodb
             }
             continue;
         }
-        let ref_table = (lookup.asked.iter()).find_map(|(n, t)| (*n == ref_name).then_some(t));
+        let same = |a: &str, b: &str| lookup.names.same_table(a, b);
+        let ref_table = (lookup.asked.iter()).find_map(|(n, t)| same(n, &ref_name).then_some(t));
         let parts = (
-            split_innodb(&fk_id, lookup.default_schema),
-            split_innodb(&for_name, lookup.default_schema),
+            split_innodb(&fk_id, lookup.default_schema, lookup.names),
+            split_innodb(&for_name, lookup.default_schema, lookup.names),
             ref_table,
         );
         let (Some((_, name)), Some((schema, table)), Some(ref_table)) = parts else {
             last = Some((fk_id, false));
             continue;
         };
-        if lookup.seen.contains(&fk_id) {
+        if lookup.seen.iter().any(|s| same(s, &fk_id)) {
             last = Some((fk_id, false));
             continue;
         }
@@ -318,6 +326,7 @@ impl Reader for MysqlReader {
             server,
             default_schema,
             no_backslash_escapes: required::<i64>(row, S, 2)? == 1,
+            names: NameRules::mysql(required::<i64>(row, S, 3)?),
         })
     }
 
@@ -658,6 +667,49 @@ mod tests {
     }
 
     #[test]
+    fn hidden_keys_match_names_that_only_differ_in_case_where_mysql_ignores_it() {
+        let row = |fk: &str, from: &str, to: &str| [fk, from, to, "team", "id"].map(str::to_owned);
+        // lower_case_table_names 1: InnoDB has every name in lower case
+        let rows = vec![
+            row("app/player_team_fkey", "app/player", "app/team"),
+            row("stats/seen_fkey", "stats/daily", "app/team"),
+        ];
+        let team = QualifiedName {
+            schema: None,
+            name: Ident::from_catalog("Team"),
+        };
+        let asked = [("app/team".to_owned(), team.clone())];
+        let seen = ["Stats/seen_fkey".to_owned()];
+        let lookup = |names| HiddenLookup {
+            default_schema: "app",
+            asked: &asked,
+            seen: &seen,
+            names,
+        };
+        let keys = group_hidden(rows.clone(), &lookup(NameRules::mysql(1)));
+        assert_eq!(
+            keys,
+            [InnodbForeignKey {
+                table: QualifiedName {
+                    schema: None,
+                    name: Ident::from_catalog("player"),
+                },
+                name: Ident::from_catalog("player_team_fkey"),
+                columns: vec![Ident::from_catalog("team")],
+                ref_table: team,
+                ref_columns: vec![Ident::from_catalog("id")],
+            }]
+        );
+        // Exact names (0): `seen_fkey` is another key, and both point at `team`, not `Team`
+        let asked_exact = [("app/Team".to_owned(), asked[0].1.clone())];
+        let exact = HiddenLookup {
+            asked: &asked_exact,
+            ..lookup(NameRules::mysql(0))
+        };
+        assert!(group_hidden(rows, &exact).is_empty());
+    }
+
+    #[test]
     fn hidden_keys_one_per_id_with_their_columns() {
         let row = |fk: &str, from: &str, to: &str, c: &str, r: &str| {
             [fk, from, to, c, r].map(str::to_owned)
@@ -692,6 +744,7 @@ mod tests {
             default_schema: "app",
             asked: &asked,
             seen: &seen,
+            names: NameRules::mysql(0),
         };
         let keys = group_hidden(rows, &lookup);
         let ids = |list: &[&str]| {

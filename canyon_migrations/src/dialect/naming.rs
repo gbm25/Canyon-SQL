@@ -388,7 +388,7 @@ pub(crate) fn key_names(t: &TableDef) -> impl Iterator<Item = Ident> + '_ {
 
 /// The same name on a server that ignores case (SQL Server and MySQL by default).
 pub(crate) fn same_ignoring_case(a: &Ident, b: &Ident) -> bool {
-    a.as_str().to_lowercase() == b.as_str().to_lowercase()
+    crate::model::same(crate::model::Case::Ignored, a.as_str(), b.as_str())
 }
 
 /// The suffix of the UNIQUE constraints Canyon names: no backend gives it by default.

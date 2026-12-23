@@ -6,7 +6,7 @@
 use super::{IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
 use super::{bind_list, key, schema_filter, version};
 use crate::dialect::DdlWriter;
-use crate::model::{CatalogSql, ColumnDefault, ColumnExtra, Length, NativeType};
+use crate::model::{CatalogSql, ColumnDefault, ColumnExtra, Length, NameRules, NativeType};
 use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
 use canyon_core::rows::CanyonRows;
 use tokio_postgres::Row;
@@ -134,6 +134,8 @@ impl Reader for PgReader {
             server,
             default_schema,
             no_backslash_escapes: false,
+            // Canyon quotes every name: always compared exactly
+            names: NameRules::default(),
         })
     }
 

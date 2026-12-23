@@ -12,9 +12,11 @@ pub(crate) mod version;
 use crate::dialect::{DdlDialect, DdlWriter};
 #[cfg(feature = "mysql")]
 use crate::error::{ServerCode, server_code};
+#[cfg(feature = "mysql")]
+use crate::model::{Case, fold};
 use crate::model::{
     ColumnDef, ColumnDefault, ColumnExtra, ForeignKey, ForeignKeyExtra, Generated, Ident, Logical,
-    NativeType, PrimaryKey, QualifiedName, SchemaModel, TableDef, UniqueKey,
+    NameRules, NativeType, PrimaryKey, QualifiedName, SchemaModel, TableDef, UniqueKey,
 };
 use crate::op::{Param, ServerVersion, Statement};
 use canyon_core::connection::contracts::DbConnection;
@@ -93,11 +95,18 @@ pub struct Catalog {
     pub existing_schemas: Vec<Ident>,
     /// MySQL's `NO_BACKSLASH_ESCAPES` sql_mode; always false on the other backends.
     pub no_backslash_escapes: bool,
+    /// How the server compares names. Where it ignores case, the run lines up the names
+    /// read here with the entities' spelling before it plans.
+    pub names: NameRules,
     /// Which of Canyon's own tables exist in the default schema, sorted. They are not in
     /// `model`.
     pub canyon_tables: Vec<String>,
     /// The tables of the asked schemas, plus the tables of any other schema with a
     /// foreign key into them: those come with that key and its columns only.
+    ///
+    /// Where `names` ignores case, the runner gives these names the entities' spelling
+    /// before it plans: compare them with names the server returns through `names`
+    /// (`NameRules::same_table` / `same_column`), never with `==`.
     pub model: SchemaModel,
 }
 
@@ -269,10 +278,17 @@ async fn hidden_mysql_keys(
 ) -> Result<Result<Vec<InnodbForeignKey>, Unreadable>, IntrospectError> {
     const STAGE: &str = "foreign keys in INNODB_FOREIGN";
     let default = catalog.default_schema.as_str();
+    // InnoDB keeps the names in lower case where the server ignores case for them: bind
+    // them that way, the model has the entities' spelling
     let asked: Vec<(String, QualifiedName)> = (tables.iter())
         .map(|t| {
             let schema = t.schema.as_ref().map_or(default, Ident::as_str);
-            (mysql::innodb_name(schema, t.name.as_str()), t.clone())
+            let name = mysql::innodb_name(schema, t.name.as_str());
+            let bound = match catalog.names.tables {
+                Case::Ignored => fold(&name),
+                Case::Exact => name,
+            };
+            (bound, t.clone())
         })
         .collect();
     if asked.is_empty() {
@@ -302,8 +318,29 @@ async fn hidden_mysql_keys(
         default_schema: default,
         asked: &asked,
         seen: &seen,
+        names: catalog.names,
     };
-    mysql::hidden_keys(&rows, &lookup).map(Ok)
+    let mut keys = mysql::hidden_keys(&rows, &lookup)?;
+    respell_ref_columns(&mut keys, &catalog.model, catalog.names);
+    Ok(Ok(keys))
+}
+
+/// The columns each key points at in the model's spelling: column names ignore case on
+/// MySQL, and the model may spell them otherwise than InnoDB stored them.
+#[cfg(feature = "mysql")]
+fn respell_ref_columns(keys: &mut [InnodbForeignKey], model: &SchemaModel, names: NameRules) {
+    for key in keys {
+        let Some(t) = model.table(&key.ref_table) else {
+            continue;
+        };
+        for c in &mut key.ref_columns {
+            if let Some(col) =
+                (t.columns.iter()).find(|col| names.same_column(col.name.as_str(), c.as_str()))
+            {
+                c.clone_from(&col.name);
+            }
+        }
+    }
 }
 
 /// Why `INNODB_FOREIGN` couldn't be read.
@@ -344,13 +381,14 @@ pub(crate) struct Session {
     pub(crate) server: ServerVersion,
     pub(crate) default_schema: String,
     pub(crate) no_backslash_escapes: bool,
+    pub(crate) names: NameRules,
 }
 
 /// One backend's catalog queries and how to read their rows.
 pub(crate) trait Reader {
     type Dialect: DdlDialect;
 
-    /// Version, default schema and the backend's flags, in one row.
+    /// Version, default schema, the backend's flags and how it compares names, in one row.
     const VERSION: &'static str;
     /// Head of the query for the asked schemas that exist, followed by the bound list.
     const SCHEMAS: &'static str;
@@ -471,6 +509,7 @@ async fn read<R: Reader>(
         default_schema: session.default_schema,
         existing_schemas,
         no_backslash_escapes: session.no_backslash_escapes,
+        names: session.names,
         canyon_tables,
         model,
     })

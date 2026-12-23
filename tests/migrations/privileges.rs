@@ -1031,6 +1031,55 @@ async fn mysql_hidden_keys_with_other_characters(datasource: &str) -> CanyonResu
 }
 on_backend!(mysql_hidden_keys_with_other_characters, mysql);
 
+// Names in capitals: entity `Team` with the key `Id`, a hidden key into it. With
+// lower_case_table_names 1 / 2 InnoDB keeps `team` while Canyon plans with `Team`, and the
+// key column the entity now spells `id` is `Id` in the database (column names ignore
+// case on every MySQL). The hidden key still stops a plan that breaks it
+#[cfg(feature = "mysql")]
+async fn mysql_hidden_keys_with_names_in_capitals(datasource: &str) -> CanyonResult<()> {
+    TestDb::with(datasource, "hidden_case", async |db| {
+        let s1 = db.schema("s1");
+        let main = db.name();
+        let team = |key: &str, ty: SqlType| {
+            TableDef::builder("Team", "Team")
+                .column(key, ty, false)
+                .primary_key(None)
+                .build()
+                .unwrap()
+        };
+        let d = decisions(true);
+        run_on(db.conn(), &[team("Id", SqlType::Int)], &d)
+            .await
+            .unwrap_or_else(|e| panic!("the first run failed: {e}"));
+        let t1 = format!(
+            "CREATE TABLE `{s1}`.t1 (id INT NOT NULL PRIMARY KEY, r INT NULL, \
+             CONSTRAINT k_team FOREIGN KEY (r) REFERENCES `{main}`.`Team` (`Id`))"
+        );
+        let create_schema = format!("CREATE DATABASE IF NOT EXISTS `{s1}`");
+        exec(db, &[&create_schema, &t1]).await?;
+        // Only the case changes: nothing to do, and the key isn't touched
+        let same = [team("id", SqlType::Int)];
+        // A wider key breaks it
+        let wider = [team("id", SqlType::BigInt)];
+        let want = [Conflict::HiddenForeignKey {
+            table: q("Team"),
+            columns: vec![id("id")],
+            name: id("k_team"),
+            referenced_by: q(&format!("{s1}.t1")),
+        }];
+        let with =
+            Grants::own_database_only(db).and(|u| format!("GRANT PROCESS ON *.* TO '{u}'@'%'"));
+        as_login(db, &with, async |conn| {
+            let planned = plan_on(conn, db, &same, &d).await?.map(|ops| shown(&ops));
+            assert_eq!(planned, Ok(Vec::new()), "a case-only change plans nothing");
+            refuses_on(conn, db, &wider, &d, &want).await
+        })
+        .await
+    })
+    .await
+}
+on_backend!(mysql_hidden_keys_with_names_in_capitals, mysql);
+
 // A login without PROCESS on a server that asks for it: a change that could break a key
 // into `t0` gets a warning that the hidden keys weren't checked; a change that can't
 // doesn't. On 8.0.16 any login reads `INNODB_FOREIGN`: the conflict instead

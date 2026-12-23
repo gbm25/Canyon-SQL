@@ -3,15 +3,20 @@
 use super::{IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
 use super::{bind_list, key, schema_filter, version};
 use crate::dialect::DdlWriter;
-use crate::model::{CatalogSql, ColumnDefault, ColumnExtra, Ident, Length, NativeType};
+use crate::model::{CatalogSql, ColumnDefault, ColumnExtra, Ident, Length, NameRules, NativeType};
 use canyon_core::query::querybuilder::syntax::dialect::MsSql;
 use canyon_core::rows::CanyonRows;
 use tiberius::Row;
 
 pub(super) struct MssqlReader;
 
-const VERSION: &str =
-    "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)) AS v, SCHEMA_NAME() AS s";
+const VERSION: &str = "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)) AS v, SCHEMA_NAME() AS s, \
+    CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128)) AS c, \
+    CAST(ISNULL((SELECT containment FROM sys.databases WHERE database_id = DB_ID()), 0) AS int) AS k";
+
+/// The collation a contained database compares names with, whatever its own collation:
+/// SQL Server fixes it for every contained database.
+const CONTAINED_CATALOG_COLLATION: &str = "Latin1_General_100_CI_AS_KS_WS_SC";
 
 const COLUMNS: &str = "SELECT SCHEMA_NAME(t.schema_id) AS schema_name, t.name AS table_name, \
     c.name AS column_name, ty.name AS type_name, CAST(c.max_length AS int) AS max_length, \
@@ -146,6 +151,10 @@ impl Reader for MssqlReader {
             server,
             default_schema: required(row, S, "s")?,
             no_backslash_escapes: false,
+            names: match int(row, S, "k")? {
+                0 => NameRules::mssql(&required(row, S, "c")?),
+                _ => NameRules::mssql(CONTAINED_CATALOG_COLLATION),
+            },
         })
     }
 
@@ -285,6 +294,16 @@ impl Reader for MssqlReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Case;
+
+    #[test]
+    fn a_contained_database_ignores_case() {
+        let rules = NameRules::mssql(CONTAINED_CATALOG_COLLATION);
+        assert_eq!(
+            (rules.tables, rules.columns),
+            (Case::Ignored, Case::Ignored)
+        );
+    }
 
     #[test]
     fn native_types_from_sys_columns() {

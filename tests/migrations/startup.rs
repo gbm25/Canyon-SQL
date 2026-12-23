@@ -307,11 +307,22 @@ fn a_broken_config_keeps_its_secrets() {
 }
 
 /// A number where `canyon.toml` wants a string password: exit code 1, never the value.
+/// The datasource uses a backend this build has: Canyon skips the auth of a backend left out
+/// without reading it, so its password would parse.
 #[test]
 fn a_numeric_password_is_not_printed() {
+    let backend = if cfg!(feature = "postgres") {
+        "postgresql"
+    } else if cfg!(feature = "mysql") {
+        "mysql"
+    } else {
+        "sqlserver"
+    };
     let dir = AppDir::new(
         &format!("canyon_startup_numeric_{}", std::process::id()),
-        "[canyon_sql]\n\n[[canyon_sql.datasources]]\nname = 'a'\n\n[canyon_sql.datasources.auth]\npostgresql = { basic = { username = 'u', password = 12345678 } }\n\n[canyon_sql.datasources.properties]\nhost = 'h'\ndb_name = 'd'\n",
+        &format!(
+            "[canyon_sql]\n\n[[canyon_sql.datasources]]\nname = 'a'\n\n[canyon_sql.datasources.auth]\n{backend} = {{ basic = {{ username = 'u', password = 12345678 }} }}\n\n[canyon_sql.datasources.properties]\nhost = 'h'\ndb_name = 'd'\n"
+        ),
     );
     let output = std::process::Command::new(APP)
         .current_dir(&dir.0)

@@ -61,7 +61,7 @@ pub(super) fn render_ops<D: DdlDialect>(
 mod tests {
     use super::*;
     use crate::dialect::fk_name;
-    use crate::model::{SchemaModel, TableDef};
+    use crate::model::{NameRules, SchemaModel, TableDef};
     use crate::op::{Op, ServerVersion};
     use crate::planning::{Risk, phase};
     use crate::test_support::{id, q};
@@ -86,6 +86,7 @@ mod tests {
             default_schema: "public".into(),
             existing_schemas: Vec::new(),
             no_backslash_escapes: false,
+            names: NameRules::default(),
             canyon_tables: Vec::new(),
             model,
         }

@@ -2029,7 +2029,8 @@ async fn schema_case(
 }
 
 async fn schema_exists(db: &TestDb, schema: &str) -> CanyonResult<bool> {
-    let from = format!("information_schema.schemata WHERE schema_name = '{schema}'");
+    // In capitals: a SQL Server database with an exact collation knows no other spelling
+    let from = format!("INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = '{schema}'");
     Ok(num(db, "COUNT(*)", &from).await? == 1)
 }
 

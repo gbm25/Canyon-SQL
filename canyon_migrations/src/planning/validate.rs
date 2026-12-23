@@ -4,7 +4,7 @@ use super::conflict::{Conflict, Limit, ModelIssue, ShownType};
 use crate::dialect::{DdlDialect, is_canyon_unique};
 use crate::dialect::{fk_name_of, uq_name_of};
 use crate::model::{
-    Backs, ColumnDef, Ident, Logical, QualifiedName, SchemaModel, TableDef, UniqueKey,
+    Backs, Case, ColumnDef, Ident, Logical, QualifiedName, SchemaModel, TableDef, UniqueKey, same,
     sql_type_words,
 };
 use canyon_core::types::SqlType;
@@ -18,6 +18,7 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
     let tables: Vec<&TableDef> = desired.tables.values().collect();
     let mut issues = case_collisions(&tables);
     for table in &tables {
+        column_case_collisions(table, &mut issues);
         nullable_keys(table, &mut issues);
         column_limits::<D>(table, &mut issues);
         foreign_key_targets::<D>(table, desired, actual, &mut issues);
@@ -28,12 +29,16 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
     issues.into_iter().map(Conflict::InvalidModel).collect()
 }
 
+fn only_case_differs(a: &str, b: &str) -> bool {
+    same(Case::Ignored, a, b)
+}
+
 /// Two tables whose `schema.table` differ only in case.
 fn case_collisions(tables: &[&TableDef]) -> Vec<ModelIssue> {
     let mut issues = Vec::new();
     for (i, a) in tables.iter().enumerate() {
         for b in &tables[i + 1..] {
-            if a.name.to_string().eq_ignore_ascii_case(&b.name.to_string()) {
+            if only_case_differs(&a.name.to_string(), &b.name.to_string()) {
                 issues.push(ModelIssue::CaseCollision {
                     first: a.name.clone(),
                     second: b.name.clone(),
@@ -42,6 +47,22 @@ fn case_collisions(tables: &[&TableDef]) -> Vec<ModelIssue> {
         }
     }
     issues
+}
+
+/// Two columns of `table` whose names differ only in case: one column on MySQL, and on
+/// SQL Server with the usual collations.
+fn column_case_collisions(table: &TableDef, issues: &mut Vec<ModelIssue>) {
+    for (i, a) in table.columns.iter().enumerate() {
+        for b in &table.columns[i + 1..] {
+            if only_case_differs(a.name.as_str(), b.name.as_str()) {
+                issues.push(ModelIssue::ColumnCaseCollision {
+                    table: table.name.clone(),
+                    first: a.name.clone(),
+                    second: b.name.clone(),
+                });
+            }
+        }
+    }
 }
 
 /// Nullable primary key columns. PostgreSQL and MySQL make a key column NOT NULL on their
@@ -476,6 +497,26 @@ mod tests {
             issues::<PgDialect>(&m)[..],
             [Conflict::InvalidModel(ModelIssue::CaseCollision { .. })]
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn column_case_collision() {
+        let m = models(vec![
+            TableDef::builder("Player", "player")
+                .column("name", SqlType::Int, true)
+                .column("Name", SqlType::Int, true)
+                .build()
+                .unwrap(),
+        ]);
+        assert_eq!(
+            issues::<PgDialect>(&m),
+            [Conflict::InvalidModel(ModelIssue::ColumnCaseCollision {
+                table: QualifiedName::parse("player").unwrap(),
+                first: Ident::new("name").unwrap(),
+                second: Ident::new("Name").unwrap(),
+            })]
+        );
     }
 
     #[cfg(feature = "postgres")]

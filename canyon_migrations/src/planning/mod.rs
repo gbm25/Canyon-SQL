@@ -4,6 +4,7 @@ pub(crate) mod conflict;
 pub(crate) mod decisions;
 pub(crate) mod diff;
 pub(crate) mod hidden;
+pub(crate) mod names;
 pub(crate) mod plan;
 pub(crate) mod rename;
 pub(crate) mod simulate;
@@ -156,7 +157,10 @@ fn local(n: &QualifiedName, default_schema: &str) -> QualifiedName {
 /// The default schema becomes `None`, in table names and foreign key targets: a table
 /// in it reads the same with or without the schema.
 /// `public.player` and `player` both declared are the same table twice.
-fn normalise(model: &SchemaModel, default_schema: &str) -> Result<SchemaModel, ModelError> {
+pub(crate) fn normalise(
+    model: &SchemaModel,
+    default_schema: &str,
+) -> Result<SchemaModel, ModelError> {
     let tables = model.tables.values().cloned().map(|mut t| {
         t.name = local(&t.name, default_schema);
         for fk in &mut t.foreign_keys {
