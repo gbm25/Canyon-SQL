@@ -1,6 +1,8 @@
 //! Properties over the whole planner: random models, a database that drifted from them
 //! in random ways, and the plan has to bring it back.
 
+use super::plan::Plan;
+use super::simulate::{apply_in_memory_for, satisfies};
 use super::*;
 use crate::dialect::uq_name_of;
 use crate::dialect::{DdlDialect, is_canyon_unique};

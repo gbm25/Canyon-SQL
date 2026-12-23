@@ -53,7 +53,6 @@ pub(crate) async fn apply(db: &TestDb, op: &Op) -> CanyonResult<()> {
 
 pub(crate) fn ctx(catalog: &Catalog) -> Ctx<'_> {
     Ctx {
-        server: catalog.server,
         default_schema: &catalog.default_schema,
         no_backslash_escapes: catalog.no_backslash_escapes,
         actual: &catalog.model,

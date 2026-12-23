@@ -50,11 +50,11 @@ pub enum Limit {
 pub struct ShownType {
     /// The type as Canyon writes it for this backend (`integer`, `nvarchar(50)`,
     /// `tinyint(1)`), or as the database reports a type Canyon doesn't map.
-    pub sql: String,
+    pub(crate) sql: String,
     /// Canyon's type; `None` for a type Canyon doesn't map.
-    pub ty: Option<SqlType>,
+    pub(crate) ty: Option<SqlType>,
     /// The column accepts NULL: the field is an `Option`.
-    pub nullable: bool,
+    pub(crate) nullable: bool,
 }
 
 impl ShownType {
@@ -781,9 +781,9 @@ pub(crate) fn push_new(out: &mut Vec<Conflict>, more: impl IntoIterator<Item = C
 }
 
 /// The text `run()` fails with and startup prints.
-pub struct ConflictReport<'a> {
-    pub datasource: &'a str,
-    pub conflicts: &'a [Conflict],
+pub(crate) struct ConflictReport<'a> {
+    pub(crate) datasource: &'a str,
+    pub(crate) conflicts: &'a [Conflict],
 }
 
 impl fmt::Display for ConflictReport<'_> {

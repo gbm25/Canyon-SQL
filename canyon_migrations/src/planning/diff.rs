@@ -17,7 +17,7 @@ use canyon_core::types::SqlType;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Risk {
+pub(crate) enum Risk {
     Safe,
     Checked,
     Destructive,
@@ -89,7 +89,7 @@ pub enum Precheck {
     },
     /// Rows the new key would leave pointing nowhere once the plan fills some of its
     /// columns: rows of `table` with no row of `target` holding, in each target column,
-    /// the value the row gets (see [`KeyValue`]). Rows with NULL in a plain `Column`
+    /// the value the row gets (see `KeyValue`). Rows with NULL in a plain `Column`
     /// don't count.
     FilledOrphans {
         table: QualifiedName,
@@ -108,7 +108,7 @@ pub enum Precheck {
 
 impl Precheck {
     /// The database answers with names (`NameTaken`, `MaskedColumns`), not a number.
-    pub fn finds_names(&self) -> bool {
+    pub(crate) fn finds_names(&self) -> bool {
         matches!(self, Self::NameTaken { .. } | Self::MaskedColumns(_))
     }
 }
@@ -124,24 +124,16 @@ pub enum KeyNames {
 
 impl KeyNames {
     /// The name tried first: the key's own, or Canyon's first.
-    pub fn first(&self) -> Ident {
+    pub(crate) fn first(&self) -> Ident {
         match self {
             Self::Own(name) => name.clone(),
             Self::Canyon(series) => series.first(),
         }
     }
 
-    /// The `n`th name tried (1 = the first), `None` past the last one.
-    pub fn nth(&self, n: u32) -> Option<Ident> {
-        match self {
-            Self::Own(name) => (n == 1).then(|| name.clone()),
-            Self::Canyon(series) => series.nth(n),
-        }
-    }
-
     /// The names the query asks for as they are: every one but the numbered names
     /// [`Self::like_pattern`] finds.
-    pub fn exact(&self) -> Vec<Ident> {
+    pub(crate) fn exact(&self) -> Vec<Ident> {
         match self {
             Self::Own(name) => vec![name.clone()],
             Self::Canyon(series) if series.like_pattern().is_some() => vec![series.first()],
@@ -151,7 +143,7 @@ impl KeyNames {
 
     /// A `LIKE` pattern (escape `!`) for the numbered names, when they aren't cut with a
     /// hash.
-    pub fn like_pattern(&self) -> Option<String> {
+    pub(crate) fn like_pattern(&self) -> Option<String> {
         match self {
             Self::Own(_) => None,
             Self::Canyon(series) => series.like_pattern(),
@@ -171,10 +163,10 @@ pub enum KeyValue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Change {
-    pub op: Op,
-    pub risk: Risk,
-    pub prechecks: Vec<Precheck>,
+pub(crate) struct Change {
+    pub(crate) op: Op,
+    pub(crate) risk: Risk,
+    pub(crate) prechecks: Vec<Precheck>,
 }
 
 impl Change {
@@ -204,30 +196,30 @@ impl Change {
 }
 
 #[derive(Debug, Default)]
-pub struct DiffOutput {
+pub(crate) struct DiffOutput {
     /// `MoveTable` and `RenameTable` changes come in the order they must run (one that
     /// frees a name goes before the one that takes it): the planner keeps that order.
-    pub changes: Vec<Change>,
-    pub infos: Vec<Info>,
-    pub warnings: Vec<Warning>,
+    pub(crate) changes: Vec<Change>,
+    pub(crate) infos: Vec<Info>,
+    pub(crate) warnings: Vec<Warning>,
     /// `actual` with the moves and renames applied.
-    pub after_renames: SchemaModel,
+    pub(crate) after_renames: SchemaModel,
     /// The database as it was introspected.
-    pub actual: SchemaModel,
+    pub(crate) actual: SchemaModel,
     /// Name after the moves and renames to name in the database, for every table
     /// moved or renamed.
-    pub old_names: BTreeMap<QualifiedName, QualifiedName>,
+    pub(crate) old_names: BTreeMap<QualifiedName, QualifiedName>,
     /// `actual` with the moves and renames applied, and, unlike `after_renames`, the keys
     /// renamed with their table and columns, by the strictest rule (`Follow::STRICTEST`)
     /// whatever the backend. Right for the UNIQUEs, the only names the diff reads from it;
     /// `finalize` redoes it with the backend's rule and the names the database has.
-    pub renamed: SchemaModel,
+    pub(crate) renamed: SchemaModel,
     /// Renames the diff can't apply (`RenameCycle`, `RenameTargetTaken`,
     /// `ColumnRenameTargetTaken`). Like any conflict, they stop the plan.
-    pub conflicts: Vec<Conflict>,
+    pub(crate) conflicts: Vec<Conflict>,
     /// The desired tables: their foreign keys are validated against the model, so the
     /// planner leaves their problems to validation.
-    pub managed: BTreeSet<QualifiedName>,
+    pub(crate) managed: BTreeSet<QualifiedName>,
 }
 
 /// The changes that bring `actual` to `desired`, once the moves and renames are applied.
@@ -235,7 +227,7 @@ pub struct DiffOutput {
 /// Ops after phase 2 (moves and renames, see `phase`) use the names after them. `DropForeignKey`
 /// (phase 1) and every precheck run on the database as it is, so they use the names it
 /// has now.
-pub fn diff(
+pub(crate) fn diff(
     desired: &SchemaModel,
     actual: &SchemaModel,
     previous: &Previous,

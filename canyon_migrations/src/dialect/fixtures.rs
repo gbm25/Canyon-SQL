@@ -2,17 +2,17 @@
 
 use super::DdlDialect;
 use crate::model::*;
-use crate::op::{Ctx, Op, Param, ServerVersion};
+use crate::op::{Ctx, Op, Param};
 use canyon_core::types::SqlType;
 
-pub fn q(s: &str) -> QualifiedName {
+pub(crate) fn q(s: &str) -> QualifiedName {
     QualifiedName::parse(s).unwrap()
 }
-pub fn id(s: &str) -> Ident {
+pub(crate) fn id(s: &str) -> Ident {
     Ident::new(s).unwrap()
 }
 
-pub fn player() -> TableDef {
+pub(crate) fn player() -> TableDef {
     TableDef::builder("Player", "player")
         .column("id", SqlType::Int, false)
         .primary_key(Some(Generated::Identity))
@@ -25,7 +25,11 @@ pub fn player() -> TableDef {
 }
 
 /// `player` as a catalog would report it: real constraint names, native types, one default.
-pub fn actual_player(raw_int: &str, raw_text: &str, default: Option<ColumnDefault>) -> TableDef {
+pub(crate) fn actual_player(
+    raw_int: &str,
+    raw_text: &str,
+    default: Option<ColumnDefault>,
+) -> TableDef {
     let mut t = player();
     t.primary_key.as_mut().unwrap().name = Some(Ident::from_catalog("player_pkey"));
     t.foreign_keys[0].name = Some(Ident::from_catalog("player_league_fkey"));
@@ -41,13 +45,8 @@ pub fn actual_player(raw_int: &str, raw_text: &str, default: Option<ColumnDefaul
     t
 }
 
-pub fn ctx<'a>(actual: &'a SchemaModel, default_schema: &'a str) -> Ctx<'a> {
+pub(crate) fn ctx<'a>(actual: &'a SchemaModel, default_schema: &'a str) -> Ctx<'a> {
     Ctx {
-        server: ServerVersion {
-            major: 99,
-            minor: 0,
-            patch: 0,
-        },
         default_schema,
         no_backslash_escapes: false,
         actual,
@@ -55,7 +54,7 @@ pub fn ctx<'a>(actual: &'a SchemaModel, default_schema: &'a str) -> Ctx<'a> {
 }
 
 /// The statements of `op` as snapshot text, or the error.
-pub fn render<D: DdlDialect>(op: &Op, actual: &SchemaModel, default_schema: &str) -> String {
+pub(crate) fn render<D: DdlDialect>(op: &Op, actual: &SchemaModel, default_schema: &str) -> String {
     match D::lower(op, &ctx(actual, default_schema)) {
         Ok(statements) => statements
             .iter()
@@ -71,14 +70,14 @@ pub fn render<D: DdlDialect>(op: &Op, actual: &SchemaModel, default_schema: &str
     }
 }
 
-pub fn expr(sql: &str) -> ColumnDefault {
+pub(crate) fn expr(sql: &str) -> ColumnDefault {
     ColumnDefault::Expr {
         constraint: None,
         sql: CatalogSql::new(sql),
     }
 }
 
-pub fn named(default: ColumnDefault, constraint: &str) -> ColumnDefault {
+pub(crate) fn named(default: ColumnDefault, constraint: &str) -> ColumnDefault {
     let name = Some(Ident::from_catalog(constraint));
     match default {
         ColumnDefault::Expr { sql, .. } => ColumnDefault::Expr {
@@ -92,14 +91,14 @@ pub fn named(default: ColumnDefault, constraint: &str) -> ColumnDefault {
     }
 }
 
-pub fn literal(value: &str) -> ColumnDefault {
+pub(crate) fn literal(value: &str) -> ColumnDefault {
     ColumnDefault::Literal {
         constraint: None,
         value: value.into(),
     }
 }
 
-pub fn all_ops() -> Vec<(&'static str, Op)> {
+pub(crate) fn all_ops() -> Vec<(&'static str, Op)> {
     let t = q("player");
     let age = ColumnDef {
         name: id("age"),
@@ -133,7 +132,6 @@ pub fn all_ops() -> Vec<(&'static str, Op)> {
                 names_taken: Vec::new(),
             },
         ),
-        ("drop_table", Op::DropTable(t.clone())),
         (
             "add_column",
             Op::AddColumn {
@@ -270,7 +268,7 @@ pub fn all_ops() -> Vec<(&'static str, Op)> {
 }
 
 /// A UNIQUE on `columns`, named `name` (as a catalog reports it) or by the dialect.
-pub fn unique(name: Option<&str>, columns: &[&str]) -> UniqueKey {
+pub(crate) fn unique(name: Option<&str>, columns: &[&str]) -> UniqueKey {
     UniqueKey {
         name: name.map(Ident::from_catalog),
         columns: columns.iter().map(|c| id(c)).collect(),
@@ -287,7 +285,7 @@ fn with_uniques(mut t: TableDef) -> TableDef {
 }
 
 /// The rebuild SQL Server uses for identity changes: `from` without identity → `player`.
-pub fn rebuild_op_from(mut from: TableDef) -> Op {
+pub(crate) fn rebuild_op_from(mut from: TableDef) -> Op {
     from.primary_key.as_mut().unwrap().generated = None;
     let to = player();
     let column_map = to
@@ -302,14 +300,14 @@ pub fn rebuild_op_from(mut from: TableDef) -> Op {
     }
 }
 
-pub fn rebuild_op() -> Op {
+pub(crate) fn rebuild_op() -> Op {
     rebuild_op_from(player())
 }
 
 /// The cases the happy-path fixtures miss: defaults where they get in the way, names
 /// that need quoting, schemas. Each dialect snapshots all of them.
 /// `collation` is a text collation as the dialect's catalog reports it.
-pub fn edge_cases(
+pub(crate) fn edge_cases(
     raw_int: &str,
     raw_text: &str,
     collation: &str,
@@ -639,7 +637,7 @@ fn desired(name: &str, ty: SqlType) -> ColumnDef {
 }
 
 /// One of each precheck, on `player`.
-pub fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Precheck)> {
+pub(crate) fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Precheck)> {
     use crate::dialect::{fk_names, uq_names};
     use crate::planning::diff::Precheck::*;
     use crate::planning::diff::{KeyNames, KeyValue};
@@ -765,7 +763,7 @@ pub fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Precheck)> {
     ]
 }
 
-pub fn show(s: &crate::op::Statement) -> String {
+pub(crate) fn show(s: &crate::op::Statement) -> String {
     format!(
         "{}\n  params: {:?}\n  transactional: {}",
         s.sql, s.params, s.transactional

@@ -4,7 +4,7 @@ use crate::op::ServerVersion;
 
 /// `server_version_num`: `major * 10000 + minor` since PostgreSQL 10.
 #[cfg(feature = "postgres")]
-pub fn parse_pg(version_num: &str) -> Option<ServerVersion> {
+pub(crate) fn parse_pg(version_num: &str) -> Option<ServerVersion> {
     let n: u32 = version_num.trim().parse().ok()?;
     Some(ServerVersion {
         major: u16::try_from(n / 10_000).ok()?,
@@ -15,13 +15,13 @@ pub fn parse_pg(version_num: &str) -> Option<ServerVersion> {
 
 /// `SERVERPROPERTY('ProductVersion')`: `major.minor.build.revision`.
 #[cfg(feature = "mssql")]
-pub fn parse_mssql(product_version: &str) -> Option<ServerVersion> {
+pub(crate) fn parse_mssql(product_version: &str) -> Option<ServerVersion> {
     leading_numbers(product_version)
 }
 
 /// `SELECT VERSION()`: `8.0.16`, `8.4.3-commercial`, `26.7.0`…
 #[cfg(feature = "mysql")]
-pub fn parse_mysql(version: &str) -> Option<ServerVersion> {
+pub(crate) fn parse_mysql(version: &str) -> Option<ServerVersion> {
     leading_numbers(version)
 }
 

@@ -241,11 +241,6 @@ impl DdlDialect for MsSql {
                 }
                 Ok(out)
             }
-            Op::DropTable(table) => {
-                let mut w = W::new();
-                w.raw("DROP TABLE ").qualified(table);
-                one(w)
-            }
             Op::AddColumn { table, column } => {
                 let mut w = W::new();
                 w.raw("ALTER TABLE ").qualified(table).raw(" ADD ");

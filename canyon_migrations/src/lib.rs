@@ -7,6 +7,9 @@
 //!
 //! The modules of this crate are hidden, they have no stable API.
 
+// Only what the facade, the generated code and tests/ reach is `pub`; the lint flags the rest
+#![warn(unreachable_pub)]
+
 // No public API promise yet: everything is hidden until the API settles
 /// Plan and apply the migrations over every datasource with migrations enabled.
 #[doc(hidden)]

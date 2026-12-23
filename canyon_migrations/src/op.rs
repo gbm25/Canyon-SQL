@@ -24,7 +24,6 @@ pub enum Op {
         /// skips them for the next free number. Filled by the planner.
         names_taken: Vec<Ident>,
     },
-    DropTable(QualifiedName),
     AddColumn {
         table: QualifiedName,
         column: ColumnDef,
@@ -110,12 +109,11 @@ pub enum Op {
 }
 
 impl Op {
-    pub fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::CreateSchema { .. } => "CreateSchema",
             Self::CreateTable(_) => "CreateTable",
             Self::RenameTable { .. } => "RenameTable",
-            Self::DropTable(_) => "DropTable",
             Self::AddColumn { .. } => "AddColumn",
             Self::RenameColumn { .. } => "RenameColumn",
             Self::DropColumn { .. } => "DropColumn",
@@ -138,12 +136,11 @@ impl Op {
 
     /// The table the op changes (for renames and moves, the old name). `None` for
     /// schema ops.
-    pub fn table(&self) -> Option<&QualifiedName> {
+    pub(crate) fn table(&self) -> Option<&QualifiedName> {
         Some(match self {
             Self::CreateSchema { .. } => return None,
             Self::CreateTable(t) => &t.name,
             Self::RenameTable { from, .. } | Self::MoveTable { from, .. } => from,
-            Self::DropTable(t) => t,
             Self::RebuildTable { from, .. } => &from.name,
             Self::AddColumn { table, .. }
             | Self::RenameColumn { table, .. }
@@ -164,7 +161,7 @@ impl Op {
     }
 
     /// What a confirmation of this op names (`Decisions::confirmed`).
-    pub fn confirm_key(&self) -> ConfirmKey {
+    pub(crate) fn confirm_key(&self) -> ConfirmKey {
         let name = match self {
             Self::CreateSchema { schema } => Some(schema),
             Self::RenameTable { to, .. } => Some(to),
@@ -181,7 +178,6 @@ impl Op {
             }
             Self::DropForeignKey { name, .. } | Self::DropUnique { name, .. } => Some(name),
             Self::CreateTable(_)
-            | Self::DropTable(_)
             | Self::AddPrimaryKey { .. }
             | Self::DropPrimaryKey { .. }
             | Self::AddForeignKey { .. }
@@ -196,12 +192,11 @@ impl Op {
     }
 
     /// One line for messages and history rows.
-    pub fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match self {
             Self::CreateSchema { schema } => format!("create schema {schema}"),
             Self::CreateTable(t) => format!("create table {}", t.name),
             Self::RenameTable { from, to, .. } => format!("rename table {from} to {to}"),
-            Self::DropTable(t) => format!("drop table {t}"),
             Self::AddColumn { table, column } => format!(
                 "add column {table}.{} ({})",
                 column.name,
@@ -297,7 +292,6 @@ impl Op {
             } => Some(NameChange::Column { table, from, to }),
             Self::CreateSchema { .. }
             | Self::CreateTable(_)
-            | Self::DropTable(_)
             | Self::AddColumn { .. }
             | Self::DropColumn { .. }
             | Self::AlterColumnType { .. }
@@ -337,7 +331,7 @@ pub struct ConfirmKey {
 impl ConfirmKey {
     /// The confirmation of a rebuild of `table` (`Op::RebuildTable`), asked before the
     /// planner turns the ops that need it into one.
-    pub fn rebuild(table: &QualifiedName) -> Self {
+    pub(crate) fn rebuild(table: &QualifiedName) -> Self {
         Self {
             kind: "RebuildTable",
             table: Some(table.clone()),
@@ -395,7 +389,7 @@ pub struct Statement {
 
 impl Statement {
     /// The parameters, as the connection takes them.
-    pub fn query_params(&self) -> Vec<&dyn QueryParameter> {
+    pub(crate) fn query_params(&self) -> Vec<&dyn QueryParameter> {
         self.params.iter().map(Param::as_query_param).collect()
     }
 }
@@ -410,7 +404,6 @@ pub struct ServerVersion {
 /// What a dialect may look at while lowering an op.
 #[derive(Debug, Clone, Copy)]
 pub struct Ctx<'a> {
-    pub server: ServerVersion,
     /// The connection's default schema (MySQL: its database), for ops on unqualified names.
     pub default_schema: &'a str,
     /// MySQL's `NO_BACKSLASH_ESCAPES` sql_mode, as introspection read it: a comment is
@@ -420,15 +413,18 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    pub fn actual_table(&self, table: &QualifiedName) -> Option<&TableDef> {
+    pub(crate) fn actual_table(&self, table: &QualifiedName) -> Option<&TableDef> {
         self.actual.table(table)
     }
 
-    pub fn actual_column(&self, table: &QualifiedName, column: &Ident) -> Option<&ColumnDef> {
-        self.actual_table(table)?
-            .columns
-            .iter()
-            .find(|c| &c.name == column)
+    /// The column as the database has it, with its table.
+    pub(crate) fn actual_column(
+        &self,
+        table: &QualifiedName,
+        column: &Ident,
+    ) -> Option<(&TableDef, &ColumnDef)> {
+        let t = self.actual_table(table)?;
+        Some((t, t.columns.iter().find(|c| &c.name == column)?))
     }
 }
 
@@ -454,7 +450,6 @@ mod tests {
         };
         assert_eq!(renamed.name_change(), Some(to("s1.players")));
         assert_eq!(moved.name_change(), Some(to("player")));
-        assert_eq!(Op::DropTable(t.clone()).name_change(), None);
     }
 
     #[test]
@@ -496,7 +491,6 @@ mod tests {
             .describe(),
             "drop column player.age"
         );
-        assert_eq!(Op::DropTable(t.clone()).describe(), "drop table player");
         assert_eq!(
             Op::FillColumn {
                 table: t.clone(),

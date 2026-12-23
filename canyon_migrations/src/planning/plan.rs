@@ -21,9 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// estimated rows for `RowEstimate`; names for the ones that find names
 /// ([`Precheck::finds_names`]).
 #[derive(Debug, Clone, Default)]
-pub struct PrecheckResults {
-    pub counts: BTreeMap<Precheck, u64>,
-    pub names: BTreeMap<Precheck, Vec<String>>,
+pub(crate) struct PrecheckResults {
+    pub(crate) counts: BTreeMap<Precheck, u64>,
+    pub(crate) names: BTreeMap<Precheck, Vec<String>>,
 }
 
 impl From<BTreeMap<Precheck, u64>> for PrecheckResults {
@@ -36,17 +36,17 @@ impl From<BTreeMap<Precheck, u64>> for PrecheckResults {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlannedOp {
-    pub phase: u8,
-    pub op: Op,
-    pub risk: Risk,
+pub(crate) struct PlannedOp {
+    pub(crate) phase: u8,
+    pub(crate) op: Op,
+    pub(crate) risk: Risk,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct Plan {
-    pub ops: Vec<PlannedOp>,
-    pub infos: Vec<Info>,
-    pub warnings: Vec<Warning>,
+pub(crate) struct Plan {
+    pub(crate) ops: Vec<PlannedOp>,
+    pub(crate) infos: Vec<Info>,
+    pub(crate) warnings: Vec<Warning>,
 }
 
 impl PrecheckResults {
@@ -77,7 +77,7 @@ impl PrecheckResults {
 /// 9. add identities, rebuild tables (SQL Server)
 /// 10. drop columns and tables
 /// 11. add foreign keys
-pub fn phase(op: &Op) -> u8 {
+pub(crate) fn phase(op: &Op) -> u8 {
     match op {
         Op::CreateSchema { .. } => 0,
         Op::DropForeignKey { .. } => 1,
@@ -89,7 +89,7 @@ pub fn phase(op: &Op) -> u8 {
         Op::AlterColumnType { .. } | Op::SetNotNull { .. } | Op::DropNotNull { .. } => 7,
         Op::AddPrimaryKey { .. } | Op::AddUnique { .. } => 8,
         Op::AddIdentity { .. } | Op::RebuildTable { .. } => 9,
-        Op::DropColumn { .. } | Op::DropTable(_) => 10,
+        Op::DropColumn { .. } => 10,
         Op::AddForeignKey { .. } => 11,
     }
 }
@@ -113,7 +113,7 @@ type Ops = Vec<(Op, Risk)>;
 
 /// Turns the diff's changes into an ordered plan, or returns every conflict: `conflicts`
 /// (from validation and renames), the diff's own, then the planner's. Never a partial plan.
-pub fn finalize<D: DdlDialect>(
+pub(crate) fn finalize<D: DdlDialect>(
     diff: DiffOutput,
     results: &PrecheckResults,
     decisions: &Decisions,
@@ -2288,7 +2288,7 @@ mod tests {
         )
         .unwrap_or_else(|c| panic!("{c:?}"));
         let ops: Vec<Op> = plan.ops.iter().map(|p| p.op.clone()).collect();
-        let result = crate::planning::apply_in_memory(&have, &ops).unwrap();
+        let result = crate::planning::simulate::apply_in_memory(&have, &ops).unwrap();
         let mut names: Vec<String> = (result.table(&q("t")).unwrap().unique_keys.iter())
             .map(|u| {
                 crate::dialect::uq_name(&q("t"), &u.columns).to_string()
@@ -3169,7 +3169,6 @@ mod tests {
                 },
                 10,
             ),
-            (Op::DropTable(t.clone()), 10),
             (Op::AddForeignKey { table: t, key: fk }, 11),
         ];
         for (op, want) in cases {

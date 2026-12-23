@@ -5,9 +5,10 @@ use crate::dialect::DdlDialect;
 use crate::dialect::{Follow, FollowedKey, KeyKind, followed_with, pk_name_after, restated};
 use crate::dialect::{fk_name_of, uq_name_of};
 use crate::model::{
-    Backs, Compat, ForeignKey, Generated, Ident, Logical, QualifiedName, SchemaModel, TableDef,
-    compat, same_columns,
+    Backs, ForeignKey, Generated, Ident, Logical, QualifiedName, SchemaModel, TableDef,
 };
+#[cfg(test)]
+use crate::model::{Compat, compat, same_columns};
 use crate::op::Op;
 
 /// What a backend does that the simulation follows: what a table or column rename does
@@ -15,23 +16,23 @@ use crate::op::Op;
 /// key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Rules {
-    pub follow: Follow,
+    pub(crate) follow: Follow,
     /// The keys a new foreign key can be added on.
-    pub adds: Backs,
+    pub(crate) adds: Backs,
     /// The keys a foreign key may be using: no database drops one while it does.
-    pub drops: Backs,
+    pub(crate) drops: Backs,
 }
 
 impl Rules {
     /// PostgreSQL's and SQL Server's, with names per schema (the stricter scope).
-    pub const STRICTEST: Self = Self {
+    pub(crate) const STRICTEST: Self = Self {
         follow: Follow::STRICTEST,
         adds: Backs::Exact,
         drops: Backs::Exact,
     };
 
     /// The rules of the dialect `D`.
-    pub fn of<D: DdlDialect>() -> Self {
+    pub(crate) fn of<D: DdlDialect>() -> Self {
         Self {
             follow: Follow::of::<D>(),
             adds: Backs::adding::<D>(),
@@ -41,7 +42,7 @@ impl Rules {
 
     /// The rules of `D` for ops that already ran: the database took every add, so one on
     /// the left part of a key (MySQL 8.0) counts.
-    pub fn ran<D: DdlDialect>() -> Self {
+    pub(crate) fn ran<D: DdlDialect>() -> Self {
         let rules = Self::of::<D>();
         Self {
             adds: rules.drops,
@@ -50,27 +51,27 @@ impl Rules {
     }
 }
 
-/// Applies `ops` in order, the way PostgreSQL and SQL Server would (foreign keys follow
-/// renames; their names per schema, the stricter of the two). `Err` names the op that
-/// failed.
-pub fn apply_in_memory<'a>(
+/// [`apply_in_memory_with`] the way PostgreSQL and SQL Server would (foreign keys follow
+/// renames; their names per schema, the stricter of the two).
+#[cfg(test)]
+pub(crate) fn apply_in_memory<'a>(
     model: &SchemaModel,
     ops: impl IntoIterator<Item = &'a Op>,
 ) -> Result<SchemaModel, String> {
     apply_in_memory_with(model, ops, Rules::STRICTEST)
 }
 
-/// [`apply_in_memory`] the way `D` does it.
-pub fn apply_in_memory_for<'a, D: DdlDialect>(
+/// [`apply_in_memory_with`] with `D`'s rules.
+pub(crate) fn apply_in_memory_for<'a, D: DdlDialect>(
     model: &SchemaModel,
     ops: impl IntoIterator<Item = &'a Op>,
 ) -> Result<SchemaModel, String> {
     apply_in_memory_with(model, ops, Rules::of::<D>())
 }
 
-/// [`apply_in_memory`] with the backend's rules spelled out (MySQL can't rename a foreign
-/// key: the plan drops the ones it renames before the renames, and any other keeps its
-/// name).
+/// Applies `ops` in order with the backend's `rules` (MySQL can't rename a foreign key:
+/// the plan drops the ones it renames before the renames, and any other keeps its name).
+/// `Err` names the op that failed.
 pub(crate) fn apply_in_memory_with<'a>(
     model: &SchemaModel,
     ops: impl IntoIterator<Item = &'a Op>,
@@ -164,9 +165,6 @@ fn apply_one(m: &mut SchemaModel, op: &Op, rules: Rules) -> Result<(), String> {
             t.name = new.clone();
             m.tables.insert(new.clone(), t);
             retarget_references(m, from, &new);
-        }
-        Op::DropTable(name) => {
-            m.tables.remove(name).ok_or("no such table")?;
         }
         Op::RebuildTable { from, to, .. } => {
             if m.tables.remove(&from.name).is_none() {
@@ -304,7 +302,6 @@ fn apply_to_table(t: &mut TableDef, op: &Op) -> Result<(), String> {
         | Op::CreateTable(_)
         | Op::RenameTable { .. }
         | Op::MoveTable { .. }
-        | Op::DropTable(_)
         | Op::RebuildTable { .. }
         | Op::RenameColumn { .. } => return Err(format!("{} isn't a column op", op.kind())),
     }
@@ -314,7 +311,8 @@ fn apply_to_table(t: &mut TableDef, op: &Op) -> Result<(), String> {
 /// `result` meets `desired`: same tables (desired in result), same column names, types
 /// compatible (not `Incompatible`), same nullability, same PK columns and identity, same
 /// FKs by structure, every desired UNIQUE by columns (others may stay: hand-made ones).
-pub fn satisfies(result: &SchemaModel, desired: &SchemaModel) -> Result<(), String> {
+#[cfg(test)]
+pub(crate) fn satisfies(result: &SchemaModel, desired: &SchemaModel) -> Result<(), String> {
     for want in desired.tables.values() {
         let t = &want.name;
         let have = result.table(t).ok_or_else(|| format!("{t}: missing"))?;
@@ -742,13 +740,6 @@ mod tests {
     }
 
     #[test]
-    fn drop_table() {
-        let r = apply(&base(), Op::DropTable(q("child"))).unwrap();
-        assert!(r.table(&q("child")).is_none());
-        assert!(apply(&r, Op::DropTable(q("child"))).is_err());
-    }
-
-    #[test]
     fn rebuild_replaces_the_table() {
         let from = child(&base()).clone();
         let mut to = from.clone();
@@ -936,8 +927,12 @@ mod tests {
 
     #[test]
     fn unknown_table_names_the_op() {
-        let err = apply(&base(), Op::DropTable(q("nope"))).unwrap_err();
-        assert!(err.contains("drop table nope"), "{err}");
+        let op = Op::DropColumn {
+            table: q("nope"),
+            column: id("id"),
+        };
+        let err = apply(&base(), op).unwrap_err();
+        assert!(err.contains("drop column nope.id"), "{err}");
     }
 
     #[test]
@@ -962,8 +957,13 @@ mod tests {
     #[test]
     fn a_table_op_given_as_a_column_op_is_an_error() {
         let mut t = base().tables.into_values().next().unwrap();
-        let err = apply_to_table(&mut t, &Op::DropTable(q("parent"))).unwrap_err();
-        assert_eq!(err, "DropTable isn't a column op");
+        let op = Op::RenameTable {
+            from: q("parent"),
+            to: id("parents"),
+            names_taken: Vec::new(),
+        };
+        let err = apply_to_table(&mut t, &op).unwrap_err();
+        assert_eq!(err, "RenameTable isn't a column op");
     }
 
     #[test]

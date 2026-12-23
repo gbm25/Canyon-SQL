@@ -4,7 +4,7 @@ use canyon_core::types::SqlType;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Length {
+pub(crate) enum Length {
     Chars(u32),
     Max,
 }
@@ -39,12 +39,12 @@ impl<'de> Deserialize<'de> for CatalogSql {
 #[non_exhaustive]
 pub struct NativeType {
     /// Lowercase catalog name: PG `typname`, SQL Server `sys.types.name`, MySQL `DATA_TYPE`.
-    pub name: String,
-    pub length: Option<Length>,
+    pub(crate) name: String,
+    pub(crate) length: Option<Length>,
     /// Fractional-second digits for time types.
-    pub precision: Option<u8>,
+    pub(crate) precision: Option<u8>,
     /// The type as DDL text (`character varying(100)`, `nvarchar(max)`, `tinyint(1)`).
-    pub raw: CatalogSql,
+    pub(crate) raw: CatalogSql,
 }
 
 impl NativeType {
@@ -76,14 +76,14 @@ pub enum Logical {
 }
 
 /// A type as a message writes it.
-pub fn type_words(ty: &Logical) -> String {
+pub(crate) fn type_words(ty: &Logical) -> String {
     match ty {
         Logical::Known(t) => sql_type_words(*t),
         Logical::Other(native) => native.raw.as_str().to_owned(),
     }
 }
 
-pub fn sql_type_words(ty: SqlType) -> String {
+pub(crate) fn sql_type_words(ty: SqlType) -> String {
     match ty {
         SqlType::Bool => "boolean".into(),
         SqlType::SmallInt => "smallint".into(),
@@ -101,7 +101,7 @@ pub fn sql_type_words(ty: SqlType) -> String {
 
 /// How an existing column relates to what a field needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Compat {
+pub(crate) enum Compat {
     Exact,
     /// Holds every value and the driver reads and writes the field type from it.
     Wider,
@@ -112,7 +112,7 @@ pub enum Compat {
 
 /// Integers only match their exact width: the PostgreSQL and SQL Server drivers refuse
 /// to read or write another width.
-pub fn compat(column: &Logical, field: SqlType) -> Compat {
+pub(crate) fn compat(column: &Logical, field: SqlType) -> Compat {
     let Logical::Known(column) = column else {
         return Compat::Incompatible;
     };

@@ -30,44 +30,44 @@ use crate::model::{
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Renames {
+pub(crate) struct Renames {
     /// Name to new name, same schema. For a moved table the name is the one after the move.
-    pub tables: Vec<(QualifiedName, QualifiedName)>,
+    pub(crate) tables: Vec<(QualifiedName, QualifiedName)>,
     /// Old name to the same name in another schema. They run before `tables`.
-    pub moves: Vec<(QualifiedName, QualifiedName)>,
+    pub(crate) moves: Vec<(QualifiedName, QualifiedName)>,
     /// (new table name, old column, new column).
-    pub columns: Vec<(QualifiedName, Ident, Ident)>,
+    pub(crate) columns: Vec<(QualifiedName, Ident, Ident)>,
     /// Old tables with no match: no longer managed, not dropped.
-    pub unmanaged: Vec<QualifiedName>,
+    pub(crate) unmanaged: Vec<QualifiedName>,
     /// Renames guessed from shared columns and applied without asking
     /// (`allow_inferred_renames`).
-    pub inferred: Vec<Guess>,
+    pub(crate) inferred: Vec<Guess>,
 }
 
 /// A table rename guessed from shared columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Guess {
-    pub from: QualifiedName,
-    pub to: QualifiedName,
+pub(crate) struct Guess {
+    pub(crate) from: QualifiedName,
+    pub(crate) to: QualifiedName,
     /// Columns of `from` besides the key that `to` has.
-    pub shared: usize,
+    pub(crate) shared: usize,
     /// Columns of `from` besides the key.
-    pub counted: usize,
+    pub(crate) counted: usize,
 }
 
 #[derive(Debug, Clone)]
-pub enum Previous {
+pub(crate) enum Previous {
     Snapshot(SchemaModel),
     Synthesized(SchemaModel),
 }
 
 impl Previous {
-    pub fn model(&self) -> &SchemaModel {
+    pub(crate) fn model(&self) -> &SchemaModel {
         match self {
             Self::Snapshot(m) | Self::Synthesized(m) => m,
         }
     }
-    pub fn is_snapshot(&self) -> bool {
+    pub(crate) fn is_snapshot(&self) -> bool {
         matches!(self, Self::Snapshot(_))
     }
 }
@@ -79,7 +79,7 @@ pub struct LegacyRow {
 }
 
 /// First run: the database is the previous model; old `canyon_memory` rows give the struct names.
-pub fn previous_from_database(actual: &SchemaModel, legacy: &[LegacyRow]) -> Previous {
+pub(crate) fn previous_from_database(actual: &SchemaModel, legacy: &[LegacyRow]) -> Previous {
     let mut model = actual.clone();
     for table in model.tables.values_mut() {
         table.entity = legacy
@@ -149,7 +149,7 @@ fn fits(old: &TableDef, new: &TableDef, threshold: u8) -> bool {
 /// end up in `unmanaged`: a snapshot has one for every table, and a model built from the
 /// database has one only for tables an old `canyon_memory` row named. Tables someone made
 /// by hand are never diffed or dropped, apart from a same-name match.
-pub fn resolve(
+pub(crate) fn resolve(
     previous: &SchemaModel,
     desired: &SchemaModel,
     actual: &SchemaModel,

@@ -25,7 +25,8 @@ pub enum ColumnDefault {
 }
 
 impl ColumnDefault {
-    pub fn constraint(&self) -> Option<&Ident> {
+    #[cfg_attr(not(feature = "mssql"), allow(dead_code))]
+    pub(crate) fn constraint(&self) -> Option<&Ident> {
         match self {
             Self::Expr { constraint, .. } | Self::Literal { constraint, .. } => constraint.as_ref(),
         }
@@ -50,7 +51,7 @@ pub struct ColumnExtra {
     /// Canyon refuses to rewrite one: MySQL would turn it into a plain column.
     pub generated: bool,
     /// MySQL `INVISIBLE`.
-    pub invisible: bool,
+    pub(crate) invisible: bool,
 }
 
 impl ColumnExtra {
@@ -104,7 +105,7 @@ impl ForeignKey {
     /// The same key, whatever its name: same target, and each column pointing at the same
     /// target column. The order of the pairs doesn't matter (`(a, b) → (x, y)` is
     /// `(b, a) → (y, x)`); the pairing does (`(a, b) → (y, x)` is another key).
-    pub fn same_structure(&self, other: &ForeignKey) -> bool {
+    pub(crate) fn same_structure(&self, other: &ForeignKey) -> bool {
         fn pairs(k: &ForeignKey) -> BTreeSet<(&Ident, &Ident)> {
             k.columns.iter().zip(&k.ref_columns).collect()
         }
@@ -138,7 +139,7 @@ pub struct ForeignKeyExtra {
     /// The connection has no right to alter the key's table. Read on every table on
     /// PostgreSQL and SQL Server; on MySQL, where a right from a role reads as missing,
     /// only on the tables of schemas the model doesn't name.
-    pub no_alter: bool,
+    pub(crate) no_alter: bool,
 }
 
 impl ForeignKeyExtra {
@@ -148,7 +149,7 @@ impl ForeignKeyExtra {
 }
 
 /// The same columns, in any order: how keys are compared.
-pub fn same_columns(a: &[Ident], b: &[Ident]) -> bool {
+pub(crate) fn same_columns(a: &[Ident], b: &[Ident]) -> bool {
     a.len() == b.len() && b.iter().all(|c| a.contains(c)) && a.iter().all(|c| b.contains(c))
 }
 
@@ -200,7 +201,7 @@ pub struct TableDef {
     /// The struct's path ([`EntitySchema::PATH`](crate::registry::EntitySchema::PATH)), or a
     /// bare struct name from `canyon_memory` or an older snapshot; `None` for a table that
     /// exists only in the database.
-    pub entity: Option<String>,
+    pub(crate) entity: Option<String>,
     pub name: QualifiedName,
     pub columns: Vec<ColumnDef>,
     pub primary_key: Option<PrimaryKey>,

@@ -5,7 +5,7 @@
 //! close to how it was as it can).
 //!
 //! This only works when the run sees the failure. A run that stops before that is a
-//! MySQL limitation: see [`Staged::apply`](super::Staged::apply).
+//! MySQL limitation: see [`Staged::apply_with`](super::Staged::apply_with).
 
 use crate::dialect::{fk_name, fk_name_of};
 use crate::model::{ForeignKey, QualifiedName, SchemaModel};
@@ -16,11 +16,11 @@ use crate::planning::simulate::{Rules, apply_op};
 /// A key to add back, with the names the ops that ran left it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ToRestore {
-    pub table: QualifiedName,
-    pub key: ForeignKey,
+    pub(super) table: QualifiedName,
+    pub(super) key: ForeignKey,
     /// Its table once the whole plan ran (the name an entity has).
-    pub final_table: QualifiedName,
-    pub kind: Kind,
+    pub(super) final_table: QualifiedName,
+    pub(super) kind: Kind,
 }
 
 /// What the plan does with a key the run dropped.
@@ -63,7 +63,6 @@ fn follow(table: &mut QualifiedName, fk: &mut ForeignKey, op: &Op) -> Option<()>
         None => {}
     }
     let gone = match op {
-        Op::DropTable(t) => t == table || *t == fk.ref_table,
         Op::RebuildTable { from, .. } => from.name == *table || from.name == fk.ref_table,
         Op::DropColumn { table: t, column } => {
             (t == table && fk.columns.contains(column))
@@ -387,8 +386,11 @@ mod tests {
 
     #[test]
     fn a_key_whose_target_a_later_op_drops_keeps_its_table() {
-        let drop_t0 = planned(Op::DropTable(q("t0")));
-        let ops = [drop_key(), alter_n(), drop_t0];
+        let drop_id = planned(Op::DropColumn {
+            table: q("t0"),
+            column: id("id"),
+        });
+        let ops = [drop_key(), alter_n(), drop_id];
         let found = restored(&ops, 1);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].kind, Kind::ForGood);

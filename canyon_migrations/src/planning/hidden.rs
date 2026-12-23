@@ -68,7 +68,6 @@ fn hit(actual: &SchemaModel, names: &InDatabase, op: &Op) -> Option<(QualifiedNa
         Some((t, Hit::Column(c)))
     };
     match op {
-        Op::DropTable(t) => Some((names.table(t), Hit::Table)),
         Op::RebuildTable { from, .. } => Some((names.table(&from.name), Hit::Table)),
         Op::DropColumn { table, column: c }
         | Op::AddIdentity { table, column: c }
@@ -332,12 +331,13 @@ mod tests {
             table: q("t0"),
             column: id("id_old"),
         };
-        for op in [
-            Op::DropTable(q("t0")),
-            drop_column,
-            identity,
-            alter("t0", "id_old"),
-        ] {
+        let t0 = actual(false).table(&q("t0")).unwrap().clone();
+        let rebuild = Op::RebuildTable {
+            from: t0.clone(),
+            to: t0,
+            column_map: Vec::new(),
+        };
+        for op in [rebuild, drop_column, identity, alter("t0", "id_old")] {
             assert_eq!(
                 check(false, std::slice::from_ref(&op)),
                 [conflict()],
@@ -346,7 +346,11 @@ mod tests {
         }
         // Other columns, other tables
         assert_eq!(check(false, &[alter("t0", "id")]), []);
-        assert_eq!(check(false, &[Op::DropTable(q("t9"))]), []);
+        let other_table = Op::DropColumn {
+            table: q("t9"),
+            column: id("id_old"),
+        };
+        assert_eq!(check(false, &[other_table]), []);
         let not_null = Op::SetNotNull {
             table: q("t0"),
             column: id("id_old"),
@@ -398,7 +402,10 @@ mod tests {
             },
             drop_pk(),
             add_pk("id"),
-            Op::DropTable(q("gone")),
+            Op::DropColumn {
+                table: q("gone"),
+                column: id("id"),
+            },
         ];
         assert_eq!(at_risk(&actual(false), &ops), [q("t0")]);
         assert_eq!(

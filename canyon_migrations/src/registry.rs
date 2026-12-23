@@ -27,11 +27,11 @@ pub trait EntitySchema {
 /// One entity, as the registry sees it.
 pub struct EntityRegistration {
     /// The entity's path, see [`EntitySchema::PATH`].
-    pub path: &'static str,
+    pub(crate) path: &'static str,
     /// The entity's table, see [`EntitySchema::TABLE`].
-    pub name: &'static str,
+    pub(crate) name: &'static str,
     /// Builds the entity's desired table.
-    pub table: fn() -> Result<TableDef, ModelError>,
+    pub(crate) table: fn() -> Result<TableDef, ModelError>,
 }
 
 impl EntityRegistration {

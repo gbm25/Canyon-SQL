@@ -4,16 +4,16 @@ use crate::model::{
     ForeignKey, Ident, MAX_IDENT_LEN, PrimaryKey, QualifiedName, SchemaModel, TableDef, UniqueKey,
 };
 
-pub fn pk_name(table: &QualifiedName) -> Ident {
+pub(crate) fn pk_name(table: &QualifiedName) -> Ident {
     fit(format!("{}_pkey", table.name))
 }
 
-pub fn fk_name(table: &QualifiedName, columns: &[Ident]) -> Ident {
+pub(crate) fn fk_name(table: &QualifiedName, columns: &[Ident]) -> Ident {
     fk_names(table, columns).first()
 }
 
 /// `<table>_<columns>_ukey`. Canyon owns every UNIQUE whose name ends in `_ukey`.
-pub fn uq_name(table: &QualifiedName, columns: &[Ident]) -> Ident {
+pub(crate) fn uq_name(table: &QualifiedName, columns: &[Ident]) -> Ident {
     uq_names(table, columns).first()
 }
 
@@ -47,7 +47,7 @@ pub(crate) fn uq_name_of(table: &QualifiedName, u: &UniqueKey) -> Ident {
 
 /// How many names Canyon tries for a new key whose numbered names don't fit the
 /// identifier limit (they're cut with a hash): its name, then `_2` up to `_9`.
-pub const NAME_TRIES: u8 = 9;
+pub(crate) const NAME_TRIES: u8 = 9;
 
 /// A key Canyon names: a foreign key (`_fkey`) or a UNIQUE (`_ukey`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -68,18 +68,8 @@ pub struct NameSeries {
 }
 
 impl NameSeries {
-    /// The names Canyon gives a key of `kind` of `table` on `columns`.
-    ///
-    /// ```
-    /// use canyon_migrations::dialect::{KeyKind, NameSeries};
-    /// use canyon_migrations::model::{Ident, QualifiedName};
-    ///
-    /// let player = QualifiedName::parse("player").unwrap();
-    /// let league = [Ident::new("league").unwrap()];
-    /// let names = NameSeries::new(KeyKind::ForeignKey, &player, &league);
-    /// assert_eq!(names.first().as_str(), "player_league_fkey");
-    /// assert_eq!(names.nth(12).unwrap().as_str(), "player_league_12_fkey");
-    /// ```
+    /// The names Canyon gives a key of `kind` of `table` on `columns`: a foreign key of
+    /// `player` on `league` gets `player_league_fkey`, then `player_league_2_fkey`, …
     pub fn new(kind: KeyKind, table: &QualifiedName, columns: &[Ident]) -> Self {
         Self {
             kind,
@@ -89,17 +79,17 @@ impl NameSeries {
     }
 
     /// A foreign key's names or a UNIQUE's.
-    pub fn kind(&self) -> KeyKind {
+    pub(crate) fn kind(&self) -> KeyKind {
         self.kind
     }
 
     /// The name Canyon gives first ([`fk_name`] / [`uq_name`]).
-    pub fn first(&self) -> Ident {
+    pub(crate) fn first(&self) -> Ident {
         self.cut(1)
     }
 
     /// The `n`th name (1 = the first), or `None` past the last one.
-    pub fn nth(&self, n: u32) -> Option<Ident> {
+    pub(crate) fn nth(&self, n: u32) -> Option<Ident> {
         match n {
             0 => None,
             1 => Some(self.first()),
@@ -115,7 +105,7 @@ impl NameSeries {
     /// Every name, in order. A numbered series is practically endless: it ends at the
     /// identifier limit, which a short stem only reaches at `u32::MAX`. Bound it (`take`,
     /// `find`, [`Self::first_free`]).
-    pub fn names(&self) -> impl Iterator<Item = Ident> + '_ {
+    pub(crate) fn names(&self) -> impl Iterator<Item = Ident> + '_ {
         (1..=u32::MAX).map_while(|n| self.nth(n))
     }
 
@@ -134,7 +124,7 @@ impl NameSeries {
     }
 
     /// Which name of the series `name` is (1 = the first).
-    pub fn number_of(&self, name: &Ident) -> Option<u32> {
+    pub(crate) fn number_of(&self, name: &Ident) -> Option<u32> {
         if *name == self.first() {
             return Some(1);
         }
@@ -155,7 +145,7 @@ impl NameSeries {
 
     /// A `LIKE` pattern (escape character `!`) for every numbered name of the series,
     /// `<table>_<columns>_%_fkey`; `None` when they're cut with a hash.
-    pub fn like_pattern(&self) -> Option<String> {
+    pub(crate) fn like_pattern(&self) -> Option<String> {
         self.numbered().then(|| {
             format!(
                 "{}!_%{}",
@@ -208,12 +198,12 @@ fn like_escaped(text: &str) -> String {
 }
 
 /// The names Canyon tries for a new foreign key, in order: [`fk_name`] first.
-pub fn fk_names(table: &QualifiedName, columns: &[Ident]) -> NameSeries {
+pub(crate) fn fk_names(table: &QualifiedName, columns: &[Ident]) -> NameSeries {
     NameSeries::new(KeyKind::ForeignKey, table, columns)
 }
 
 /// The names Canyon tries for a new UNIQUE, in order: [`uq_name`] first.
-pub fn uq_names(table: &QualifiedName, columns: &[Ident]) -> NameSeries {
+pub(crate) fn uq_names(table: &QualifiedName, columns: &[Ident]) -> NameSeries {
     NameSeries::new(KeyKind::Unique, table, columns)
 }
 
@@ -230,27 +220,27 @@ fn stem(table: &QualifiedName, columns: &[Ident], n: u32) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Follow {
     /// Foreign keys follow too (MySQL can't rename one).
-    pub foreign_keys: bool,
+    pub(crate) foreign_keys: bool,
     /// A foreign key's name is per table (PostgreSQL), not per schema.
-    pub fk_names_per_table: bool,
+    pub(crate) fk_names_per_table: bool,
 }
 
 impl Follow {
     /// PostgreSQL's and SQL Server's rules with the stricter scope (names per schema):
     /// a UNIQUE gets the same name with it on every backend.
-    pub const STRICTEST: Self = Self {
+    pub(crate) const STRICTEST: Self = Self {
         foreign_keys: true,
         fk_names_per_table: false,
     };
     /// MySQL: foreign keys keep their names. Tests only: the code asks `of::<D>()`.
     #[cfg(test)]
-    pub const NO_FOREIGN_KEYS: Self = Self {
+    pub(crate) const NO_FOREIGN_KEYS: Self = Self {
         foreign_keys: false,
         fk_names_per_table: false,
     };
 
     /// The rules of the dialect `D`.
-    pub fn of<D: super::DdlDialect>() -> Self {
+    pub(crate) fn of<D: super::DdlDialect>() -> Self {
         Self {
             foreign_keys: !D::RENAMES_RECREATE_FOREIGN_KEYS,
             fk_names_per_table: D::FK_NAMES_PER_TABLE,
@@ -407,7 +397,7 @@ const UNIQUE_SUFFIX: &str = "_ukey";
 /// A UNIQUE constraint Canyon made (and may drop): its name ends in `_ukey`. One named
 /// like its only column is hand-made whatever the suffix: MySQL names an unnamed UNIQUE
 /// after its column.
-pub fn is_canyon_unique(name: &Ident, columns: &[Ident]) -> bool {
+pub(crate) fn is_canyon_unique(name: &Ident, columns: &[Ident]) -> bool {
     name.as_str().ends_with(UNIQUE_SUFFIX) && !matches!(columns, [only] if only == name)
 }
 

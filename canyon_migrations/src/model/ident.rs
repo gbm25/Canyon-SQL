@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// PostgreSQL's limit, the smallest of the supported backends.
-pub const MAX_IDENT_LEN: usize = 63;
+pub(crate) const MAX_IDENT_LEN: usize = 63;
 
 /// A table, column, schema or constraint name.
 ///

@@ -203,11 +203,6 @@ impl DdlDialect for PgDialect {
                 }
                 Ok(out)
             }
-            Op::DropTable(table) => {
-                let mut w = W::new();
-                w.raw("DROP TABLE ").qualified(table);
-                one(w)
-            }
             Op::AddColumn { table, column } => {
                 let mut w = W::new();
                 w.raw("ALTER TABLE ").qualified(table).raw(" ADD COLUMN ");
@@ -262,7 +257,7 @@ impl DdlDialect for PgDialect {
                     .ident(&column.name)
                     .raw(" TYPE ")
                     .ty(&ty);
-                if let Some(actual) = ctx.actual_column(table, &column.name)
+                if let Some((_, actual)) = ctx.actual_column(table, &column.name)
                     && let Some(collation) = restated(actual, known(column)?).extra.collation
                 {
                     w.raw(" COLLATE ").catalog_sql(&collation);
@@ -298,7 +293,7 @@ impl DdlDialect for PgDialect {
                 // An identity can't be added over a default (a hand-made `serial`)
                 if ctx
                     .actual_column(table, column)
-                    .is_some_and(|c| c.default.is_some())
+                    .is_some_and(|(_, c)| c.default.is_some())
                 {
                     let mut w = W::new();
                     w.raw("ALTER TABLE ")

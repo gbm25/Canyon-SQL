@@ -31,14 +31,14 @@ pub(crate) const CANYON_TABLES: [&str; 3] = [SNAPSHOT_TABLE, HISTORY_TABLE, LEGA
 /// One column as a catalog reports it.
 #[derive(Debug, Clone)]
 pub(crate) struct RawColumn {
-    pub schema: String,
-    pub table: String,
-    pub column: String,
-    pub native: NativeType,
-    pub nullable: bool,
-    pub identity: bool,
-    pub default: Option<ColumnDefault>,
-    pub extra: ColumnExtra,
+    pub(crate) schema: String,
+    pub(crate) table: String,
+    pub(crate) column: String,
+    pub(crate) native: NativeType,
+    pub(crate) nullable: bool,
+    pub(crate) identity: bool,
+    pub(crate) default: Option<ColumnDefault>,
+    pub(crate) extra: ColumnExtra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,19 +51,19 @@ pub(crate) enum KeyKind {
 /// One row per key column. `ordinal` starts at 1.
 #[derive(Debug, Clone)]
 pub(crate) struct RawKey {
-    pub schema: String,
-    pub table: String,
-    pub name: String,
-    pub kind: KeyKind,
-    pub column: String,
-    pub ordinal: u32,
-    pub ref_schema: Option<String>,
-    pub ref_table: Option<String>,
-    pub ref_column: Option<String>,
+    pub(crate) schema: String,
+    pub(crate) table: String,
+    pub(crate) name: String,
+    pub(crate) kind: KeyKind,
+    pub(crate) column: String,
+    pub(crate) ordinal: u32,
+    pub(crate) ref_schema: Option<String>,
+    pub(crate) ref_table: Option<String>,
+    pub(crate) ref_column: Option<String>,
     /// A foreign key's options Canyon doesn't write (see [`ForeignKeyExtra`]).
-    pub fk_options: Option<String>,
+    pub(crate) fk_options: Option<String>,
     /// The connection may alter the key's table.
-    pub alterable: bool,
+    pub(crate) alterable: bool,
 }
 
 /// MySQL: a foreign key `INNODB_FOREIGN` lists, with its names in the database (the
@@ -71,17 +71,19 @@ pub(crate) struct RawKey {
 /// login has no right on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InnodbForeignKey {
-    pub table: QualifiedName,
-    pub name: Ident,
-    pub columns: Vec<Ident>,
-    pub ref_table: QualifiedName,
-    pub ref_columns: Vec<Ident>,
+    pub(crate) table: QualifiedName,
+    pub(crate) name: Ident,
+    pub(crate) columns: Vec<Ident>,
+    pub(crate) ref_table: QualifiedName,
+    pub(crate) ref_columns: Vec<Ident>,
 }
 
 /// What the database has.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Catalog {
+    /// The server's version. No planning rule reads it yet: kept for rules that depend
+    /// on the version, and the tests skip cases with it.
     pub server: ServerVersion,
     /// The connection's default schema (MySQL: its database).
     pub default_schema: String,
@@ -301,9 +303,9 @@ fn seen_keys(model: &SchemaModel, default_schema: &str) -> Vec<String> {
 
 /// The first catalog query's answers.
 pub(crate) struct Session {
-    pub server: ServerVersion,
-    pub default_schema: String,
-    pub no_backslash_escapes: bool,
+    pub(crate) server: ServerVersion,
+    pub(crate) default_schema: String,
+    pub(crate) no_backslash_escapes: bool,
 }
 
 /// One backend's catalog queries and how to read their rows.

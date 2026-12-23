@@ -5,7 +5,6 @@ expression: "lines.join(\"\\n\")"
 create_table: create table player
 create_table_in_schema: create table s.player
 rename_table: rename table player to players
-drop_table: drop table player
 add_column: add column player.age (bigint)
 rename_column: rename column player.name to full_name
 drop_column: drop column player.age

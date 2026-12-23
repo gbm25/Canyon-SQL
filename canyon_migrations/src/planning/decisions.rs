@@ -52,7 +52,7 @@ impl Decisions {
         })
     }
 
-    pub fn allows(&self, op: &Op) -> bool {
+    pub(crate) fn allows(&self, op: &Op) -> bool {
         self.allow_destructive || self.confirmed.contains(&op.confirm_key())
     }
 }
@@ -69,7 +69,10 @@ mod tests {
 
     #[test]
     fn destructive_ops_need_the_flag_or_a_confirmation() {
-        let op = Op::DropTable(QualifiedName::parse("t").unwrap());
+        let op = Op::DropColumn {
+            table: QualifiedName::parse("t").unwrap(),
+            column: Ident::new("c").unwrap(),
+        };
         let mut d = Decisions::from_config(false, Decisions::DEFAULT_REBUILD_CONFIRM_ROWS);
         assert!(!d.allows(&op));
         d.confirmed.insert(op.confirm_key());

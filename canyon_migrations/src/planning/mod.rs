@@ -1,12 +1,12 @@
 //! What to change to bring a database to the model, and what stops it.
 
-pub mod conflict;
-pub mod decisions;
-pub mod diff;
+pub(crate) mod conflict;
+pub(crate) mod decisions;
+pub(crate) mod diff;
 pub(crate) mod hidden;
-pub mod plan;
-pub mod rename;
-pub mod simulate;
+pub(crate) mod plan;
+pub(crate) mod rename;
+pub(crate) mod simulate;
 pub mod validate;
 
 #[cfg(test)]
@@ -35,16 +35,16 @@ pub(crate) mod test_support {
     }
 }
 
-pub use crate::model::{sql_type_words, type_words};
-pub use conflict::{
-    Conflict, ConflictReport, Info, Limit, ModelIssue, NotRestorable, ShownType, Warning,
-};
+pub use conflict::{Conflict, Info, ModelIssue, NotRestorable, ShownType, Warning};
 pub use decisions::Decisions;
-pub use diff::{Change, DiffOutput, KeyNames, KeyValue, Precheck, Risk, diff};
-pub use plan::{Plan, PlannedOp, PrecheckResults, finalize, phase};
-pub use rename::{Guess, LegacyRow, Previous, Renames, previous_from_database, resolve};
-pub use simulate::{apply_in_memory, apply_in_memory_for, satisfies};
+pub use diff::Precheck;
 pub use validate::{mysql_row_bytes, validate};
+
+pub(crate) use crate::model::{sql_type_words, type_words};
+pub(crate) use conflict::ConflictReport;
+pub(crate) use diff::{Change, DiffOutput, Risk, diff};
+pub(crate) use plan::{PlannedOp, PrecheckResults, finalize, phase};
+pub(crate) use rename::{LegacyRow, Previous, previous_from_database, resolve};
 
 use crate::dialect::DdlDialect;
 use crate::model::{Ident, ModelError, QualifiedName, SchemaModel};
@@ -53,16 +53,16 @@ use conflict::push_new;
 
 /// What `prepare` found: the diff, the conflicts so far and the checks to run on the database.
 #[derive(Debug)]
-pub struct Prepared {
-    pub diff: DiffOutput,
+pub(crate) struct Prepared {
+    pub(crate) diff: DiffOutput,
     /// From validation, the renames and the diff. Pass them to `finalize` as they are.
-    pub conflicts: Vec<Conflict>,
-    pub prechecks: Vec<Precheck>,
+    pub(crate) conflicts: Vec<Conflict>,
+    pub(crate) prechecks: Vec<Precheck>,
     /// The desired model with the default schema as `None`: write this to the snapshot.
-    pub desired: SchemaModel,
+    pub(crate) desired: SchemaModel,
     /// The decisions with the default schema as `None`, as the diff used them. Pass
     /// these to `finalize`.
-    pub decisions: Decisions,
+    pub(crate) decisions: Decisions,
 }
 
 /// Validate, resolve the renames and diff. Collects every conflict instead of stopping
@@ -72,7 +72,7 @@ pub struct Prepared {
 /// in it is the same as one with no schema, in the desired model, the previous one and
 /// the decisions. `existing_schemas` are the ones the database has; the others the
 /// model uses get a `CreateSchema`.
-pub fn prepare<D: DdlDialect>(
+pub(crate) fn prepare<D: DdlDialect>(
     desired: &SchemaModel,
     actual: &SchemaModel,
     previous: &Previous,

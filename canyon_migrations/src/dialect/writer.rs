@@ -45,24 +45,24 @@ impl<D: DdlDialect> DdlWriter<D> {
         }
     }
 
-    pub fn raw(&mut self, text: &'static str) -> &mut Self {
+    pub(crate) fn raw(&mut self, text: &'static str) -> &mut Self {
         self.sql.push_str(text);
         self
     }
 
-    pub fn ident(&mut self, ident: &Ident) -> &mut Self {
+    pub(crate) fn ident(&mut self, ident: &Ident) -> &mut Self {
         self.sql.push_str(&D::IDENT_QUOTING.quote(ident.as_str()));
         self
     }
 
-    pub fn qualified(&mut self, name: &QualifiedName) -> &mut Self {
+    pub(crate) fn qualified(&mut self, name: &QualifiedName) -> &mut Self {
         if let Some(schema) = &name.schema {
             self.ident(schema).raw(".");
         }
         self.ident(&name.name)
     }
 
-    pub fn idents(&mut self, idents: &[Ident]) -> &mut Self {
+    pub(crate) fn idents(&mut self, idents: &[Ident]) -> &mut Self {
         for (i, ident) in idents.iter().enumerate() {
             if i > 0 {
                 self.raw(", ");
@@ -72,7 +72,7 @@ impl<D: DdlDialect> DdlWriter<D> {
         self
     }
 
-    pub fn ty(&mut self, ty: &TypeSql) -> &mut Self {
+    pub(crate) fn ty(&mut self, ty: &TypeSql) -> &mut Self {
         self.sql.push_str(ty.as_str());
         self
     }
@@ -90,7 +90,7 @@ impl<D: DdlDialect> DdlWriter<D> {
         self
     }
 
-    pub fn param(&mut self, value: Param) -> &mut Self {
+    pub(crate) fn param(&mut self, value: Param) -> &mut Self {
         self.params.push(value);
         let n = self.params.len();
         match D::PLACEHOLDER_SYMBOL {
@@ -104,12 +104,12 @@ impl<D: DdlDialect> DdlWriter<D> {
     }
 
     /// The statement, transactional when the backend's DDL is.
-    pub fn finish(self) -> Statement {
+    pub(crate) fn finish(self) -> Statement {
         let transactional = D::TRANSACTIONAL_DDL;
         self.finish_with(transactional)
     }
 
-    pub fn finish_with(self, transactional: bool) -> Statement {
+    pub(crate) fn finish_with(self, transactional: bool) -> Statement {
         Statement {
             sql: self.sql,
             params: self.params,

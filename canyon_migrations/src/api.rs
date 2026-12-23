@@ -69,8 +69,7 @@ macro_rules! with_dialect {
 pub const MAX_ROUNDS: usize = 5;
 
 /// Answers to one question that can't be used before `interactive_models` stops.
-#[doc(hidden)]
-pub const MAX_TRIES: usize = 5;
+pub(crate) const MAX_TRIES: usize = 5;
 
 /// The crate with `#[canyon_sql::main]`, stored by [`__startup`]: whose entities
 /// [`plan`], [`run`] and [`interactive`] migrate.
@@ -104,7 +103,7 @@ pub async fn run() -> Result<Report, MigrationError> {
 /// As [`run`] and [`interactive_models`].
 #[doc(hidden)]
 pub async fn interactive() -> Result<Report, MigrationError> {
-    interactive_set(OWN_CRATE.get().copied(), &[]).await
+    interactive_set(OWN_CRATE.get().copied()).await
 }
 
 /// [`plan`] for exactly the entities in `lists`.
@@ -126,21 +125,12 @@ pub async fn run_with(lists: &[Entities]) -> Result<Report, MigrationError> {
     run_set(None, lists).await
 }
 
-/// [`interactive`] for exactly the entities in `lists`.
-///
-/// # Errors
-/// As [`interactive`].
-#[doc(hidden)]
-pub async fn interactive_with(lists: &[Entities]) -> Result<Report, MigrationError> {
-    interactive_set(None, lists).await
-}
-
 /// Called by `#[canyon_sql::main]` before the body: stores `own_crate` for [`run`] & co.,
 /// then migrates the datasources with `at_startup` to the entities of `own_crate`. Only
 /// the first call stores its crate.
 ///
 /// A datasource with migrations enabled but `at_startup = false` can still stop it:
-/// every enabled datasource is checked ([`configured_targets`]).
+/// every enabled datasource is checked (`configured_targets`).
 ///
 /// # Errors
 /// As [`run`].
@@ -318,7 +308,7 @@ pub async fn __on_demand(
             (report.datasources.len(), report.to_string())
         }
         OnDemand::Interactive => {
-            let report = interactive_set(own_crate, &[]).await?;
+            let report = interactive_set(own_crate).await?;
             (report.datasources.len(), report.to_string())
         }
     };
@@ -368,11 +358,8 @@ async fn run_set(own_crate: Option<&str>, lists: &[Entities]) -> Result<Report, 
     }
 }
 
-async fn interactive_set(
-    own_crate: Option<&str>,
-    lists: &[Entities],
-) -> Result<Report, MigrationError> {
-    match entry(own_crate, lists, false).await? {
+async fn interactive_set(own_crate: Option<&str>) -> Result<Report, MigrationError> {
+    match entry(own_crate, &[], false).await? {
         Some((targets, desired)) => {
             interactive_models(&targets, &desired, Box::new(StdinPrompt)).await
         }
@@ -489,7 +476,9 @@ pub struct Target<'a> {
 /// [`MigrationError::Config`] for an enabled datasource with no name, a name longer than
 /// the history table takes, no connection, or that points at the same database as an
 /// earlier one (each would wait for the other's lock).
-pub fn configured_targets(canyon: &'static Canyon) -> Result<Vec<Target<'static>>, MigrationError> {
+pub(crate) fn configured_targets(
+    canyon: &'static Canyon,
+) -> Result<Vec<Target<'static>>, MigrationError> {
     enabled_datasources(canyon.datasources())?
         .into_iter()
         .map(|(ds, settings, identity)| {
@@ -604,7 +593,7 @@ pub async fn plan_models(
 /// stay applied ([`MigrationError::PartlyApplied`]). On MySQL a run that stops before it
 /// can handle the failure (an error Canyon can't handle, a lost connection, a dropped
 /// future, a killed process) can't be recovered: see
-/// [`Staged::apply`](crate::runner::Staged::apply).
+/// [`Staged::apply_with`](crate::runner::Staged::apply_with).
 pub async fn run_models(
     targets: &[Target<'_>],
     desired: &[TableDef],

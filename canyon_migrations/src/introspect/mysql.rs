@@ -105,11 +105,11 @@ fn split_innodb(value: &str, default_schema: &str) -> Option<(Option<Ident>, Ide
 
 /// What the rows of `INNODB_FOREIGN` are read against.
 pub(super) struct HiddenLookup<'a> {
-    pub default_schema: &'a str,
+    pub(super) default_schema: &'a str,
     /// The tables asked about, by the name bound in the query ([`innodb_name`]).
-    pub asked: &'a [(String, QualifiedName)],
+    pub(super) asked: &'a [(String, QualifiedName)],
     /// The `db/name` of every foreign key the catalog shows: not hidden.
-    pub seen: &'a [String],
+    pub(super) seen: &'a [String],
 }
 
 /// One key per `ID`, its columns in order, the ones the catalog shows left out. A key

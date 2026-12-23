@@ -55,7 +55,7 @@ pub trait Prompt: Send {
 
 /// What to do after an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Flow {
+pub(crate) enum Flow {
     Continue,
     Abort,
 }
@@ -69,7 +69,7 @@ pub enum Flow {
 /// asks for a value to put in existing rows: a NOT NULL column over rows with no value
 /// is one of them, unless a rename is still open: its answer may remove the column, so
 /// the conflict waits for the plan made with it.
-pub fn questions(
+pub(crate) fn questions(
     datasource: &str,
     conflicts: &[Conflict],
     infos: &[Info],
@@ -188,7 +188,7 @@ pub fn questions(
 ///
 /// A new name chosen for one removed column or table isn't offered for another;
 /// when nothing is left, the answer is "not a rename" and it is recorded here.
-pub fn still_open(question: &Question, d: &mut Decisions) -> Option<Question> {
+pub(crate) fn still_open(question: &Question, d: &mut Decisions) -> Option<Question> {
     match question {
         Question::TableRename {
             datasource,
@@ -240,7 +240,7 @@ pub fn still_open(question: &Question, d: &mut Decisions) -> Option<Question> {
 
 /// Records the answer. `Err` has the reason when it can't be used: ask again.
 /// A "no" to a tighten offer is added to `declined`, for the snapshot.
-pub fn apply_answer(
+pub(crate) fn apply_answer(
     question: &Question,
     answer: &Answer,
     d: &mut Decisions,
@@ -384,7 +384,11 @@ fn option_count(question: &Question) -> usize {
 }
 
 /// Asks on `input` and `output`; a closed input aborts, and says so.
-pub fn ask_on(input: &mut impl BufRead, output: &mut impl Write, question: &Question) -> Answer {
+pub(crate) fn ask_on(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    question: &Question,
+) -> Answer {
     let _ = write!(output, "\n{}", render(question));
     let _ = output.flush();
     loop {

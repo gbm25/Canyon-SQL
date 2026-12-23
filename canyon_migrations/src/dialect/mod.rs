@@ -17,11 +17,11 @@ pub(crate) use naming::{
     Follow, FollowedKey, Renamed, fk_name_of, follow_series, followed_keys, key_names,
     pk_name_after, pk_name_of, same_ignoring_case, uq_name_of,
 };
-pub use naming::{
+pub(crate) use naming::{
     KeyKind, NAME_TRIES, NameSeries, fk_name, fk_names, is_canyon_unique, pk_name, uq_name,
     uq_names,
 };
-pub use writer::{DdlWriter, TypeSql};
+pub(crate) use writer::{DdlWriter, TypeSql};
 
 use crate::model::{CatalogSql, ColumnDef, ColumnDefault, ForeignKey, Ident, Logical};
 use crate::model::{NativeType, PrimaryKey, UniqueKey};
@@ -468,14 +468,8 @@ pub(crate) fn actual_column<'a>(
     table: &QualifiedName,
     column: &Ident,
 ) -> Result<(&'a TableDef, &'a ColumnDef), LowerError> {
-    let missing = || LowerError::MissingActual(format!("column {table}.{column}"));
-    let t = ctx.actual_table(table).ok_or_else(missing)?;
-    let c = t
-        .columns
-        .iter()
-        .find(|c| &c.name == column)
-        .ok_or_else(missing)?;
-    Ok((t, c))
+    ctx.actual_column(table, column)
+        .ok_or_else(|| LowerError::MissingActual(format!("column {table}.{column}")))
 }
 
 /// `actual` as a statement that changes its type to `new_type` has to write it again:

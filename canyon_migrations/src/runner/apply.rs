@@ -34,7 +34,7 @@ const FORCED_FAILURE: &str = "SELECT canyon_forced_failure()";
 
 impl Staged {
     /// Applies the plan and stores the new snapshot, then gives back the lock and the
-    /// session, whatever happened.
+    /// session, whatever happened. `options` are for tests (the default runs normally).
     ///
     /// An empty plan writes nothing, unless the model or the declined offers differ from
     /// the newest snapshot: then only a new snapshot.
@@ -60,14 +60,6 @@ impl Staged {
     /// process is killed), what ran stays and the keys it dropped stay dropped. The next
     /// run adds back the keys of the entities' tables; a key on a table without an entity
     /// is lost. MySQL can't undo DDL, so Canyon can't recover from it.
-    pub async fn apply<D: DdlDialect>(
-        self,
-        run_id: &str,
-    ) -> Result<DatasourceReport, MigrationError> {
-        self.apply_with::<D>(run_id, &ApplyOptions::default()).await
-    }
-
-    #[doc(hidden)]
     pub async fn apply_with<D: DdlDialect>(
         self,
         run_id: &str,
@@ -397,7 +389,6 @@ impl Run<'_> {
             return None;
         }
         let ctx = Ctx {
-            server: catalog.server,
             default_schema: &catalog.default_schema,
             no_backslash_escapes: catalog.no_backslash_escapes,
             actual: &state,

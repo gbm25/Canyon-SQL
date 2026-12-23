@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The layout of [`SnapshotDoc`]. Bump it when the JSON changes in a way old readers
 /// can't take.
-pub const SNAPSHOT_FORMAT_VERSION: i32 = 1;
+pub(crate) const SNAPSHOT_FORMAT_VERSION: i32 = 1;
 
 pub(crate) const HISTORY_TABLE: &str = "canyon_migration_history";
 /// The old engine's table, only read.
@@ -82,7 +82,7 @@ pub struct Declined {
 /// What a run leaves in `canyon_schema_snapshot.model`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotDoc {
-    pub format_version: i32,
+    pub(crate) format_version: i32,
     pub tables: SchemaModel,
     #[serde(default)]
     pub declined_tighten: Vec<Declined>,
@@ -156,7 +156,7 @@ impl SnapshotDoc {
     ///
     /// # Errors
     /// [`SnapshotError::Unreadable`], naming the column.
-    pub fn check_readable(&self) -> Result<(), SnapshotError> {
+    pub(crate) fn check_readable(&self) -> Result<(), SnapshotError> {
         for table in self.tables.tables.values() {
             for column in &table.columns {
                 let what = if matches!(column.ty, Logical::Other(_)) {
@@ -186,7 +186,7 @@ impl SnapshotDoc {
     /// its version instead of a parse error.
     ///
     /// # Errors
-    /// The text isn't a snapshot, or its version isn't [`SNAPSHOT_FORMAT_VERSION`].
+    /// The text isn't a snapshot, or its version isn't `SNAPSHOT_FORMAT_VERSION`.
     pub fn from_json(text: &str) -> Result<Self, SnapshotError> {
         #[derive(Deserialize)]
         struct Head {

@@ -78,12 +78,12 @@ pub struct DatasourceReport {
     pub warnings: Vec<Warning>,
     /// The warnings were shown before the first statement (a run without a
     /// transaction, MySQL): the report leaves them out.
-    pub warnings_shown: bool,
+    pub(crate) warnings_shown: bool,
 }
 
 impl DatasourceReport {
     /// The warnings the report shows: none when they were shown before the run.
-    pub fn warnings_to_show(&self) -> &[Warning] {
+    pub(crate) fn warnings_to_show(&self) -> &[Warning] {
         if self.warnings_shown {
             &[]
         } else {

@@ -3,8 +3,8 @@
 //!
 //! Everything up to the plan is read-only, so a run with conflicts on any datasource
 //! changes nothing anywhere. The lock is taken before reading and given back on every
-//! path: by [`Staged::apply`] or [`Staged::release`], or by the server when the session's
-//! connection goes away.
+//! path: by [`Staged::apply_with`] or [`Staged::release`], or by the server when the
+//! session's connection goes away.
 
 mod apply;
 mod render;
@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 const LOCK_RETRY: Duration = Duration::from_millis(500);
 
 /// One datasource, read and planned, still holding its session (and the migration lock,
-/// if it was asked for). Consume it with [`Staged::apply`] or [`Staged::release`].
+/// if it was asked for). Consume it with [`Staged::apply_with`] or [`Staged::release`].
 pub struct Staged {
     pub(crate) session: Session,
     /// What gives the lock back; `None` when no lock was taken.

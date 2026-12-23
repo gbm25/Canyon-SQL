@@ -41,7 +41,6 @@ pub(super) fn render_ops<D: DdlDialect>(
     let mut out = Vec::with_capacity(ops.len());
     for planned in ops {
         let ctx = Ctx {
-            server: catalog.server,
             default_schema: &catalog.default_schema,
             no_backslash_escapes: catalog.no_backslash_escapes,
             actual: &state,
@@ -142,7 +141,10 @@ mod tests {
 
     #[test]
     fn an_op_that_does_not_fit_the_database_is_an_error() {
-        let ops = [planned(Op::DropTable(q("nowhere")))];
+        let ops = [planned(Op::DropColumn {
+            table: q("nowhere"),
+            column: id("id"),
+        })];
         let err =
             render_ops::<PgDialect>(&ops, &catalog(SchemaModel::default()), "ds").unwrap_err();
         assert!(matches!(err, MigrationError::Lower { .. }), "{err:?}");
