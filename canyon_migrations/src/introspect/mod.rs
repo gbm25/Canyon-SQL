@@ -10,6 +10,8 @@ mod pg;
 pub(crate) mod version;
 
 use crate::dialect::{DdlDialect, DdlWriter};
+#[cfg(feature = "mysql")]
+use crate::error::{ServerCode, server_code};
 use crate::model::{
     ColumnDef, ColumnDefault, ColumnExtra, ForeignKey, ForeignKeyExtra, Generated, Ident, Logical,
     NativeType, PrimaryKey, QualifiedName, SchemaModel, TableDef, UniqueKey,
@@ -317,18 +319,11 @@ pub(crate) enum Unreadable {
 /// `Some` when `error` says `INNODB_FOREIGN` can't be read; any other error is `None`.
 #[cfg(feature = "mysql")]
 fn unreadable(error: &CanyonError) -> Option<Unreadable> {
-    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(e) = next {
-        if let Some(mysql_async::Error::Server(m)) = e.downcast_ref() {
-            return match m.code {
-                1227 | 1142 | 1044 => Some(Unreadable::NoRight),
-                1109 => Some(Unreadable::NoView),
-                _ => None,
-            };
-        }
-        next = e.source();
+    match server_code(error)? {
+        ServerCode::Mysql(1227 | 1142 | 1044) => Some(Unreadable::NoRight),
+        ServerCode::Mysql(1109) => Some(Unreadable::NoView),
+        _ => None,
     }
-    None
 }
 
 /// `db/name` of every named foreign key `model` has, as `INNODB_FOREIGN` writes its `ID`

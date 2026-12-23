@@ -15,172 +15,211 @@ use std::collections::{BTreeMap, btree_map::Entry};
 /// foreign keys (target, types, a key as the target, unique names), UNIQUE names and
 /// the row size.
 pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> Vec<Conflict> {
-    let mut out = Vec::new();
-    let mut push = |issue| out.push(Conflict::InvalidModel(issue));
-
-    // Compares `schema.table`, whole
     let tables: Vec<&TableDef> = desired.tables.values().collect();
+    let mut issues = case_collisions(&tables);
+    for table in &tables {
+        nullable_keys(table, &mut issues);
+        column_limits::<D>(table, &mut issues);
+        foreign_key_targets::<D>(table, desired, actual, &mut issues);
+        key_sizes::<D>(table, &mut issues);
+        row_size::<D>(table, &mut issues);
+    }
+    duplicate_names(&tables, &mut issues);
+    issues.into_iter().map(Conflict::InvalidModel).collect()
+}
+
+/// Two tables whose `schema.table` differ only in case.
+fn case_collisions(tables: &[&TableDef]) -> Vec<ModelIssue> {
+    let mut issues = Vec::new();
     for (i, a) in tables.iter().enumerate() {
         for b in &tables[i + 1..] {
             if a.name.to_string().eq_ignore_ascii_case(&b.name.to_string()) {
-                push(ModelIssue::CaseCollision {
+                issues.push(ModelIssue::CaseCollision {
                     first: a.name.clone(),
                     second: b.name.clone(),
                 });
             }
         }
     }
+    issues
+}
 
-    for table in &tables {
-        let key_columns: Vec<_> = table
-            .primary_key
-            .iter()
-            .flat_map(|pk| pk.columns.iter())
-            .chain(table.foreign_keys.iter().flat_map(|fk| fk.columns.iter()))
-            .chain(table.unique_keys.iter().flat_map(|u| u.columns.iter()))
-            .collect();
-        // PostgreSQL and MySQL make a key column NOT NULL on their own, SQL Server refuses
-        for c in &table.columns {
-            if c.nullable
-                && table
-                    .primary_key
-                    .as_ref()
-                    .is_some_and(|pk| pk.columns.contains(&c.name))
+/// Nullable primary key columns. PostgreSQL and MySQL make a key column NOT NULL on their
+/// own, SQL Server refuses.
+fn nullable_keys(table: &TableDef, issues: &mut Vec<ModelIssue>) {
+    for c in &table.columns {
+        if c.nullable
+            && table
+                .primary_key
+                .as_ref()
+                .is_some_and(|pk| pk.columns.contains(&c.name))
+        {
+            issues.push(ModelIssue::NullableKey {
+                table: table.name.clone(),
+                column: c.name.clone(),
+            });
+        }
+    }
+}
+
+/// Lengths and precisions over `D`'s limits; a text in a key may need a length.
+fn column_limits<D: DdlDialect>(table: &TableDef, issues: &mut Vec<ModelIssue>) {
+    let key_columns: Vec<_> = table
+        .primary_key
+        .iter()
+        .flat_map(|pk| pk.columns.iter())
+        .chain(table.foreign_keys.iter().flat_map(|fk| fk.columns.iter()))
+        .chain(table.unique_keys.iter().flat_map(|u| u.columns.iter()))
+        .collect();
+    for column in &table.columns {
+        let Logical::Known(ty) = column.ty else {
+            continue;
+        };
+        let is_key = key_columns.contains(&&column.name);
+        let limit = match ty {
+            SqlType::Text { max_len: Some(0) } => Some(Limit::ZeroLength),
+            SqlType::Text { max_len: None } if is_key && D::TEXT_KEY_NEEDS_LENGTH => {
+                Some(Limit::TextKeyNeedsLength)
+            }
+            SqlType::Text { max_len: Some(n) } => (D::MAX_KEY_LENGTH)
+                .filter(|max| is_key && n > *max)
+                .map(Limit::KeyLength)
+                .or((n > D::MAX_LENGTH).then_some(Limit::Length(D::MAX_LENGTH))),
+            SqlType::Time { precision } | SqlType::Timestamp { precision }
+                if precision > D::MAX_PRECISION =>
             {
-                push(ModelIssue::NullableKey {
+                Some(Limit::Precision(D::MAX_PRECISION))
+            }
+            _ => None,
+        };
+        if let Some(limit) = limit {
+            issues.push(ModelIssue::Limit {
+                table: table.name.clone(),
+                column: column.name.clone(),
+                limit,
+                database: D::NAME,
+            });
+        }
+    }
+}
+
+/// Each foreign key's target: the columns exist (in the model or the database), have the
+/// same types, and are a key there.
+fn foreign_key_targets<D: DdlDialect>(
+    table: &TableDef,
+    desired: &SchemaModel,
+    actual: &SchemaModel,
+    issues: &mut Vec<ModelIssue>,
+) {
+    for fk in &table.foreign_keys {
+        let target = desired
+            .table(&fk.ref_table)
+            .or_else(|| actual.table(&fk.ref_table));
+        for (column, target_column) in fk.columns.iter().zip(&fk.ref_columns) {
+            let target_col =
+                target.and_then(|t| t.columns.iter().find(|c| &c.name == target_column));
+            match (target_col, table.columns.iter().find(|c| &c.name == column)) {
+                (None, _) => issues.push(ModelIssue::ForeignKeyTarget {
                     table: table.name.clone(),
-                    column: c.name.clone(),
-                });
+                    column: column.clone(),
+                    target: fk.ref_table.clone(),
+                    target_column: target_column.clone(),
+                }),
+                (Some(t), Some(c)) if t.ty != c.ty => issues.push(ModelIssue::ForeignKeyType {
+                    table: table.name.clone(),
+                    column: column.clone(),
+                    column_type: shown::<D>(c),
+                    target: fk.ref_table.clone(),
+                    target_column: target_column.clone(),
+                    target_type: shown::<D>(t),
+                }),
+                _ => {}
             }
         }
-        for column in &table.columns {
-            let Logical::Known(ty) = column.ty else {
-                continue;
+        // A foreign key points at the primary key, a declared UNIQUE, or a UNIQUE
+        // the database has and keeps: Canyon drops its own once no longer declared,
+        // on a table it manages (decided here, before the diff). Same columns in
+        // any order (the pairs fix the mapping); a missing column is reported above.
+        if let Some(t) = target
+            && fk
+                .ref_columns
+                .iter()
+                .all(|r| t.columns.iter().any(|c| &c.name == r))
+        {
+            let on_ref = |columns: &[Ident]| Backs::Exact.covers(columns, &fk.ref_columns);
+            let is_key = (t.primary_key.as_ref()).is_some_and(|pk| on_ref(&pk.columns));
+            let declared = (desired.table(&fk.ref_table))
+                .is_some_and(|d| d.unique_keys.iter().any(|u| on_ref(&u.columns)));
+            let managed = desired.table(&fk.ref_table).is_some();
+            let kept = |u: &UniqueKey| {
+                !managed || (u.name.as_ref()).is_some_and(|n| !is_canyon_unique(n, &u.columns))
             };
-            let is_key = key_columns.contains(&&column.name);
-            let limit = match ty {
-                SqlType::Text { max_len: Some(0) } => Some(Limit::ZeroLength),
-                SqlType::Text { max_len: None } if is_key && D::TEXT_KEY_NEEDS_LENGTH => {
-                    Some(Limit::TextKeyNeedsLength)
-                }
-                SqlType::Text { max_len: Some(n) } => (D::MAX_KEY_LENGTH)
-                    .filter(|max| is_key && n > *max)
-                    .map(Limit::KeyLength)
-                    .or((n > D::MAX_LENGTH).then_some(Limit::Length(D::MAX_LENGTH))),
-                SqlType::Time { precision } | SqlType::Timestamp { precision }
-                    if precision > D::MAX_PRECISION =>
-                {
-                    Some(Limit::Precision(D::MAX_PRECISION))
-                }
-                _ => None,
-            };
-            if let Some(limit) = limit {
-                push(ModelIssue::Limit {
-                    table: table.name.clone(),
-                    column: column.name.clone(),
-                    limit,
-                    database: D::NAME,
-                });
-            }
-        }
-        for fk in &table.foreign_keys {
-            let target = desired
+            let db_unique = actual
                 .table(&fk.ref_table)
-                .or_else(|| actual.table(&fk.ref_table));
-            for (column, target_column) in fk.columns.iter().zip(&fk.ref_columns) {
-                let target_col =
-                    target.and_then(|t| t.columns.iter().find(|c| &c.name == target_column));
-                match (target_col, table.columns.iter().find(|c| &c.name == column)) {
-                    (None, _) => push(ModelIssue::ForeignKeyTarget {
-                        table: table.name.clone(),
-                        column: column.clone(),
-                        target: fk.ref_table.clone(),
-                        target_column: target_column.clone(),
-                    }),
-                    (Some(t), Some(c)) if t.ty != c.ty => push(ModelIssue::ForeignKeyType {
-                        table: table.name.clone(),
-                        column: column.clone(),
-                        column_type: shown::<D>(c),
-                        target: fk.ref_table.clone(),
-                        target_column: target_column.clone(),
-                        target_type: shown::<D>(t),
-                    }),
-                    _ => {}
-                }
-            }
-            // A foreign key points at the primary key, a declared UNIQUE, or a UNIQUE
-            // the database has and keeps: Canyon drops its own once no longer declared,
-            // on a table it manages (decided here, before the diff). Same columns in
-            // any order (the pairs fix the mapping); a missing column is reported above.
-            if let Some(t) = target
-                && fk
-                    .ref_columns
-                    .iter()
-                    .all(|r| t.columns.iter().any(|c| &c.name == r))
-            {
-                let on_ref = |columns: &[Ident]| Backs::Exact.covers(columns, &fk.ref_columns);
-                let is_key = (t.primary_key.as_ref()).is_some_and(|pk| on_ref(&pk.columns));
-                let declared = (desired.table(&fk.ref_table))
-                    .is_some_and(|d| d.unique_keys.iter().any(|u| on_ref(&u.columns)));
-                let managed = desired.table(&fk.ref_table).is_some();
-                let kept = |u: &UniqueKey| {
-                    !managed || (u.name.as_ref()).is_some_and(|n| !is_canyon_unique(n, &u.columns))
-                };
-                let db_unique = actual
-                    .table(&fk.ref_table)
-                    .is_some_and(|a| (a.unique_keys.iter()).any(|u| on_ref(&u.columns) && kept(u)));
-                if !is_key && !declared && !db_unique {
-                    push(ModelIssue::ForeignKeyNotKey {
-                        table: table.name.clone(),
-                        columns: fk.columns.clone(),
-                        target: fk.ref_table.clone(),
-                    });
-                }
-            }
-        }
-        // A one-column key is held to the `length` limit above
-        let keys = (table.primary_key.iter())
-            .map(|pk| (&pk.columns, D::MAX_PRIMARY_KEY_BYTES))
-            .chain((table.unique_keys.iter()).map(|u| (&u.columns, D::MAX_UNIQUE_KEY_BYTES)))
-            .chain((table.foreign_keys.iter()).map(|fk| (&fk.columns, D::MAX_FOREIGN_KEY_BYTES)));
-        for (columns, max) in keys {
-            let Some(max) = max.filter(|_| columns.len() > 1) else {
-                continue;
-            };
-            let bytes = key_bytes::<D>(table, columns);
-            if bytes > max {
-                push(ModelIssue::KeyTooLong {
+                .is_some_and(|a| (a.unique_keys.iter()).any(|u| on_ref(&u.columns) && kept(u)));
+            if !is_key && !declared && !db_unique {
+                issues.push(ModelIssue::ForeignKeyNotKey {
                     table: table.name.clone(),
-                    columns: columns.clone(),
-                    bytes,
-                    max,
-                    database: D::NAME,
-                });
-            }
-        }
-        if let Some(max) = D::MAX_ROW_BYTES {
-            let bytes = mysql_row_bytes(table);
-            if bytes > max {
-                push(ModelIssue::RowTooLarge {
-                    table: table.name.clone(),
-                    bytes,
-                    max,
-                    database: D::NAME,
+                    columns: fk.columns.clone(),
+                    target: fk.ref_table.clone(),
                 });
             }
         }
     }
+}
 
-    // Constraint names are unique per schema on SQL Server and per database on MySQL
+/// Keys of several columns longer than `D` allows. A one-column key is held to the
+/// `length` limit ([`column_limits`]).
+fn key_sizes<D: DdlDialect>(table: &TableDef, issues: &mut Vec<ModelIssue>) {
+    let keys = (table.primary_key.iter())
+        .map(|pk| (&pk.columns, D::MAX_PRIMARY_KEY_BYTES))
+        .chain((table.unique_keys.iter()).map(|u| (&u.columns, D::MAX_UNIQUE_KEY_BYTES)))
+        .chain((table.foreign_keys.iter()).map(|fk| (&fk.columns, D::MAX_FOREIGN_KEY_BYTES)));
+    for (columns, max) in keys {
+        let Some(max) = max.filter(|_| columns.len() > 1) else {
+            continue;
+        };
+        let bytes = key_bytes::<D>(table, columns);
+        if bytes > max {
+            issues.push(ModelIssue::KeyTooLong {
+                table: table.name.clone(),
+                columns: columns.clone(),
+                bytes,
+                max,
+                database: D::NAME,
+            });
+        }
+    }
+}
+
+/// A row larger than `D` allows (MySQL).
+fn row_size<D: DdlDialect>(table: &TableDef, issues: &mut Vec<ModelIssue>) {
+    if let Some(max) = D::MAX_ROW_BYTES {
+        let bytes = mysql_row_bytes(table);
+        if bytes > max {
+            issues.push(ModelIssue::RowTooLarge {
+                table: table.name.clone(),
+                bytes,
+                max,
+                database: D::NAME,
+            });
+        }
+    }
+}
+
+/// Two foreign keys or two UNIQUEs with the same name in one schema. Constraint names are
+/// unique per schema on SQL Server and per database on MySQL; UNIQUE names are index names
+/// on PostgreSQL and object names on SQL Server: one per schema.
+fn duplicate_names(tables: &[&TableDef], issues: &mut Vec<ModelIssue>) {
     let mut fk_names: BTreeMap<(Option<Ident>, Ident), QualifiedName> = BTreeMap::new();
-    for table in &tables {
+    for table in tables {
         for fk in &table.foreign_keys {
             let name = fk_name_of(&table.name, fk);
             match fk_names.entry((table.name.schema.clone(), name.clone())) {
                 Entry::Vacant(slot) => {
                     slot.insert(table.name.clone());
                 }
-                Entry::Occupied(slot) => push(ModelIssue::DuplicateForeignKeyName {
+                Entry::Occupied(slot) => issues.push(ModelIssue::DuplicateForeignKeyName {
                     name,
                     first: slot.get().clone(),
                     second: table.name.clone(),
@@ -188,17 +227,15 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
             }
         }
     }
-    // UNIQUE names are index names on PostgreSQL and object names on SQL Server: one
-    // per schema
     let mut uq_names: BTreeMap<(Option<Ident>, Ident), QualifiedName> = BTreeMap::new();
-    for table in &tables {
+    for table in tables {
         for u in &table.unique_keys {
             let name = uq_name_of(&table.name, u);
             match uq_names.entry((table.name.schema.clone(), name.clone())) {
                 Entry::Vacant(slot) => {
                     slot.insert(table.name.clone());
                 }
-                Entry::Occupied(slot) => push(ModelIssue::DuplicateUniqueName {
+                Entry::Occupied(slot) => issues.push(ModelIssue::DuplicateUniqueName {
                     name,
                     first: slot.get().clone(),
                     second: table.name.clone(),
@@ -206,7 +243,6 @@ pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> V
             }
         }
     }
-    out
 }
 
 /// `column`'s type as this backend writes it, with Canyon's type.
@@ -962,6 +998,37 @@ mod tests {
                 ModelIssue::DuplicateForeignKeyName { .. }
             )]
         ));
+    }
+
+    /// Case collisions first, then each table's checks, then the duplicate names.
+    #[test]
+    #[cfg(feature = "postgres")]
+    fn issues_come_in_check_order() {
+        let m = models(vec![
+            TableDef::builder("A", "player")
+                .column("id", SqlType::Int, true)
+                .primary_key(None)
+                .build()
+                .unwrap(),
+            TableDef::builder("B", "Player")
+                .column("id", SqlType::Int, false)
+                .build()
+                .unwrap(),
+            self_reference("a_b", "c", None),
+            self_reference("a", "b_c", None),
+        ]);
+        let found = issues::<PgDialect>(&m);
+        assert!(
+            matches!(
+                found[..],
+                [
+                    Conflict::InvalidModel(ModelIssue::CaseCollision { .. }),
+                    Conflict::InvalidModel(ModelIssue::NullableKey { .. }),
+                    Conflict::InvalidModel(ModelIssue::DuplicateForeignKeyName { .. }),
+                ]
+            ),
+            "{found:?}"
+        );
     }
 
     #[test]

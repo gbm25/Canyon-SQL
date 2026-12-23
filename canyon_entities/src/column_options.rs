@@ -180,6 +180,8 @@ fn suggestion(name: &str) -> Option<&'static str> {
         .map(|(k, _)| k)
 }
 
+/// Levenshtein distance, by chars. `canyon_migrations` has its own copy (flag typos):
+/// this crate depends on no other Canyon crate, so there's no common place for it.
 fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
@@ -217,6 +219,17 @@ mod tests {
             fk.entity.to_token_stream().to_string().replace(' ', ""),
             fk.field.to_string(),
         )
+    }
+
+    #[test]
+    fn edit_distance_counts_single_char_edits() {
+        assert_eq!(edit_distance("", ""), 0);
+        assert_eq!(edit_distance("unique", "unique"), 0);
+        assert_eq!(edit_distance("uniqeu", "unique"), 2);
+        assert_eq!(edit_distance("lenght", "length"), 2);
+        assert_eq!(edit_distance("nam", "name"), 1);
+        assert_eq!(edit_distance("", "name"), 4);
+        assert_eq!(edit_distance("é", "e"), 1);
     }
 
     #[test]

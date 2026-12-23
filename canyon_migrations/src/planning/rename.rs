@@ -149,224 +149,305 @@ fn fits(old: &TableDef, new: &TableDef, threshold: u8) -> bool {
 /// end up in `unmanaged`: a snapshot has one for every table, and a model built from the
 /// database has one only for tables an old `canyon_memory` row named. Tables someone made
 /// by hand are never diffed or dropped, apart from a same-name match.
+///
+/// The rules run in the module doc's order, with the user's answers between "same name"
+/// and the guess; each takes the tables the earlier ones left.
 pub(crate) fn resolve(
     previous: &SchemaModel,
     desired: &SchemaModel,
     actual: &SchemaModel,
     decisions: &Decisions,
 ) -> (Renames, Vec<Conflict>) {
-    let mut renames = Renames::default();
-    let mut conflicts = Vec::new();
-    let mut old_left: BTreeSet<&QualifiedName> = previous.tables.keys().collect();
-    let mut new_left: BTreeSet<&QualifiedName> = desired.tables.keys().collect();
-    let mut pairs: Vec<(&TableDef, &TableDef)> = Vec::new();
+    let mut m = Matching::new(previous, desired, actual, decisions);
+    m.same_struct();
+    m.same_name();
+    m.answers();
+    let lost = m.shared_columns();
+    m.lost_structs(lost);
+    m.finish()
+}
 
-    // An entity the previous model has: a struct with history
-    let known = |e: &str| {
-        (previous.tables.values()).any(|o| o.entity.as_deref().is_some_and(|oe| same_entity(oe, e)))
-    };
-    // The user's answer for `old`: `Some(new name)`, or `None` ("not a rename")
-    let answer = |old: &QualifiedName| decisions.table_renames.get(old);
-    // Leaves the choice to the user: `AmbiguousTableRename` for `old` with these candidates
-    // ("not a rename" keeps the table on its name)
-    let mut ask = |old: &QualifiedName, candidates: &[&QualifiedName]| {
-        conflicts.push(Conflict::AmbiguousTableRename {
+/// The tables no rule has matched yet, and what the rules found so far.
+struct Matching<'a> {
+    previous: &'a SchemaModel,
+    desired: &'a SchemaModel,
+    actual: &'a SchemaModel,
+    decisions: &'a Decisions,
+    old_left: BTreeSet<&'a QualifiedName>,
+    new_left: BTreeSet<&'a QualifiedName>,
+    /// Matched tables, whose columns are compared at the end.
+    pairs: Vec<(&'a TableDef, &'a TableDef)>,
+    renames: Renames,
+    conflicts: Vec<Conflict>,
+}
+
+impl<'a> Matching<'a> {
+    fn new(
+        previous: &'a SchemaModel,
+        desired: &'a SchemaModel,
+        actual: &'a SchemaModel,
+        decisions: &'a Decisions,
+    ) -> Self {
+        Matching {
+            previous,
+            desired,
+            actual,
+            decisions,
+            old_left: previous.tables.keys().collect(),
+            new_left: desired.tables.keys().collect(),
+            pairs: Vec::new(),
+            renames: Renames::default(),
+            conflicts: Vec::new(),
+        }
+    }
+
+    /// An entity the previous model has: a struct with history.
+    fn known(&self, e: &str) -> bool {
+        (self.previous.tables.values())
+            .any(|o| o.entity.as_deref().is_some_and(|oe| same_entity(oe, e)))
+    }
+
+    /// The user's answer for `old`: `Some(new name)`, or `None` ("not a rename").
+    fn answer(&self, old: &QualifiedName) -> Option<&'a Option<QualifiedName>> {
+        self.decisions.table_renames.get(old)
+    }
+
+    /// Leaves the choice to the user: `AmbiguousTableRename` for `old` with these
+    /// candidates ("not a rename" keeps the table on its name).
+    fn ask(&mut self, old: &QualifiedName, candidates: &[&QualifiedName]) {
+        self.conflicts.push(Conflict::AmbiguousTableRename {
             old: old.clone(),
             candidates: candidates.iter().map(|c| (*c).clone()).collect(),
         });
-    };
-
-    // 1. same struct, one each way: a bare old name matching two paths decides nothing
-    for old in old_left.clone() {
-        let Some(old_entity) = &previous.tables[old].entity else {
-            continue;
-        };
-        if answer(old).is_some() {
-            continue;
-        }
-        let found: Vec<(&QualifiedName, &str)> = (new_left.iter())
-            .filter_map(|n| {
-                let e = desired.tables[*n].entity.as_deref()?;
-                same_entity(old_entity, e).then_some((*n, e))
-            })
-            .collect();
-        let [(new, new_entity)] = found[..] else {
-            continue;
-        };
-        let back = (old_left.iter())
-            .filter(|o| {
-                previous.tables[**o]
-                    .entity
-                    .as_deref()
-                    .is_some_and(|e| same_entity(e, new_entity))
-            })
-            .count();
-        if back != 1 {
-            continue;
-        }
-        let name_to_a_new_struct = old != new
-            && (desired.tables.get(old))
-                .and_then(|t| t.entity.as_deref())
-                .is_some_and(|e| !known(e));
-        old_left.remove(old);
-        new_left.remove(new);
-        if name_to_a_new_struct {
-            new_left.remove(old);
-            ask(old, &[new]);
-            continue;
-        }
-        pairs.push((&previous.tables[old], &desired.tables[new]));
-        pair(old, new, &mut renames);
     }
 
-    // 2. same name, unless the old struct is still wanted elsewhere (moved to another
-    // module, so rule 1 missed it) and a struct with no history takes its name
-    for name in new_left.clone() {
-        let kept = match answer(name) {
-            Some(Some(to)) if to != name => continue,
-            Some(_) => true,
-            None => false,
-        };
-        if !old_left.contains(name) {
-            continue;
-        }
-        let old_entity = previous.tables[name].entity.as_deref();
-        let new_entity = desired.tables[name].entity.as_deref();
-        // the old struct's name elsewhere: every one of them is a candidate
-        let moved: Vec<&QualifiedName> = match (old_entity, new_entity) {
-            (Some(o), Some(n)) if !kept && last(o) != last(n) && !known(n) => (new_left.iter())
-                .filter(|m| {
-                    **m != name
-                        && desired.tables[**m]
-                            .entity
-                            .as_deref()
-                            .is_some_and(|e| last(e) == last(o))
-                })
-                .copied()
-                .collect(),
-            _ => Vec::new(),
-        };
-        old_left.remove(name);
-        new_left.remove(name);
-        if !moved.is_empty() {
-            for m in &moved {
-                new_left.remove(*m);
-            }
-            ask(name, &moved);
-            continue;
-        }
-        pairs.push((&previous.tables[name], &desired.tables[name]));
+    /// `old` is `new` now: its columns get compared, and the rename (or move) is planned.
+    fn matched(&mut self, old: &'a QualifiedName, new: &'a QualifiedName) {
+        self.new_left.remove(new);
+        self.pairs
+            .push((&self.previous.tables[old], &self.desired.tables[new]));
+        pair(old, new, &mut self.renames);
     }
 
-    // answers, for old tables rules 1 and 2 didn't match. A target that is gone or taken is
-    // ignored and the heuristics decide.
-    for (old, answer) in &decisions.table_renames {
-        if !old_left.contains(old) {
-            continue;
-        }
-        match answer {
-            Some(new) => {
-                let Some(new) = new_left.get(new).copied() else {
-                    continue;
-                };
-                pairs.push((&previous.tables[old], &desired.tables[new]));
-                pair(old, new, &mut renames);
-                new_left.remove(new);
-            }
-            None => renames.unmanaged.push(old.clone()),
-        }
-        old_left.remove(old);
-    }
-
-    // 3. shared columns, unique both ways. `back` counts over every leftover old table,
-    // not just the ones not visited yet.
-    // A rename needs the old table in the database and the new name free there, unless an
-    // earlier run (MySQL) stopped partway: the old name is gone and its move or rename
-    // already ran, so the pair lets the plan continue from there
-    let threshold = decisions.inferred_rename_threshold;
-    let in_db = |n: &QualifiedName| actual.table(n).is_some();
-    let halfway = |o: &QualifiedName, n: &QualifiedName| {
-        let moved = QualifiedName {
-            schema: n.schema.clone(),
-            name: o.name.clone(),
-        };
-        !in_db(o) && (in_db(n) || in_db(&moved))
-    };
-    let can_pair = |o: &QualifiedName, n: &QualifiedName| (in_db(o) && !in_db(n)) || halfway(o, n);
-    let rule3: BTreeSet<&QualifiedName> = (old_left.iter().copied())
-        .filter(|o| previous.tables[*o].entity.is_some())
-        .collect();
-    let mut lost: Vec<&QualifiedName> = Vec::new();
-    for old in old_left.clone() {
-        let old_table = &previous.tables[old];
-        old_left.remove(old);
-        if old_table.entity.is_none() {
-            continue;
-        }
-        let cands: Vec<QualifiedName> = (new_left.iter())
-            .filter(|n| can_pair(old, n) && fits(old_table, &desired.tables[**n], threshold))
-            .map(|n| (*n).clone())
-            .collect();
-        let unique = match cands.as_slice() {
-            [] => {
-                lost.push(old);
+    /// Rule 1: same struct, one each way. A bare old name matching two paths decides
+    /// nothing.
+    fn same_struct(&mut self) {
+        let (previous, desired) = (self.previous, self.desired);
+        for old in self.old_left.clone() {
+            let Some(old_entity) = &previous.tables[old].entity else {
+                continue;
+            };
+            if self.answer(old).is_some() {
                 continue;
             }
-            [new] => {
-                let new_table = &desired.tables[new];
-                let back = (rule3.iter())
-                    .filter(|o| {
-                        can_pair(o, new) && fits(&previous.tables[**o], new_table, threshold)
-                    })
-                    .count();
-                (back == 1).then_some(new_table)
+            let found: Vec<(&QualifiedName, &str)> = (self.new_left.iter())
+                .filter_map(|n| {
+                    let e = desired.tables[*n].entity.as_deref()?;
+                    same_entity(old_entity, e).then_some((*n, e))
+                })
+                .collect();
+            let [(new, new_entity)] = found[..] else {
+                continue;
+            };
+            let back = (self.old_left.iter())
+                .filter(|o| {
+                    previous.tables[**o]
+                        .entity
+                        .as_deref()
+                        .is_some_and(|e| same_entity(e, new_entity))
+                })
+                .count();
+            if back != 1 {
+                continue;
             }
-            _ => None,
+            let name_to_a_new_struct = old != new
+                && (desired.tables.get(old))
+                    .and_then(|t| t.entity.as_deref())
+                    .is_some_and(|e| !self.known(e));
+            self.old_left.remove(old);
+            self.new_left.remove(new);
+            if name_to_a_new_struct {
+                self.new_left.remove(old);
+                self.ask(old, &[new]);
+                continue;
+            }
+            self.matched(old, new);
+        }
+    }
+
+    /// Rule 2: same name, unless the old struct is still wanted elsewhere (moved to
+    /// another module, so rule 1 missed it) and a struct with no history takes its name.
+    fn same_name(&mut self) {
+        let (previous, desired) = (self.previous, self.desired);
+        for name in self.new_left.clone() {
+            let kept = match self.answer(name) {
+                Some(Some(to)) if to != name => continue,
+                Some(_) => true,
+                None => false,
+            };
+            if !self.old_left.contains(name) {
+                continue;
+            }
+            let old_entity = previous.tables[name].entity.as_deref();
+            let new_entity = desired.tables[name].entity.as_deref();
+            // the old struct's name elsewhere: every one of them is a candidate
+            let moved: Vec<&QualifiedName> = match (old_entity, new_entity) {
+                (Some(o), Some(n)) if !kept && last(o) != last(n) && !self.known(n) => {
+                    (self.new_left.iter())
+                        .filter(|m| {
+                            **m != name
+                                && desired.tables[**m]
+                                    .entity
+                                    .as_deref()
+                                    .is_some_and(|e| last(e) == last(o))
+                        })
+                        .copied()
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            self.old_left.remove(name);
+            self.new_left.remove(name);
+            if !moved.is_empty() {
+                for m in &moved {
+                    self.new_left.remove(*m);
+                }
+                self.ask(name, &moved);
+                continue;
+            }
+            self.pairs
+                .push((&previous.tables[name], &desired.tables[name]));
+        }
+    }
+
+    /// The user's answers, for old tables rules 1 and 2 didn't match. A target that is
+    /// gone or taken is ignored and the heuristics decide.
+    fn answers(&mut self) {
+        for (old, answer) in &self.decisions.table_renames {
+            if !self.old_left.contains(old) {
+                continue;
+            }
+            match answer {
+                Some(new) => {
+                    let Some(new) = self.new_left.get(new).copied() else {
+                        continue;
+                    };
+                    self.matched(old, new);
+                }
+                None => self.renames.unmanaged.push(old.clone()),
+            }
+            self.old_left.remove(old);
+        }
+    }
+
+    /// A rename needs the old table in the database and the new name free there, unless
+    /// an earlier run (MySQL) stopped partway: the old name is gone and its move or rename
+    /// already ran, so the pair lets the plan continue from there.
+    fn can_pair(&self, old: &QualifiedName, new: &QualifiedName) -> bool {
+        let in_db = |n: &QualifiedName| self.actual.table(n).is_some();
+        if in_db(old) {
+            return !in_db(new);
+        }
+        let moved = QualifiedName {
+            schema: new.schema.clone(),
+            name: old.name.clone(),
         };
-        match unique {
-            Some(new_table) if decisions.allow_inferred_renames => {
-                let new = &new_table.name;
-                renames.inferred.push(Guess {
-                    from: old.clone(),
-                    to: new.clone(),
-                    shared: shared(old_table, new_table),
-                    counted: counted(old_table).count(),
-                });
-                pairs.push((old_table, new_table));
-                pair(old, new, &mut renames);
-                new_left.remove(new);
-            }
-            _ => ask(old, &cands.iter().collect::<Vec<_>>()),
-        }
+        in_db(new) || in_db(&moved)
     }
 
-    // 4. a table that lost its struct, still in the database, and a new entity table not
-    // there yet sharing a column besides the key: a struct moved and its table renamed, or
-    // two unrelated changes? The user says. Otherwise it's just no longer managed
-    let fresh: Vec<&QualifiedName> = (new_left.iter())
-        .filter(|n| desired.tables[**n].entity.is_some() && actual.table(n).is_none())
-        .copied()
-        .collect();
-    for old in lost {
-        let old_table = &previous.tables[old];
-        let candidates: Vec<QualifiedName> = (fresh.iter())
-            .filter(|n| shared(old_table, &desired.tables[**n]) > 0)
-            .map(|n| (*n).clone())
+    /// Rule 3: shared columns, unique both ways. `back` counts over every leftover old
+    /// table, not just the ones not visited yet. Gives the old tables with no candidate,
+    /// for rule 4.
+    fn shared_columns(&mut self) -> Vec<&'a QualifiedName> {
+        let (previous, desired) = (self.previous, self.desired);
+        let threshold = self.decisions.inferred_rename_threshold;
+        let rule3: BTreeSet<&QualifiedName> = (self.old_left.iter().copied())
+            .filter(|o| previous.tables[*o].entity.is_some())
             .collect();
-        if candidates.is_empty() || actual.table(old).is_none() {
-            renames.unmanaged.push(old.clone());
-        } else {
-            conflicts.push(Conflict::AmbiguousTableRename {
-                old: old.clone(),
-                candidates,
-            });
+        let mut lost: Vec<&QualifiedName> = Vec::new();
+        for old in self.old_left.clone() {
+            let old_table = &previous.tables[old];
+            self.old_left.remove(old);
+            if old_table.entity.is_none() {
+                continue;
+            }
+            let cands: Vec<&QualifiedName> = (self.new_left.iter())
+                .filter(|n| {
+                    self.can_pair(old, n) && fits(old_table, &desired.tables[**n], threshold)
+                })
+                .copied()
+                .collect();
+            let unique = match cands[..] {
+                [] => {
+                    lost.push(old);
+                    continue;
+                }
+                [new] => {
+                    let new_table = &desired.tables[new];
+                    let back = (rule3.iter())
+                        .filter(|o| {
+                            self.can_pair(o, new)
+                                && fits(&previous.tables[**o], new_table, threshold)
+                        })
+                        .count();
+                    (back == 1).then_some(new)
+                }
+                _ => None,
+            };
+            match unique {
+                Some(new) if self.decisions.allow_inferred_renames => {
+                    let new_table = &desired.tables[new];
+                    self.renames.inferred.push(Guess {
+                        from: old.clone(),
+                        to: new.clone(),
+                        shared: shared(old_table, new_table),
+                        counted: counted(old_table).count(),
+                    });
+                    self.matched(old, new);
+                }
+                _ => self.ask(old, &cands),
+            }
+        }
+        lost
+    }
+
+    /// Rule 4: a table that lost its struct, still in the database, and a new entity
+    /// table not there yet sharing a column besides the key: a struct moved and its table
+    /// renamed, or two unrelated changes? The user says. Otherwise it's just no longer
+    /// managed.
+    fn lost_structs(&mut self, lost: Vec<&'a QualifiedName>) {
+        let (previous, desired, actual) = (self.previous, self.desired, self.actual);
+        let fresh: Vec<&QualifiedName> = (self.new_left.iter())
+            .filter(|n| desired.tables[**n].entity.is_some() && actual.table(n).is_none())
+            .copied()
+            .collect();
+        for old in lost {
+            let old_table = &previous.tables[old];
+            let candidates: Vec<&QualifiedName> = (fresh.iter())
+                .filter(|n| shared(old_table, &desired.tables[**n]) > 0)
+                .copied()
+                .collect();
+            if candidates.is_empty() || actual.table(old).is_none() {
+                self.renames.unmanaged.push(old.clone());
+            } else {
+                self.ask(old, &candidates);
+            }
         }
     }
 
-    for (old, new) in pairs {
-        columns(old, new, decisions, &mut renames, &mut conflicts);
+    /// Compares the columns of every matched pair.
+    fn finish(mut self) -> (Renames, Vec<Conflict>) {
+        for (old, new) in self.pairs {
+            columns(
+                old,
+                new,
+                self.decisions,
+                &mut self.renames,
+                &mut self.conflicts,
+            );
+        }
+        (self.renames, self.conflicts)
     }
-    (renames, conflicts)
 }
 
 /// Splits a matched pair in another schema into a move and, if the name changed too, a

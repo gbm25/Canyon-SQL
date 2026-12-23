@@ -9,9 +9,9 @@ use crate::tests_models::{
     tournament_organizer::TournamentOrganizer,
 };
 use canyon_sql::core::SqlType;
-use canyon_sql::macros::{CanyonMapper, canyon_entity};
+use canyon_sql::macros::{CanyonMapper, Fields, canyon_entity};
 use canyon_sql::migrations::{EntitySchema, Generated, TableDef, resolve};
-use canyon_sql::query::bounds::EntityRuntimeInfo;
+use canyon_sql::query::bounds::{EntityRuntimeInfo, EntityTable};
 
 const OWN_CRATE: &str = "canyon_integration_tests";
 const TEXT: SqlType = SqlType::Text { max_len: None };
@@ -219,6 +219,23 @@ fn both_table_consts_agree() {
     assert_eq!(<Archived as EntitySchema>::TABLE, "archive.archived_rows");
 }
 
+/// The three readers of `#[canyon_entity]` name the same table: the `<Entity>Table`
+/// enum (`Fields`), the queries (`EntityRuntimeInfo`, the derives) and the migrations
+/// (`EntitySchema`, the attribute macro). `DbName` has no schema yet: a join on it
+/// misses the entity's schema.
+#[test]
+fn every_reader_names_the_same_table() {
+    fn same<E: EntityRuntimeInfo + EntitySchema>(db_name: impl EntityTable, want: &str) {
+        assert_eq!(<E as EntityRuntimeInfo>::TABLE, want);
+        assert_eq!(<E as EntitySchema>::TABLE, want);
+        assert_eq!(Some(db_name.to_string().as_str()), want.rsplit('.').next());
+    }
+    same::<Archived>(ArchivedTable::DbName, "archive.archived_rows");
+    same::<DefaultName>(DefaultNameTable::DbName, "default_name");
+    same::<FullPath>(FullPathTable::DbName, "full_path_rows");
+    same::<FullPathInSchema>(FullPathInSchemaTable::DbName, "archive.full_path_in_schema");
+}
+
 #[test]
 fn paths_start_with_the_crate() {
     assert_eq!(
@@ -227,10 +244,34 @@ fn paths_start_with_the_crate() {
     );
 }
 
-#[derive(CanyonMapper)]
+#[derive(CanyonMapper, Fields)]
 #[allow(dead_code)]
 #[canyon_entity(schema = "archive", table_name = "archived_rows")]
 struct Archived {
+    #[primary_key]
+    id: i32,
+}
+
+#[derive(CanyonMapper, Fields)]
+#[allow(dead_code)]
+#[canyon_entity]
+struct DefaultName {
+    #[primary_key]
+    id: i32,
+}
+
+#[derive(CanyonMapper, Fields)]
+#[allow(dead_code)]
+#[canyon_sql::macros::canyon_entity(table_name = "full_path_rows")]
+struct FullPath {
+    #[primary_key]
+    id: i32,
+}
+
+#[derive(CanyonMapper, Fields)]
+#[allow(dead_code)]
+#[canyon_sql::macros::canyon_entity(schema = "archive")]
+struct FullPathInSchema {
     #[primary_key]
     id: i32,
 }

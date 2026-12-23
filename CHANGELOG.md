@@ -76,6 +76,7 @@ Year format is defined as: `YYYY-m-d`
 - `cargo test` on a library with public entities no longer fails on the example in the docs of the generated `<Entity>Table` enum
 - A field with a raw name (`r#type`) is the column `type` everywhere: in the migrations, the CRUD queries, the field enums and the row mapping
 - `count` and `count_with` from `#[derive(Crud)]` compile on an entity with `schema = "..."` again (broken since the CRUD refactor, never released)
+- `<Entity>Table::DbName` (from `#[derive(Fields)]`) uses the `table_name` of an entity written as `#[canyon_sql::macros::canyon_entity(...)]`, like the queries and the migrations do
 
 ## [0.5.0 - 2023 - 12 - 10]
 

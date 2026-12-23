@@ -160,7 +160,12 @@ impl Parse for CanyonEntity {
         let mut user_table_name = None;
         let mut user_schema_name = None;
         for attr in &_struct.attrs {
-            if !attr.path().is_ident("canyon_entity") {
+            if !attr
+                .path()
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "canyon_entity")
+            {
                 continue;
             }
             if matches!(&attr.meta, syn::Meta::Path(_)) {

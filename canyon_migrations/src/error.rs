@@ -423,25 +423,51 @@ pub(crate) fn history_error(error: &(dyn std::error::Error + 'static)) -> String
 /// MySQL's lock wait timeout (1205) is the first server error down the chain: the same
 /// statement may work on a second try.
 pub(crate) fn is_lock_wait(error: &(dyn std::error::Error + 'static)) -> bool {
-    server_code(error).as_deref() == Some("MySQL error 1205")
+    server_code(error) == Some(ServerCode::Mysql(1205))
+}
+
+/// The code a database server answered with. Shown as `SQLSTATE 23505`,
+/// `SQL Server error 2627` or `MySQL error 1062`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(all(feature = "postgres", feature = "mssql", feature = "mysql")),
+    allow(dead_code)
+)]
+pub(crate) enum ServerCode {
+    /// PostgreSQL's SQLSTATE.
+    Pg(String),
+    /// SQL Server's error number.
+    Mssql(u32),
+    /// MySQL's error number.
+    Mysql(u16),
+}
+
+impl std::fmt::Display for ServerCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerCode::Pg(state) => write!(f, "SQLSTATE {state}"),
+            ServerCode::Mssql(code) => write!(f, "SQL Server error {code}"),
+            ServerCode::Mysql(code) => write!(f, "MySQL error {code}"),
+        }
+    }
 }
 
 /// The code of the first server error down the chain.
-fn server_code(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+pub(crate) fn server_code(error: &(dyn std::error::Error + 'static)) -> Option<ServerCode> {
     let mut next = Some(error);
     while let Some(e) = next {
         #[cfg(feature = "postgres")]
         if let Some(db) = (e.downcast_ref::<tokio_postgres::Error>()).and_then(|e| e.as_db_error())
         {
-            return Some(format!("SQLSTATE {}", db.code().code()));
+            return Some(ServerCode::Pg(db.code().code().to_owned()));
         }
         #[cfg(feature = "mssql")]
         if let Some(tiberius::error::Error::Server(t)) = e.downcast_ref() {
-            return Some(format!("SQL Server error {}", t.code()));
+            return Some(ServerCode::Mssql(t.code()));
         }
         #[cfg(feature = "mysql")]
         if let Some(mysql_async::Error::Server(m)) = e.downcast_ref() {
-            return Some(format!("MySQL error {}", m.code));
+            return Some(ServerCode::Mysql(m.code));
         }
         next = e.source();
     }
@@ -720,6 +746,23 @@ mod tests {
         assert!(!stored.contains("alice"), "{stored}");
         // The returned error keeps the whole text
         assert!(chain(&source).contains("alice@example.com"));
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn only_mysql_1205_is_a_lock_wait() {
+        let server = |code: u16| -> CanyonError {
+            QueryError::mysql(mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: "x".into(),
+                state: "HY000".into(),
+            }))
+            .into()
+        };
+        assert!(is_lock_wait(&server(1205)));
+        assert!(!is_lock_wait(&server(1206)));
+        assert!(!is_lock_wait(&driver_error()));
+        assert_eq!(server_code(&server(1205)), Some(ServerCode::Mysql(1205)));
     }
 
     #[cfg(feature = "mssql")]
