@@ -11,6 +11,9 @@ pub struct RenderedOp {
     pub phase: u8,
     pub description: String,
     pub statements: Vec<Statement>,
+    /// The op whose statement does this one too (its index in the plan), when this one
+    /// has none of its own: MySQL adds the foreign keys of a table in one statement.
+    pub grouped_with: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +59,9 @@ impl fmt::Display for PlanReport {
                     )?;
                     for op in ops {
                         writeln!(f, "  phase {:<2} {}", op.phase, op.description)?;
+                        if op.grouped_with.is_some() {
+                            writeln!(f, "           (in the statement above)")?;
+                        }
                         for st in &op.statements {
                             writeln!(f, "           {}", st.sql)?;
                         }
@@ -214,6 +220,7 @@ mod tests {
                     datasource: "postgres_docker".into(),
                     outcome: Ok(vec![
                         RenderedOp {
+                            grouped_with: None,
                             phase: 3,
                             description: "create table player".into(),
                             statements: vec![st(
@@ -221,11 +228,19 @@ mod tests {
                             )],
                         },
                         RenderedOp {
+                            grouped_with: None,
                             phase: 11,
                             description: "add foreign key player (league) to league".into(),
                             statements: vec![st(
                                 "ALTER TABLE \"player\" ADD CONSTRAINT \"fk\" FOREIGN KEY (\"league\") REFERENCES \"league\" (\"id\")",
                             )],
+                        },
+                        // Added in the statement above (MySQL groups a table's adds)
+                        RenderedOp {
+                            grouped_with: Some(1),
+                            phase: 11,
+                            description: "add foreign key player (captain) to player".into(),
+                            statements: Vec::new(),
                         },
                     ]),
                     infos: vec![tighten()],

@@ -122,6 +122,16 @@ pub(crate) fn questions(
                 key: ConfirmKey::rebuild(table),
                 what: format!("rebuild table {table} (about {estimated_rows} rows)"),
             }),
+            Conflict::LargeKeyCopy {
+                table,
+                estimated_rows,
+            } => out.push(Question::Confirm {
+                datasource: ds(),
+                key: ConfirmKey::key_copy(table),
+                what: format!(
+                    "copy table {table} to add back its foreign keys (about {estimated_rows} rows)"
+                ),
+            }),
             Conflict::NotNullOnTableWithRows { .. } | Conflict::NullsBlockNotNull { .. }
                 if renames_open => {}
             // Nothing the user can answer: the model, the plan or the rows have to change
@@ -147,6 +157,8 @@ pub(crate) fn questions(
             | Conflict::GeneratedColumn { .. }
             | Conflict::GeneratedColumnDependency { .. }
             | Conflict::DependedOnByGenerated { .. }
+            | Conflict::DefaultDoesntFit { .. }
+            | Conflict::HiddenDefault { .. }
             | Conflict::NotNullOnTableWithRows { .. }
             | Conflict::NullsBlockNotNull { .. }
             | Conflict::FillValueType { .. }
@@ -714,6 +726,17 @@ mod tests {
                 column: id("x"),
                 generated: vec![id("y")],
             },
+            Conflict::DefaultDoesntFit {
+                table: q("a"),
+                column: id("x"),
+                default: "100000".into(),
+                to: SqlType::SmallInt,
+            },
+            Conflict::HiddenDefault {
+                table: q("a"),
+                column: id("x"),
+                op: "x".into(),
+            },
             Conflict::FillByHand {
                 table: q("a"),
                 column: id("x"),
@@ -858,6 +881,26 @@ mod tests {
         assert!(d.confirmed.is_empty());
         let (d, ..) = decide(&qs[3], Answer::Yes);
         assert!(d.confirmed.contains(&ConfirmKey::rebuild(&q("player"))));
+    }
+
+    // MySQL's copy of a big table to add its keys back: its own key, not the op's
+    #[test]
+    fn a_key_copy_is_confirmed_by_its_table() {
+        let conflicts = [Conflict::LargeKeyCopy {
+            table: q("players"),
+            estimated_rows: 9,
+        }];
+        let qs = ask_all(&conflicts).unwrap();
+        let [Question::Confirm { key, what, .. }] = &qs[..] else {
+            panic!("{qs:?}");
+        };
+        assert_eq!(*key, ConfirmKey::key_copy(&q("players")));
+        assert_eq!(
+            what,
+            "copy table players to add back its foreign keys (about 9 rows)"
+        );
+        let (d, ..) = decide(&qs[0], Answer::Yes);
+        assert!(d.confirmed.contains(&ConfirmKey::key_copy(&q("players"))));
     }
 
     #[test]

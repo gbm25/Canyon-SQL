@@ -490,9 +490,10 @@ pub struct MigrationsConfig {
         deserialize_with = "inferred_rename_threshold"
     )]
     pub inferred_rename_threshold: u8,
-    /// SQL Server rebuilds a table to turn autoincrement (identity) on or off on a column.
-    /// Over this many rows the migrations stop before any change; raise it to let the
-    /// rebuild run. Default `100000`.
+    /// SQL Server rebuilds a table to turn autoincrement (identity) on or off on a column,
+    /// and MySQL copies a table to add back the foreign keys a plan drops. Over this many
+    /// rows the migrations stop before any change; raise it to let them run. Default
+    /// `100000`.
     #[serde(default = "default_rebuild_confirm_rows")]
     pub rebuild_confirm_rows: u64,
     /// Seconds to wait while another instance holds the migrations lock of the same

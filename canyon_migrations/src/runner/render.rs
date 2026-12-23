@@ -4,7 +4,8 @@ use super::Staged;
 use crate::dialect::{DdlDialect, LowerError};
 use crate::error::MigrationError;
 use crate::introspect::Catalog;
-use crate::op::Ctx;
+use crate::model::{ForeignKey, QualifiedName};
+use crate::op::{Ctx, Op};
 use crate::planning::PlannedOp;
 use crate::planning::simulate::{Rules, apply_op};
 use crate::report::RenderedOp;
@@ -28,6 +29,9 @@ impl Staged {
 /// Each op is lowered on the database as it is when the op runs: the read one with the
 /// ops before it applied. A rename only renames the constraints still there, and a
 /// backend that restates a column (SQL Server, MySQL) restates the type it has then.
+/// Where every foreign key add copies the table (MySQL), the adds of one table that come
+/// in a row are one statement, on the first of them; the others have none. A failure
+/// there leaves them all not run, as one statement does.
 pub(super) fn render_ops<D: DdlDialect>(
     ops: &[PlannedOp],
     catalog: &Catalog,
@@ -39,17 +43,31 @@ pub(super) fn render_ops<D: DdlDialect>(
     };
     let mut state = catalog.model.clone();
     let mut out = Vec::with_capacity(ops.len());
-    for planned in ops {
+    // Ops left in the open group, and the index of its first op
+    let (mut grouped, mut head) = (0, 0);
+    for (i, planned) in ops.iter().enumerate() {
         let ctx = Ctx {
             default_schema: &catalog.default_schema,
             no_backslash_escapes: catalog.no_backslash_escapes,
             actual: &state,
         };
-        let statements = D::lower(&planned.op, &ctx).map_err(lower_error)?;
+        let (statements, grouped_with) = if grouped > 0 {
+            grouped -= 1;
+            (Vec::new(), Some(head))
+        } else if let Some((table, keys)) =
+            same_table_adds::<D>(&ops[i..]).filter(|(_, keys)| keys.len() > 1)
+        {
+            (grouped, head) = (keys.len() - 1, i);
+            let statements = D::add_foreign_keys(table, &keys, &ctx).map_err(lower_error)?;
+            (statements, None)
+        } else {
+            (D::lower(&planned.op, &ctx).map_err(lower_error)?, None)
+        };
         out.push(RenderedOp {
             phase: planned.phase,
             description: planned.op.describe(),
             statements,
+            grouped_with,
         });
         apply_op(&mut state, &planned.op, Rules::of::<D>())
             .map_err(|detail| lower_error(LowerError::MissingActual(detail)))?;
@@ -57,15 +75,36 @@ pub(super) fn render_ops<D: DdlDialect>(
     Ok(out)
 }
 
-#[cfg(all(test, feature = "postgres"))]
+/// The foreign keys `ops` starts adding to one table, in a row, where each add copies
+/// the table (`DdlDialect::ADDING_FOREIGN_KEY_COPIES`).
+fn same_table_adds<D: DdlDialect>(ops: &[PlannedOp]) -> Option<(&QualifiedName, Vec<&ForeignKey>)> {
+    let Some(Op::AddForeignKey { table, .. }) = ops.first().map(|p| &p.op) else {
+        return None;
+    };
+    if !D::ADDING_FOREIGN_KEY_COPIES {
+        return None;
+    }
+    let keys = (ops.iter())
+        .map_while(|p| match &p.op {
+            Op::AddForeignKey { table: t, key } if t == table => Some(key),
+            _ => None,
+        })
+        .collect();
+    Some((table, keys))
+}
+
+#[cfg(test)]
 mod tests {
+    #![cfg_attr(
+        not(all(feature = "postgres", feature = "mysql")),
+        allow(dead_code, unused_imports)
+    )]
     use super::*;
     use crate::dialect::fk_name;
     use crate::model::{NameRules, SchemaModel, TableDef};
     use crate::op::{Op, ServerVersion};
     use crate::planning::{Risk, phase};
     use crate::test_support::{id, q};
-    use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
     use canyon_core::types::SqlType;
 
     fn planned(op: Op) -> PlannedOp {
@@ -93,8 +132,10 @@ mod tests {
     }
 
     // The key is dropped in phase 1: the rename in phase 2 must not rename it again
+    #[cfg(feature = "postgres")]
     #[test]
     fn a_dropped_key_is_not_renamed_with_its_table() {
+        use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
         let mut player = TableDef::builder("Player", "player")
             .column("id", SqlType::Int, false)
             .primary_key(None)
@@ -140,8 +181,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn an_op_that_does_not_fit_the_database_is_an_error() {
+        use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
         let ops = [planned(Op::DropColumn {
             table: q("nowhere"),
             column: id("id"),
@@ -149,5 +192,83 @@ mod tests {
         let err =
             render_ops::<PgDialect>(&ops, &catalog(SchemaModel::default()), "ds").unwrap_err();
         assert!(matches!(err, MigrationError::Lower { .. }), "{err:?}");
+    }
+
+    fn with_fks(name: &str, fks: &[(&str, &str)]) -> TableDef {
+        let mut b = TableDef::builder("", name)
+            .column("id", SqlType::Int, false)
+            .primary_key(None);
+        for (column, target) in fks {
+            b = b
+                .column(column, SqlType::Int, true)
+                .foreign_key(target, "id");
+        }
+        b.build().unwrap()
+    }
+
+    // Each add copies the table on MySQL: the adds of one table in a row are one ALTER
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_adds_the_keys_of_a_table_in_one_statement() {
+        use canyon_core::query::querybuilder::syntax::dialect::MySql;
+        let a = with_fks("a", &[]);
+        let want_b = with_fks("b", &[("x", "a"), ("y", "a")]);
+        let want_c = with_fks("c", &[("z", "a")]);
+        let mut bare_b = want_b.clone();
+        bare_b.foreign_keys.clear();
+        let mut bare_c = want_c.clone();
+        bare_c.foreign_keys.clear();
+        let model = SchemaModel::from_tables(vec![a, bare_b, bare_c]).unwrap();
+        let add = |t: &TableDef, i: usize| {
+            planned(Op::AddForeignKey {
+                table: t.name.clone(),
+                key: t.foreign_keys[i].clone(),
+            })
+        };
+        let ops = [add(&want_b, 0), add(&want_b, 1), add(&want_c, 0)];
+        let mut cat = catalog(model);
+        cat.default_schema = "main".into();
+        let rendered = render_ops::<MySql>(&ops, &cat, "ds").unwrap();
+        let sql: Vec<Vec<&str>> = (rendered.iter())
+            .map(|r| r.statements.iter().map(|s| s.sql.as_str()).collect())
+            .collect();
+        assert_eq!(
+            sql,
+            [
+                vec![
+                    "ALTER TABLE `b` ADD CONSTRAINT `b_x_fkey` FOREIGN KEY (`x`) REFERENCES `a` (`id`), ADD CONSTRAINT `b_y_fkey` FOREIGN KEY (`y`) REFERENCES `a` (`id`)"
+                ],
+                vec![],
+                vec![
+                    "ALTER TABLE `c` ADD CONSTRAINT `c_z_fkey` FOREIGN KEY (`z`) REFERENCES `a` (`id`)"
+                ],
+            ]
+        );
+        // Every op keeps its own line
+        assert_eq!(rendered[1].description, ops[1].op.describe());
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn other_backends_add_one_key_per_statement() {
+        use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
+        let a = with_fks("a", &[]);
+        let want = with_fks("b", &[("x", "a"), ("y", "a")]);
+        let mut bare = want.clone();
+        bare.foreign_keys.clear();
+        let model = SchemaModel::from_tables(vec![a, bare]).unwrap();
+        let ops: Vec<PlannedOp> = (want.foreign_keys.iter())
+            .map(|k| {
+                planned(Op::AddForeignKey {
+                    table: want.name.clone(),
+                    key: k.clone(),
+                })
+            })
+            .collect();
+        let rendered = render_ops::<PgDialect>(&ops, &catalog(model), "ds").unwrap();
+        assert!(
+            rendered.iter().all(|r| r.statements.len() == 1),
+            "{rendered:?}"
+        );
     }
 }

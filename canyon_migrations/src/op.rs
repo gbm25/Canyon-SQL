@@ -320,7 +320,8 @@ pub(crate) fn rebuild_description(table: &QualifiedName) -> String {
 /// ops never share one, and rewording a message doesn't lose a confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConfirmKey {
-    /// `Op::kind()`.
+    /// `Op::kind()`, or what a confirmation not tied to one op is about
+    /// (`"CopyForKeys"`, see [`ConfirmKey::key_copy`]).
     pub(crate) kind: &'static str,
     /// `Op::table()`.
     pub(crate) table: Option<QualifiedName>,
@@ -334,6 +335,16 @@ impl ConfirmKey {
     pub(crate) fn rebuild(table: &QualifiedName) -> Self {
         Self {
             kind: "RebuildTable",
+            table: Some(table.clone()),
+            name: None,
+        }
+    }
+
+    /// The confirmation of the table copies that adding back the foreign keys of `table`
+    /// costs (MySQL).
+    pub(crate) fn key_copy(table: &QualifiedName) -> Self {
+        Self {
+            kind: "CopyForKeys",
             table: Some(table.clone()),
             name: None,
         }

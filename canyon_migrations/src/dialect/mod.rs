@@ -107,6 +107,19 @@ pub trait DdlDialect: SqlDialect + Sized {
     /// `ALTER COLUMN`, MySQL `MODIFY`), which a generated column doesn't survive.
     const REWRITES_COLUMN: bool = false;
 
+    /// Restating a column writes its default again, and the new type must hold a literal
+    /// one (MySQL `MODIFY`, 1067 otherwise); a default the catalog hides is lost.
+    const RESTATES_DEFAULT: bool = false;
+
+    /// `DROP FOREIGN KEY` leaves the index the key had, under its name (MySQL): that name
+    /// stays taken on the table.
+    const FOREIGN_KEY_LEAVES_INDEX: bool = false;
+
+    /// Every `ADD FOREIGN KEY` copies the table (MySQL with `foreign_key_checks` on):
+    /// a key dropped and added back costs a copy of its table, and a failed add leaves it
+    /// dropped (no transaction).
+    const ADDING_FOREIGN_KEY_COPIES: bool = false;
+
     /// A column an FK uses, on either side, can't gain or lose its identity while the FK
     /// exists (MySQL): the FKs are dropped and added back around it.
     const FK_COLUMNS_BLOCK_IDENTITY_CHANGE: bool = false;
@@ -156,6 +169,31 @@ pub trait DdlDialect: SqlDialect + Sized {
 
     /// The statements for `op`, in order.
     fn lower(op: &Op, ctx: &Ctx<'_>) -> Result<Vec<Statement>, LowerError>;
+
+    /// Run on the migration's session before prechecks that read a row estimate, so it
+    /// is today's (MySQL caches `TABLE_ROWS` for a day by default). Session-wide.
+    fn fresh_estimates() -> Option<&'static str> {
+        None
+    }
+
+    /// The foreign keys `keys` added to `table` as one statement. Called only where
+    /// `ADDING_FOREIGN_KEY_COPIES` is set (`render_ops`): a dialect that sets it
+    /// overrides this. The default lowers each add on its own.
+    fn add_foreign_keys(
+        table: &QualifiedName,
+        keys: &[&ForeignKey],
+        ctx: &Ctx<'_>,
+    ) -> Result<Vec<Statement>, LowerError> {
+        let mut out = Vec::new();
+        for key in keys {
+            let op = Op::AddForeignKey {
+                table: table.clone(),
+                key: (*key).clone(),
+            };
+            out.extend(Self::lower(&op, ctx)?);
+        }
+        Ok(out)
+    }
 
     /// `value` as a bound integer to compare with a column of any integer width.
     fn bigint_param(w: &mut DdlWriter<Self>, value: i64) {
@@ -348,7 +386,8 @@ pub(crate) fn exists_body<D: DdlDialect>(w: &mut DdlWriter<D>, p: &Precheck) -> 
         | Precheck::RowCount(_)
         | Precheck::RowEstimate(_)
         | Precheck::NameTaken { .. }
-        | Precheck::MaskedColumns(_) => {
+        | Precheck::MaskedColumns(_)
+        | Precheck::NoReferencesGrant(_) => {
             return false;
         }
     }
@@ -617,9 +656,19 @@ pub(crate) fn add_foreign_key<D: DdlDialect>(
     ref_table: &QualifiedName,
 ) -> DdlWriter<D> {
     let mut w = DdlWriter::new();
-    w.raw("ALTER TABLE ")
-        .qualified(table)
-        .raw(" ADD CONSTRAINT ")
+    w.raw("ALTER TABLE ").qualified(table).raw(" ");
+    foreign_key_clause(&mut w, name, key, ref_table);
+    w
+}
+
+/// `ADD CONSTRAINT <name> FOREIGN KEY (…) REFERENCES <ref_table> (…)`.
+pub(crate) fn foreign_key_clause<D: DdlDialect>(
+    w: &mut DdlWriter<D>,
+    name: &Ident,
+    key: &ForeignKey,
+    ref_table: &QualifiedName,
+) {
+    w.raw("ADD CONSTRAINT ")
         .ident(name)
         .raw(" FOREIGN KEY (")
         .idents(&key.columns)
@@ -628,7 +677,6 @@ pub(crate) fn add_foreign_key<D: DdlDialect>(
         .raw(" (")
         .idents(&key.ref_columns)
         .raw(")");
-    w
 }
 
 #[cfg_attr(not(any(feature = "postgres", feature = "mssql")), allow(dead_code))]

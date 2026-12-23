@@ -80,6 +80,12 @@ pub enum Precheck {
         /// For a foreign key (what takes its name differs: a key isn't an index on
         /// PostgreSQL and SQL Server, MySQL reuses an index of the same name).
         foreign_key: bool,
+        /// A new foreign key's columns as the database has them now: on MySQL an index
+        /// of its table with the key's name takes it unless it starts with these (1061).
+        /// Empty for a UNIQUE, and for a key whose columns aren't known here (a renamed
+        /// table's keys, a question MySQL drops in `prepare`): then any index of the name
+        /// takes it.
+        columns: Vec<Ident>,
     },
     /// Rows holding 0 in `column`, which turning on `AUTO_INCREMENT` renumbers (MySQL,
     /// unless the session's `sql_mode` has `NO_AUTO_VALUE_ON_ZERO`).
@@ -104,6 +110,11 @@ pub enum Precheck {
     /// can't read its real values (no `UNMASK` on it: a rebuild would copy the masks'
     /// values) and `+<name>` when it can (a rebuild still loses the mask).
     MaskedColumns(QualifiedName),
+    /// 1 when MySQL's privilege views show no `REFERENCES` for this connection on the
+    /// table or a column of it (a grant through a role doesn't show): adding a foreign
+    /// key to it may fail (1142). Asked on MySQL only, for the targets of the keys a plan
+    /// may add back.
+    NoReferencesGrant(QualifiedName),
 }
 
 impl Precheck {
@@ -303,7 +314,12 @@ pub(crate) fn diff(
                             key: fk.clone(),
                         },
                         risk: Risk::Safe,
-                        prechecks: vec![fk_name_taken(&wanted.name, &wanted.name, fk)],
+                        prechecks: vec![fk_name_taken(
+                            &wanted.name,
+                            &wanted.name,
+                            fk,
+                            fk.columns.clone(),
+                        )],
                     });
                 }
             }
@@ -474,6 +490,7 @@ fn follow_renames(actual: &SchemaModel, changes: &mut [Change]) -> SchemaModel {
                     schema: table.schema.clone(),
                     table: db_table.clone(),
                     foreign_key: series.kind() == KeyKind::ForeignKey,
+                    columns: Vec::new(),
                     names: KeyNames::Canyon(series),
                 });
             }
@@ -499,11 +516,18 @@ fn name_taken(t: &QualifiedName, old_t: &QualifiedName, u: &UniqueKey) -> Preche
             None => KeyNames::Canyon(uq_names(t, &u.columns)),
         },
         foreign_key: false,
+        columns: Vec::new(),
     }
 }
 
-/// The same for a new foreign key `fk` of `t`.
-fn fk_name_taken(t: &QualifiedName, old_t: &QualifiedName, fk: &ForeignKey) -> Precheck {
+/// The same for a new foreign key `fk` of `t`; `columns` are its columns as the database
+/// has them now.
+fn fk_name_taken(
+    t: &QualifiedName,
+    old_t: &QualifiedName,
+    fk: &ForeignKey,
+    columns: Vec<Ident>,
+) -> Precheck {
     Precheck::NameTaken {
         schema: t.schema.clone(),
         table: old_t.clone(),
@@ -512,6 +536,7 @@ fn fk_name_taken(t: &QualifiedName, old_t: &QualifiedName, fk: &ForeignKey) -> P
             None => KeyNames::Canyon(fk_names(t, &fk.columns)),
         },
         foreign_key: true,
+        columns,
     }
 }
 
@@ -854,7 +879,8 @@ impl Ctx<'_> {
                 continue;
             }
             let mut prechecks = self.orphan_prechecks(wanted, fk);
-            prechecks.push(fk_name_taken(t, &self.old_table(t), fk));
+            let columns = fk.columns.iter().map(|c| self.old_column(t, c)).collect();
+            prechecks.push(fk_name_taken(t, &self.old_table(t), fk, columns));
             out.changes.push(Change::checked(
                 Op::AddForeignKey {
                     table: t.clone(),
@@ -1514,6 +1540,7 @@ mod tests {
             table: q("player"),
             names: KeyNames::Canyon(fk_names(&q("player"), &[id("league")])),
             foreign_key: true,
+            columns: vec![id("league")],
         }
     }
     /// The names tried for a UNIQUE of `t` whose first name is `name` (one column).
@@ -1528,6 +1555,7 @@ mod tests {
             table: q("t"),
             names: KeyNames::Canyon(uq_names(&q("t"), &[id(column)])),
             foreign_key: false,
+            columns: Vec::new(),
         }
     }
     fn drop_unique(table: &str, name: &str) -> Change {
@@ -2551,6 +2579,7 @@ mod tests {
                         table: q("player"),
                         names: KeyNames::Canyon(fk_names(&q("gamer"), &[id("league")])),
                         foreign_key: true,
+                        columns: Vec::new(),
                     }]
                 ),
                 change(

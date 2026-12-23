@@ -10,8 +10,8 @@ use crate::dialect::{DdlDialect, KeyKind, NameSeries, fk_name, key_names, pk_nam
 use crate::dialect::{fk_name_of, pk_name_after, uq_name_of};
 use crate::dialect::{same_ignoring_case, uq_name};
 use crate::model::{
-    Backs, ColumnDef, ForeignKey, Generated, Ident, Length, Logical, PrimaryKey, QualifiedName,
-    SchemaModel, TableDef, UniqueKey,
+    Backs, ColumnDef, ColumnDefault, ForeignKey, Generated, Ident, Length, Logical, PrimaryKey,
+    QualifiedName, SchemaModel, TableDef, UniqueKey,
 };
 use crate::op::{ConfirmKey, NameChange, Op, Param, rebuild_description};
 use canyon_core::types::SqlType;
@@ -163,6 +163,13 @@ pub(crate) fn finalize<D: DdlDialect>(
         blocked: Ops::new(),
         taken: Vec::new(),
     };
+    // The keys the code adds: any other add is one the plan drops and adds back
+    let asked: Vec<(QualifiedName, ForeignKey)> = (changes.iter())
+        .filter_map(|c| match &c.op {
+            Op::AddForeignKey { table, key } => Some((table.clone(), key.clone())),
+            _ => None,
+        })
+        .collect();
     for change in changes {
         planner.change::<D>(change, &mut ops);
     }
@@ -194,6 +201,19 @@ pub(crate) fn finalize<D: DdlDialect>(
     }
     push_new(&mut conflicts, lost);
     generated_conflicts::<D>(&after_renames, &ops, &blocked, &mut conflicts);
+    if D::RESTATES_DEFAULT {
+        default_conflicts(&after_renames, &ops, &mut conflicts);
+    }
+    if D::ADDING_FOREIGN_KEY_COPIES {
+        let added_back = AddedBack {
+            asked: &asked,
+            old_names: &old_names,
+            results,
+            decisions,
+        };
+        push_new(&mut conflicts, added_back.large_copies(&ops));
+        warnings.extend(added_back.no_references(&ops));
+    }
     let not_restorable = not_restorable(keys, &ops);
     push_new(&mut conflicts, not_restorable);
 
@@ -375,6 +395,7 @@ impl Decide<'_> {
                         names,
                         foreign_key,
                         table: old_table,
+                        columns,
                     },
                     Op::AddUnique { table, .. }
                     | Op::AddForeignKey { table, .. }
@@ -388,6 +409,7 @@ impl Decide<'_> {
                         table: table.clone(),
                         old_table: old_table.clone(),
                         foreign_key: *foreign_key,
+                        columns: columns.clone(),
                     });
                     continue;
                 }
@@ -1206,6 +1228,9 @@ struct Taken {
     /// `table` as the database has it now.
     old_table: QualifiedName,
     foreign_key: bool,
+    /// A new foreign key's columns as the database has them now (`Precheck::NameTaken`);
+    /// empty when not known.
+    columns: Vec<Ident>,
 }
 
 /// How many keys of `schema` in `m` (of `table` only, when given) are called `name`
@@ -1255,6 +1280,7 @@ fn free_names<D: DdlDialect>(
                     table: table.clone(),
                     old_table: table.clone(),
                     foreign_key: true,
+                    columns: Vec::new(),
                 });
             }
         }
@@ -1269,8 +1295,19 @@ fn free_names<D: DdlDialect>(
         let old_scope = per_table.then_some(&t.old_table);
         // The database before the key's phase, built once per key
         let before = std::cell::OnceCell::new();
+        // MySQL keeps a dropped foreign key's index under its name: the name stays taken
+        // on its table unless the new key can use that index (it starts with its columns)
+        let index_stays = |name: &Ident| {
+            D::FOREIGN_KEY_LEAVES_INDEX
+                && actual.table(&t.old_table).is_some_and(|have| {
+                    (have.foreign_keys.iter()).any(|fk| {
+                        fk.name.as_ref() == Some(name)
+                            && (t.columns.is_empty() || !fk.columns.starts_with(&t.columns))
+                    })
+                })
+        };
         let freed = |name: &Ident| {
-            if named(actual, &t.schema, old_scope, name) == 0 {
+            if named(actual, &t.schema, old_scope, name) == 0 || index_stays(name) {
                 return false;
             }
             let before = before.get_or_init(|| {
@@ -1612,6 +1649,159 @@ fn generated_conflicts<D: DdlDialect>(
         }
     }
     push_new(out, found);
+}
+
+/// The keys a plan drops and adds back where an add copies the table (MySQL), checked
+/// with what `prepare` asked about them (`add_back_prechecks`).
+struct AddedBack<'a> {
+    /// The keys the code adds (not added back).
+    asked: &'a [(QualifiedName, ForeignKey)],
+    old_names: &'a BTreeMap<QualifiedName, QualifiedName>,
+    results: &'a PrecheckResults,
+    decisions: &'a Decisions,
+}
+
+impl AddedBack<'_> {
+    fn keys<'o>(&self, ops: &'o Ops) -> impl Iterator<Item = (&'o QualifiedName, &'o ForeignKey)> {
+        ops.iter().filter_map(|(op, _)| match op {
+            Op::AddForeignKey { table, key }
+                if !(self.asked.iter()).any(|(t, k)| t == table && k.same_structure(key)) =>
+            {
+                Some((table, key))
+            }
+            _ => None,
+        })
+    }
+
+    /// One per table with more rows than `rebuild_confirm_rows` that hasn't been
+    /// confirmed: each add copies it.
+    fn large_copies(&self, ops: &Ops) -> Vec<Conflict> {
+        let mut tables: Vec<&QualifiedName> = self.keys(ops).map(|(t, _)| t).collect();
+        tables.sort();
+        tables.dedup();
+        (tables.into_iter())
+            .filter_map(|table| {
+                let rows =
+                    (self.results).value(&Precheck::RowEstimate(name_in_db(self.old_names, table)));
+                let confirmed = (self.decisions.confirmed).contains(&ConfirmKey::key_copy(table));
+                (rows > self.decisions.rebuild_confirm_rows && !confirmed).then(|| {
+                    Conflict::LargeKeyCopy {
+                        table: table.clone(),
+                        estimated_rows: rows,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Asked under the target's name when the key is added (grants stay with a name).
+    fn no_references(&self, ops: &Ops) -> Vec<Warning> {
+        self.keys(ops)
+            .filter(|(_, key)| {
+                (self.results).value(&Precheck::NoReferencesGrant(key.ref_table.clone())) > 0
+            })
+            .map(|(table, key)| Warning::NoReferencesGrant {
+                table: table.clone(),
+                name: fk_name_of(table, key),
+                target: key.ref_table.clone(),
+            })
+            .collect()
+    }
+}
+
+/// Where restating a column writes its default again (MySQL `MODIFY`): a literal default
+/// the new type can't hold stops the type change halfway (1067), and a default the
+/// catalog hides is dropped. Both are known before anything runs.
+fn default_conflicts(state: &SchemaModel, ops: &Ops, out: &mut Vec<Conflict>) {
+    let mut found = Vec::new();
+    for (op, _) in ops {
+        let (table, column, to) = match op {
+            Op::AlterColumnType { table, column } => (table, &column.name, Some(&column.ty)),
+            Op::SetNotNull { table, column } | Op::DropNotNull { table, column } => {
+                (table, column, None)
+            }
+            // A MODIFY too, but an AUTO_INCREMENT column has no default to lose
+            Op::AddIdentity { .. } | Op::DropIdentity { .. } => continue,
+            _ => continue,
+        };
+        let Some(c) =
+            (state.table(table)).and_then(|t| t.columns.iter().find(|c| &c.name == column))
+        else {
+            continue;
+        };
+        if c.extra.default_hidden {
+            found.push(Conflict::HiddenDefault {
+                table: table.clone(),
+                column: column.clone(),
+                op: op.describe(),
+            });
+        }
+        if let (Some(ColumnDefault::Literal { value, .. }), Some(Logical::Known(to))) =
+            (&c.default, to)
+            && !literal_fits(value, *to)
+        {
+            found.push(Conflict::DefaultDoesntFit {
+                table: table.clone(),
+                column: column.clone(),
+                default: value.clone(),
+                to: *to,
+            });
+        }
+    }
+    push_new(out, found);
+}
+
+/// A literal default MySQL takes for a column of type `ty` in a `MODIFY`, by what it
+/// refuses with 1067 (probed on 8.0.16 and 9.x):
+/// - text: no longer than the length (trailing spaces don't count, MySQL cuts them);
+/// - integer and `bool` (`tinyint(1)`): a number, spaces around it allowed, that rounds
+///   into the range (`'1.5'` and `'1e3'` pass, `''` and `'12abc'` don't);
+/// - date and timestamp: one written `YYYY-MM-DD…` must be a real date (a zero date or
+///   a zero part is left to the session's `sql_mode`), and one with no digit at all is
+///   refused; time: one with no digit is refused. MySQL reads many other
+///   forms (`'20240102'`, `'838:59:59'`): those pass, the database has the last word.
+fn literal_fits(value: &str, ty: SqlType) -> bool {
+    let range = |min: i128, max: i128| {
+        let v = value.trim();
+        match v.parse::<i128>() {
+            Ok(n) => (min..=max).contains(&n),
+            Err(_) => v.parse::<f64>().is_ok_and(|f| {
+                let f = f.round();
+                f.is_finite() && f >= min as f64 && f <= max as f64
+            }),
+        }
+    };
+    let has_digit = value.bytes().any(|b| b.is_ascii_digit());
+    match ty {
+        SqlType::Text { max_len: Some(n) } => {
+            value.trim_end_matches(' ').chars().count() <= n as usize
+        }
+        SqlType::Text { max_len: None } => true,
+        SqlType::Bool => range(i8::MIN.into(), i8::MAX.into()),
+        SqlType::SmallInt => range(i16::MIN.into(), i16::MAX.into()),
+        SqlType::Int => range(i32::MIN.into(), i32::MAX.into()),
+        SqlType::BigInt => range(i64::MIN.into(), i64::MAX.into()),
+        SqlType::Date | SqlType::Timestamp { .. } => {
+            let dashed = value.trim().get(..10).filter(|d| {
+                let b = d.as_bytes();
+                b[4] == b'-' && b[7] == b'-' && d.bytes().filter(u8::is_ascii_digit).count() == 8
+            });
+            match dashed {
+                // A zero date or zero part: the session's `sql_mode` decides
+                Some(d)
+                    if [&d[..4], &d[5..7], &d[8..]]
+                        .iter()
+                        .any(|p| p.bytes().all(|b| b == b'0')) =>
+                {
+                    true
+                }
+                Some(d) => chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok(),
+                None => has_digit,
+            }
+        }
+        SqlType::Time { .. } => has_digit,
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -2367,6 +2557,7 @@ mod tests {
             table: q("t"),
             names: KeyNames::Canyon(uq_names(&q("t"), &[id("slug")])),
             foreign_key: false,
+            columns: Vec::new(),
         };
         let plan = finalize::<PgDialect>(
             diff_of(&want, &have, &renames),
@@ -2651,6 +2842,7 @@ mod tests {
             table: q("details"),
             names: KeyNames::Canyon(uq_names(&q("details"), &[id("code")])),
             foreign_key: false,
+            columns: Vec::new(),
         };
         names_found(&[(taken, found)])
     }
@@ -2723,6 +2915,7 @@ mod tests {
                 table: q("player"),
                 names: KeyNames::Canyon(fk_names(&q("player"), &[id("league")])),
                 foreign_key: true,
+                columns: vec![id("league")],
             };
             names_found(&[(p, found)])
         };
@@ -2760,6 +2953,7 @@ mod tests {
             table: table.clone(),
             old_table: table.clone(),
             foreign_key: true,
+            columns: Vec::new(),
         };
         let all: Vec<String> = series.names().map(|n| n.to_string()).collect();
         assert_eq!(all.len(), usize::from(NAME_TRIES));
@@ -2808,6 +3002,7 @@ mod tests {
             table: q("t"),
             names: KeyNames::Canyon(fk_names(&q("t"), &[id("a")])),
             foreign_key: true,
+            columns: vec![id("a")],
         };
         let plan = run::<PgDialect>(
             &models(vec![league(), want]),
@@ -2974,6 +3169,7 @@ mod tests {
             table: q("player"),
             names: KeyNames::Canyon(fk_names(&q("players"), &[id("league")])),
             foreign_key: true,
+            columns: Vec::new(),
         };
         let found = names_found(&[(asked, &["players_league_fkey"])]);
         let taken = |plan: Plan| {
@@ -3018,6 +3214,7 @@ mod tests {
             table: q("details"),
             names: KeyNames::Canyon(uq_names(&q("ledger"), &[id("code")])),
             foreign_key: false,
+            columns: Vec::new(),
         };
         let out = diff_of(&want, &have, &renames);
         let rename = (out.changes.iter())
@@ -3717,6 +3914,7 @@ mod tests {
             table: q("league"),
             names: KeyNames::Canyon(fk_names(&q("league"), &[id("team")])),
             foreign_key: true,
+            columns: vec![id("team")],
         };
         assert_eq!(add.prechecks, [missing.clone(), name]);
 
@@ -3810,6 +4008,7 @@ mod tests {
             table: q("league"),
             names: KeyNames::Canyon(fk_names(&q("league"), &[id("team")])),
             foreign_key: true,
+            columns: vec![id("team")],
         };
         assert_eq!(add.prechecks, [missing.clone(), name]);
 
@@ -5424,5 +5623,352 @@ mod tests {
             warnings("stats.players", both(), "mysql"),
             mysql("stats.players")
         );
+    }
+
+    /// `t` as the database has it (defaults set by hand) and as the code wants it, with a
+    /// real snapshot: the narrower types are the code's intent.
+    #[cfg(any(feature = "mysql", feature = "postgres"))]
+    fn with_defaults<D: DdlDialect>(
+        have: Vec<(&str, SqlType, Option<ColumnDefault>, bool)>,
+        want: &[(&str, SqlType, bool)],
+    ) -> Result<Plan, Vec<Conflict>> {
+        let cols: Vec<(&str, SqlType, bool)> =
+            have.iter().map(|(c, ty, ..)| (*c, *ty, true)).collect();
+        let mut t = introspected(plain("t", &cols));
+        for (c, (_, _, default, hidden)) in t.columns.iter_mut().zip(have) {
+            c.default = default;
+            c.extra.default_hidden = hidden;
+        }
+        let actual = models(vec![t]);
+        let desired = models(vec![plain("t", want)]);
+        let d = Decisions::default();
+        let out = diff(
+            &desired,
+            &actual,
+            &Previous::Snapshot(actual.clone()),
+            &Renames::default(),
+            &d,
+        );
+        finalize::<D>(out, &PrecheckResults::default(), &d, Vec::new())
+    }
+
+    #[cfg(any(feature = "mysql", feature = "postgres"))]
+    fn lit(value: &str) -> Option<ColumnDefault> {
+        Some(ColumnDefault::Literal {
+            constraint: None,
+            value: value.into(),
+        })
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_a_default_the_new_type_cant_hold_stops_the_type_change() {
+        let short = Text { max_len: Some(5) };
+        let long = Text { max_len: Some(20) };
+        let expr = Some(ColumnDefault::Expr {
+            constraint: None,
+            sql: crate::model::CatalogSql::new("_utf8mb4'abcdefghij'"),
+        });
+        let err = with_defaults::<MySql>(
+            vec![
+                ("id", Int, None, false),
+                ("s", long, lit("abcdefghij"), false),
+                ("fits", long, lit("abcde"), false),
+                // MySQL cuts trailing spaces off a default
+                ("spaces", long, lit("abc     "), false),
+                ("x", long, expr, false),
+                ("i", Int, lit("100000"), false),
+                ("n", Int, lit("-40000"), false),
+                ("j", Int, lit("100"), false),
+                ("b", BigInt, lit("3000000000"), false),
+            ],
+            &[
+                ("id", Int, true),
+                ("s", short, true),
+                ("fits", short, true),
+                ("spaces", short, true),
+                ("x", short, true),
+                ("i", SmallInt, true),
+                ("n", SmallInt, true),
+                ("j", SmallInt, true),
+                ("b", Int, true),
+            ],
+        )
+        .unwrap_err();
+        let doesnt_fit = |column: &str, default: &str, to| Conflict::DefaultDoesntFit {
+            table: q("t"),
+            column: id(column),
+            default: default.into(),
+            to,
+        };
+        assert_eq!(
+            err,
+            [
+                doesnt_fit("s", "abcdefghij", short),
+                doesnt_fit("i", "100000", SmallInt),
+                doesnt_fit("n", "-40000", SmallInt),
+                doesnt_fit("b", "3000000000", Int),
+            ]
+        );
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_default_that_doesnt_fit_is_left_to_the_other_backends() {
+        // PostgreSQL and SQL Server don't write the default again: it fails on insert
+        let plan = with_defaults::<PgDialect>(
+            vec![
+                ("id", Int, None, false),
+                ("s", Text { max_len: Some(20) }, lit("abcdefghij"), true),
+            ],
+            &[("id", Int, true), ("s", Text { max_len: Some(5) }, true)],
+        );
+        assert!(plan.is_ok(), "{plan:?}");
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_a_hidden_default_stops_a_change_that_restates_the_column() {
+        let long = Text { max_len: None };
+        let hidden = |name| (name, long, None, true);
+        let have = vec![
+            ("id", Int, None, false),
+            hidden("a"),
+            hidden("b"),
+            hidden("kept"),
+            ("c", long, None, false),
+        ];
+        // `a` changes type, `b` only its nullability (a MODIFY too), `kept` doesn't change,
+        // `c` has no hidden default
+        let short = Text { max_len: Some(10) };
+        let err = with_defaults::<MySql>(
+            have,
+            &[
+                ("id", Int, true),
+                ("a", short, true),
+                ("b", long, false),
+                ("kept", long, true),
+                ("c", short, true),
+            ],
+        )
+        .unwrap_err();
+        let hidden = |column: &str, op: &str| Conflict::HiddenDefault {
+            table: q("t"),
+            column: id(column),
+            op: op.into(),
+        };
+        assert_eq!(
+            err,
+            [
+                hidden("a", "change type of t.a to text(10)"),
+                hidden("b", "make t.b NOT NULL"),
+            ]
+        );
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_a_big_table_asks_before_its_keys_are_added_back() {
+        let have = models(vec![introspected(league()), introspected(player())]);
+        let want = models(vec![league(), player_with("players", Int)]);
+        let found = results(&[
+            (Precheck::RowEstimate(q("player")), 100),
+            (Precheck::NoReferencesGrant(q("league")), 1),
+        ]);
+        let mut d = Decisions::from_config(false, 7);
+        let plan = |d: &Decisions| {
+            finalize::<MySql>(
+                diff_of(&want, &have, &table_renamed()),
+                &found,
+                d,
+                Vec::new(),
+            )
+        };
+        // The rename drops the key and adds it back: one copy of `players`
+        assert_eq!(
+            plan(&d).unwrap_err(),
+            [Conflict::LargeKeyCopy {
+                table: q("players"),
+                estimated_rows: 100,
+            }]
+        );
+        d.confirmed.insert(ConfirmKey::key_copy(&q("players")));
+        let warnings = plan(&d).unwrap().warnings;
+        assert!(
+            warnings.contains(&Warning::NoReferencesGrant {
+                table: q("players"),
+                name: id("players_league_fkey"),
+                target: q("league"),
+            }),
+            "{warnings:?}"
+        );
+        // Under the threshold: no question
+        let small = Decisions::from_config(false, 100);
+        assert!(plan(&small).is_ok());
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_a_key_the_code_adds_never_asks() {
+        let mut bare = player();
+        bare.foreign_keys.clear();
+        let have = models(vec![introspected(league()), introspected(bare)]);
+        let want = models(vec![league(), player()]);
+        let found = results(&[
+            (Precheck::RowEstimate(q("player")), 100),
+            (Precheck::NoReferencesGrant(q("league")), 1),
+        ]);
+        let plan = run::<MySql>(&want, &have, &found, &Decisions::from_config(false, 7)).unwrap();
+        assert!(
+            !(plan.warnings.iter()).any(|w| matches!(w, Warning::NoReferencesGrant { .. })),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[cfg(all(feature = "postgres", feature = "mssql"))]
+    #[test]
+    fn key_copies_only_ask_on_mysql() {
+        let have = models(vec![introspected(league()), introspected(player())]);
+        let want = models(vec![league(), player_with("players", Int)]);
+        let found = results(&[
+            (Precheck::RowEstimate(q("player")), 100),
+            (Precheck::NoReferencesGrant(q("league")), 1),
+        ]);
+        let d = Decisions::from_config(false, 7);
+        let pg = finalize::<PgDialect>(
+            diff_of(&want, &have, &table_renamed()),
+            &found,
+            &d,
+            Vec::new(),
+        );
+        assert!(pg.is_ok(), "{pg:?}");
+        let mssql = finalize::<MsSql>(
+            diff_of(&want, &have, &table_renamed()),
+            &found,
+            &d,
+            Vec::new(),
+        );
+        assert!(mssql.is_ok(), "{mssql:?}");
+    }
+
+    // What MySQL refuses with 1067 in a MODIFY, as probed on 8.0.16 and 9.x
+    #[test]
+    fn literal_defaults_are_checked_like_mysql_does() {
+        let ts = Timestamp { precision: 6 };
+        let time = Time { precision: 6 };
+        for (value, ty, fits) in [
+            ("N/A", Int, false),
+            ("12abc", Int, false),
+            ("", Int, false),
+            (" 12 ", Int, true),
+            ("1.5", Int, true),
+            ("1e3", SmallInt, true),
+            ("1e9", SmallInt, false),
+            ("300", Bool, false),
+            ("1", Bool, true),
+            ("true", Bool, false),
+            ("abc", Date, false),
+            ("2024-13-02", Date, false),
+            ("2024-01-02", Date, true),
+            ("2024-01-02 03:04:05", Date, true),
+            ("0000-00-00 00:00:00", ts, true),
+            ("2024-00-10", Date, true),
+            ("20240102", Date, true),
+            ("abc", ts, false),
+            ("2024-01-02 03:04:05.123", ts, true),
+            ("abc", time, false),
+            ("03:04:05", time, true),
+            ("anything", Text { max_len: None }, true),
+        ] {
+            assert_eq!(literal_fits(value, ty), fits, "{value:?} as {ty:?}");
+        }
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn mysql_a_destructive_change_checks_the_default_too() {
+        let cols = |ty| vec![("id", Int, true), ("c", ty, true)];
+        let mut t = introspected(plain("t", &cols(Text { max_len: Some(20) })));
+        t.columns[1].default = lit("N/A");
+        let actual = models(vec![t]);
+        let desired = models(vec![plain("t", &cols(Int))]);
+        let d = Decisions::from_config(true, Decisions::DEFAULT_REBUILD_CONFIRM_ROWS);
+        let out = diff(
+            &desired,
+            &actual,
+            &Previous::Snapshot(actual.clone()),
+            &Renames::default(),
+            &d,
+        );
+        let err = finalize::<MySql>(out, &PrecheckResults::default(), &d, Vec::new()).unwrap_err();
+        assert!(
+            matches!(&err[..], [Conflict::DefaultDoesntFit { default, to: Int, .. }] if default == "N/A"),
+            "{err:?}"
+        );
+    }
+
+    // MySQL keeps a dropped key's index under its name: a new key on other columns can't
+    // take the name, one on the same leading columns can (MySQL uses that index)
+    #[cfg(all(feature = "mysql", feature = "postgres"))]
+    #[test]
+    fn mysql_a_dropped_keys_index_keeps_its_name() {
+        // `player_league_fkey` by hand on `old_league`; the code wants a key on `league`
+        let with = |columns: &[&str], name: Option<&str>| {
+            let mut t = plain(
+                "player",
+                &[
+                    ("id", Int, false),
+                    ("league", Int, true),
+                    ("old_league", Int, true),
+                ],
+            );
+            t.foreign_keys.push(ForeignKey {
+                name: name.map(id),
+                ..ForeignKey::new(
+                    columns.iter().map(|c| id(c)).collect(),
+                    q("league"),
+                    vec![id("id")],
+                )
+            });
+            t
+        };
+        let have = models(vec![
+            introspected(league()),
+            introspected(with(&["old_league"], Some("player_league_fkey"))),
+        ]);
+        let want = models(vec![league(), with(&["league"], None)]);
+        let d = Decisions::from_config(true, Decisions::DEFAULT_REBUILD_CONFIRM_ROWS);
+        let name_of = |plan: Plan| {
+            (plan.ops.into_iter()).find_map(|p| match p.op {
+                Op::AddForeignKey { key, .. } => key.name,
+                _ => None,
+            })
+        };
+        let asked = |out: &DiffOutput| {
+            (out.changes.iter())
+                .flat_map(|c| c.prechecks.clone())
+                .find(|p| {
+                    matches!(
+                        p,
+                        Precheck::NameTaken {
+                            foreign_key: true,
+                            ..
+                        }
+                    )
+                })
+                .unwrap()
+        };
+        let out = diff_of(&want, &have, &Renames::default());
+        let found = names_found(&[(asked(&out), &["player_league_fkey"])]);
+        let plan =
+            finalize::<MySql>(out, &found, &d, Vec::new()).unwrap_or_else(|c| panic!("{c:?}"));
+        assert_eq!(name_of(plan), Some(id("player_league_2_fkey")));
+        // PostgreSQL drops the index with the key: the name is free again
+        let out = diff_of(&want, &have, &Renames::default());
+        let found = names_found(&[(asked(&out), &["player_league_fkey"])]);
+        let plan =
+            finalize::<PgDialect>(out, &found, &d, Vec::new()).unwrap_or_else(|c| panic!("{c:?}"));
+        assert_eq!(name_of(plan), None);
     }
 }

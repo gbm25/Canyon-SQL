@@ -2,7 +2,7 @@
 source: canyon_migrations/src/runner/prechecks.rs
 expression: "text.join(\"\\n\\n\")"
 ---
-Counts: SELECT (SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM "player") THEN 1 ELSE 0 END AS BIGINT)), (SELECT CAST(pg_catalog.count(*) AS BIGINT) FROM (SELECT 1 FROM "player" LIMIT 2) AS canyon_r), (SELECT CAST(pg_catalog.count(*) AS BIGINT) FROM (SELECT 1 FROM "sports"."player" LIMIT 2) AS canyon_r), (SELECT CAST(GREATEST(COALESCE((SELECT reltuples FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass($1)), 0), 0) AS BIGINT)), (SELECT CAST(GREATEST(COALESCE((SELECT reltuples FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass($2)), 0), 0) AS BIGINT))
+Counts: SELECT (SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM "player") THEN 1 ELSE 0 END AS BIGINT)), (SELECT CAST(pg_catalog.count(*) AS BIGINT) FROM (SELECT 1 FROM "player" LIMIT 2) AS canyon_r), (SELECT CAST(pg_catalog.count(*) AS BIGINT) FROM (SELECT 1 FROM "sports"."player" LIMIT 2) AS canyon_r), (SELECT CAST(GREATEST(COALESCE((SELECT reltuples FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass($1)), 0), 0) AS BIGINT)), (SELECT CAST(GREATEST(COALESCE((SELECT reltuples FROM pg_catalog.pg_class WHERE oid = pg_catalog.to_regclass($2)), 0), 0) AS BIGINT)), (SELECT CAST(0 AS BIGINT)), (SELECT CAST(0 AS BIGINT))
   params: [Text("\"player\""), Text("\"sports\".\"player\"")]
   transactional: true
 

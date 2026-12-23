@@ -274,7 +274,6 @@ pub(crate) fn kept(
 }
 
 /// `table.name` of the keys a failed run left dropped.
-#[cfg(feature = "mysql")]
 pub(crate) fn missing(keys: &[canyon_migrations::error::MissingKey]) -> Vec<String> {
     (keys.iter())
         .map(|k| format!("{}.{}", k.table, k.name))

@@ -8,6 +8,7 @@ use crate::error::MigrationError;
 use crate::introspect::{IntrospectError, read_counts, read_keyed_names, read_names};
 use crate::op::Statement;
 use crate::planning::{Precheck, PrecheckResults};
+use canyon_core::connection::contracts::DbConnection;
 use canyon_core::connection::session::Session;
 
 /// Most prechecks in one statement.
@@ -84,9 +85,10 @@ fn answer_of(p: &Precheck) -> Answer {
         Precheck::MaskedColumns(_) => Answer::Alone,
         Precheck::NameTaken { .. } => Answer::Names,
         // The catalog, or a row or two
-        Precheck::TableHasRows(_) | Precheck::RowCount(_) | Precheck::RowEstimate(_) => {
-            Answer::Counts
-        }
+        Precheck::TableHasRows(_)
+        | Precheck::RowCount(_)
+        | Precheck::RowEstimate(_)
+        | Precheck::NoReferencesGrant(_) => Answer::Counts,
         // A whole table when no row matches
         Precheck::NonNull { .. }
         | Precheck::HasNulls { .. }
@@ -160,6 +162,14 @@ pub async fn run_prechecks<D: DdlDialect>(
 ) -> Result<PrecheckResults, MigrationError> {
     let mut found = PrecheckResults::default();
     let db_type = session.db_type();
+    if let Some(sql) = D::fresh_estimates()
+        && prechecks
+            .iter()
+            .any(|p| matches!(p, Precheck::RowEstimate(_)))
+    {
+        (session.execute(sql, &[]).await)
+            .map_err(|e| database(datasource, "checking the data", e))?;
+    }
     for batch in batches::<D>(prechecks, default_schema) {
         let st = &batch.statement;
         match batch.answer {

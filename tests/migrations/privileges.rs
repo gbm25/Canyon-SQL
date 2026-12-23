@@ -1603,3 +1603,147 @@ db_test_on!(
 fn some(v: &[&str]) -> Vec<Option<String>> {
     v.iter().map(|s| Some((*s).to_owned())).collect()
 }
+
+fn referenced_league() -> TableDef {
+    TableDef::builder("League", "league")
+        .column("id", SqlType::Int, false)
+        .primary_key(None)
+        .build()
+        .unwrap()
+}
+
+fn referencing(table: &str) -> TableDef {
+    TableDef::builder("Player", table)
+        .column("id", SqlType::Int, false)
+        .primary_key(None)
+        .column("league", SqlType::Int, true)
+        .foreign_key("league", "id")
+        .build()
+        .unwrap()
+}
+
+/// A login that may read the test's tables and, on MySQL, alter them but not hold
+/// `REFERENCES` on them; `references` adds it on `league` alone: `"league"` for a table
+/// grant, `"league (id)"` for a column grant.
+fn without_references(db: &TestDb, references: Option<&str>) -> Grants {
+    let user = principal(db, "noref");
+    let p = PASSWORD;
+    let name = db.name();
+    let (setup, teardown) = match db.backend() {
+        Backend::Pg => (
+            vec![
+                format!("CREATE ROLE \"{user}\" LOGIN PASSWORD '{p}'"),
+                format!("GRANT USAGE, CREATE ON SCHEMA public TO \"{user}\""),
+                format!("GRANT SELECT ON ALL TABLES IN SCHEMA public TO \"{user}\""),
+            ],
+            vec![
+                format!("DROP OWNED BY \"{user}\""),
+                format!("DROP ROLE \"{user}\""),
+            ],
+        ),
+        Backend::Mssql => (
+            vec![
+                format!("CREATE LOGIN [{user}] WITH PASSWORD = '{p}', CHECK_POLICY = OFF"),
+                format!("CREATE USER [{user}] FOR LOGIN [{user}]"),
+                format!("GRANT SELECT, VIEW DEFINITION ON SCHEMA::dbo TO [{user}]"),
+            ],
+            mssql_teardown(&user),
+        ),
+        Backend::Mysql => {
+            let mut setup = vec![
+                format!("CREATE USER '{user}'@'%' IDENTIFIED BY '{p}'"),
+                format!(
+                    "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX \
+                     ON `{name}`.* TO '{user}'@'%'"
+                ),
+            ];
+            if let Some(on) = references {
+                let (table, columns) = on.split_once(' ').unwrap_or((on, ""));
+                setup.push(format!(
+                    "GRANT REFERENCES {columns} ON `{name}`.{table} TO '{user}'@'%'"
+                ));
+            }
+            (setup, vec![format!("DROP USER '{user}'@'%'")])
+        }
+    };
+    Grants {
+        user,
+        setup,
+        teardown,
+    }
+}
+
+/// The plan's warnings about `REFERENCES`, planned through `conn`.
+async fn references_warnings(
+    conn: &DatabaseConnector,
+    desired: &[TableDef],
+    d: &canyon_migrations::planning::Decisions,
+) -> CanyonResult<Vec<Warning>> {
+    let plan =
+        canyon_sql::migrations::plan_models_with(&target_on(conn, d), desired, Some(d)).await?;
+    let one = plan.datasources.into_iter().next().expect("one datasource");
+    assert!(one.outcome.is_ok(), "{:?}", one.outcome);
+    Ok((one.warnings.into_iter())
+        .filter(|w| matches!(w, Warning::NoReferencesGrant { .. }))
+        .collect())
+}
+
+// MySQL renames a table's keys by dropping them and adding them back, and the add needs
+// REFERENCES on the target. The privilege views show only direct grants: none seen is a
+// warning (a role may still give it). The other two rename keys in place and never ask
+db_test!(
+    a_key_added_back_needs_references_on_its_target,
+    async |db| {
+        let d = decisions(false);
+        run_on(db.conn(), &[referenced_league(), referencing("player")], &d).await?;
+        let mut renamed = d.clone();
+        (renamed.table_renames).insert(q("player"), Some(q("players")));
+        let want = [referenced_league(), referencing("players")];
+        as_login(db, &without_references(db, None), async |conn| {
+            let found = references_warnings(conn, &want, &renamed).await?;
+            if db.backend() != Backend::Mysql {
+                assert_eq!(found, [], "never asked");
+                return Ok(());
+            }
+            assert_eq!(
+                found,
+                [Warning::NoReferencesGrant {
+                    table: q("players"),
+                    name: id("players_league_fkey"),
+                    target: q("league"),
+                }]
+            );
+            // It was right: the add fails, the key stays dropped
+            let err = run_on(conn, &want, &renamed)
+                .await
+                .expect_err("no REFERENCES");
+            assert!(has_code(&err, 1142), "{err}");
+            let (_, missing_keys) = kept(&err);
+            assert_eq!(missing(missing_keys), ["players.players_league_fkey"]);
+            Ok(())
+        })
+        .await?;
+        if db.backend() != Backend::Mysql {
+            return Ok(());
+        }
+        // A column grant shows: no warning (planned only)
+        as_login(
+            db,
+            &without_references(db, Some("league (id)")),
+            async |conn| {
+                assert_eq!(references_warnings(conn, &want, &renamed).await?, []);
+                Ok(())
+            },
+        )
+        .await?;
+        // A table grant shows: no warning, the run adds the key back
+        as_login(db, &without_references(db, Some("league")), async |conn| {
+            assert_eq!(references_warnings(conn, &want, &renamed).await?, []);
+            run_on(conn, &want, &renamed).await?;
+            Ok(())
+        })
+        .await?;
+        assert_eq!(fk_names(db, "players").await, ["players_league_fkey"]);
+        Ok(())
+    }
+);

@@ -5,6 +5,8 @@ mod crud_schema;
 mod engine;
 mod entity_set;
 mod introspection;
+#[cfg(feature = "mysql")]
+mod mysql_copies;
 mod names;
 mod on_demand;
 mod prechecks;

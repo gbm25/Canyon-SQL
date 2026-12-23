@@ -27,8 +27,10 @@ pub(crate) use rename::{LegacyRow, Previous, previous_from_database, resolve};
 
 use crate::dialect::DdlDialect;
 use crate::model::{Ident, ModelError, QualifiedName, SchemaModel};
-use crate::op::Op;
+use crate::op::{NameChange, Op};
 use conflict::push_new;
+use diff::name_in_db;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What `prepare` found: the diff, the conflicts so far and the checks to run on the database.
 #[derive(Debug)]
@@ -135,6 +137,9 @@ pub(crate) fn prepare<D: DdlDialect>(
         .iter()
         .flat_map(|c| c.prechecks.iter().cloned())
         .collect();
+    if D::ADDING_FOREIGN_KEY_COPIES {
+        prechecks.extend(add_back_prechecks(actual, &diff));
+    }
     prechecks.sort();
     prechecks.dedup();
     Prepared {
@@ -144,6 +149,39 @@ pub(crate) fn prepare<D: DdlDialect>(
         desired,
         decisions,
     }
+}
+
+/// What the planner reads about a foreign key it may drop and add back where an add
+/// copies the table (MySQL): the rows of its table (a big copy asks first) and whether
+/// the login visibly holds `REFERENCES` on its target, under the name the target has
+/// when the key is added (MySQL's grants stay with a name). The keys are only known
+/// once the plan is, so every key of a table a change touches, on either side, is asked
+/// about; a run with no changes asks nothing.
+fn add_back_prechecks(actual: &SchemaModel, diff: &DiffOutput) -> Vec<Precheck> {
+    let new_names: BTreeMap<&QualifiedName, &QualifiedName> = (diff.old_names.iter())
+        .map(|(new, old)| (old, new))
+        .collect();
+    let mut touched = BTreeSet::new();
+    for change in &diff.changes {
+        if let Some(t) = change.op.table() {
+            touched.insert(name_in_db(&diff.old_names, t));
+        }
+        if let Some(NameChange::Table { from, .. }) = change.op.name_change() {
+            touched.insert(name_in_db(&diff.old_names, from));
+        }
+    }
+    let mut out = Vec::new();
+    for t in actual.tables.values() {
+        for fk in &t.foreign_keys {
+            if !touched.contains(&t.name) && !touched.contains(&fk.ref_table) {
+                continue;
+            }
+            out.push(Precheck::RowEstimate(t.name.clone()));
+            let target = new_names.get(&fk.ref_table).map_or(&fk.ref_table, |n| *n);
+            out.push(Precheck::NoReferencesGrant(target.clone()));
+        }
+    }
+    out
 }
 
 /// `n` with the default schema as `None`.
@@ -590,5 +628,69 @@ mod tests {
         .unwrap_or_else(|c| panic!("{c:?}"));
         let ops: Vec<String> = plan.ops.iter().map(|p| p.op.describe()).collect();
         assert_eq!(ops, ["drop column player.nick"]);
+    }
+
+    #[cfg(all(feature = "mysql", feature = "postgres"))]
+    #[test]
+    fn mysql_asks_about_the_keys_a_plan_may_add_back() {
+        use crate::planning::Previous;
+        use canyon_core::query::querybuilder::syntax::dialect::{MySql, PgDialect};
+        use canyon_core::types::SqlType::Int;
+        let table = |name: &str, fk: Option<&str>| {
+            let mut b = TableDef::builder("", name)
+                .column("id", Int, false)
+                .primary_key(None);
+            if let Some(target) = fk {
+                b = b.column("other", Int, true).foreign_key(target, "id");
+            }
+            crate::test_support::introspected(b.build().unwrap())
+        };
+        // `b` points at `a`, `c` at `d`; only `a` changes (renamed to `a2`)
+        let actual = SchemaModel::from_tables(vec![
+            table("a", None),
+            table("b", Some("a")),
+            table("c", Some("d")),
+            table("d", None),
+        ])
+        .unwrap();
+        let mut renamed = table("a", None);
+        renamed.name = q("a2");
+        renamed.entity = Some("A".into());
+        let mut want: Vec<TableDef> = actual
+            .tables
+            .values()
+            .filter(|t| t.name != q("a"))
+            .cloned()
+            .collect();
+        want.push(renamed);
+        for t in &mut want {
+            t.entity.get_or_insert_with(|| t.name.name.to_string());
+            for fk in &mut t.foreign_keys {
+                if fk.ref_table == q("a") {
+                    fk.ref_table = q("a2");
+                }
+                fk.name = None;
+            }
+        }
+        let desired = SchemaModel::from_tables(want).unwrap();
+        let mut d = Decisions::default();
+        d.table_renames.insert(q("a"), Some(q("a2")));
+        let asked = |p: &Prepared| -> Vec<Precheck> {
+            (p.prechecks.iter())
+                .filter(|p| matches!(p, Precheck::RowEstimate(_) | Precheck::NoReferencesGrant(_)))
+                .cloned()
+                .collect()
+        };
+        let previous = Previous::Synthesized(actual.clone());
+        let mysql = prepare::<MySql>(&desired, &actual, &previous, &d, "main", &[]);
+        assert_eq!(
+            asked(&mysql),
+            [
+                Precheck::RowEstimate(q("b")),
+                Precheck::NoReferencesGrant(q("a2")),
+            ]
+        );
+        let pg = prepare::<PgDialect>(&desired, &actual, &previous, &d, "public", &[]);
+        assert_eq!(asked(&pg), []);
     }
 }

@@ -311,7 +311,13 @@ impl fmt::Display for MigrationError {
                         )?;
                         for key in missing_keys {
                             write!(f, "\n    - {key}")?;
-                            if key.statements.iter().any(|s| s == statement) {
+                            // Its statement, or one that adds it with other keys (MySQL)
+                            let in_failed = |s: &String| {
+                                s == statement
+                                    || s.split_once(" ADD CONSTRAINT ")
+                                        .is_some_and(|(_, clause)| statement.contains(clause))
+                            };
+                            if key.statements.iter().any(in_failed) {
                                 write!(f, " (the statement that failed)")?;
                             }
                         }
@@ -632,7 +638,7 @@ mod tests {
                         MissingKey::new(
                             q("reports.summary"),
                             id("summary_league_fkey"),
-                            vec!["ALTER TABLE `reports`.`summary` ADD CONSTRAINT `summary_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)".into()],
+                            vec!["ALTER TABLE `reports`.`summary` ADD CONSTRAINT `summary_league_fkey` FOREIGN KEY (`league`) REFERENCES `leagues` (`id`)".into()],
                             AddBack::ByHand,
                         ),
                         MissingKey::new(q("reports.daily"), id("daily_league_fkey"), Vec::new(), AddBack::ByHand),
@@ -661,6 +667,33 @@ mod tests {
                         vec!["ALTER TABLE `t2` ADD CONSTRAINT `t2_r_fkey` FOREIGN KEY (`r`) REFERENCES `t0` (`id`)".into()],
                         AddBack::NextRun,
                     )],
+                ))),
+                warnings: Vec::new(),
+            },
+            // Two keys in one statement (MySQL groups a table's adds): both are marked
+            MigrationError::Apply {
+                datasource: "mysql_docker".into(),
+                op: "add foreign key t2 (r) to t0".into(),
+                statement: "ALTER TABLE `t2` ADD CONSTRAINT `t2_r_fkey` FOREIGN KEY (`r`) REFERENCES `t0` (`id`), ADD CONSTRAINT `t2_s_fkey` FOREIGN KEY (`s`) REFERENCES `t0` (`id`)".into(),
+                source: Box::new(driver_error()),
+                transactional: false,
+                rolled_back: false,
+                kept: Some(Box::new(Kept::new(
+                    vec![
+                        "drop foreign key t2_r_fkey of t2".into(),
+                        "drop foreign key t2_s_fkey of t2".into(),
+                    ],
+                    None,
+                    ["r", "s"]
+                        .map(|c| {
+                            MissingKey::new(
+                                q("t2"),
+                                id(&format!("t2_{c}_fkey")),
+                                vec![format!("ALTER TABLE `t2` ADD CONSTRAINT `t2_{c}_fkey` FOREIGN KEY (`{c}`) REFERENCES `t0` (`id`)")],
+                                AddBack::NextRun,
+                            )
+                        })
+                        .to_vec(),
                 ))),
                 warnings: Vec::new(),
             },

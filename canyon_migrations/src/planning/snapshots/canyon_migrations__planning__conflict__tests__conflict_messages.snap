@@ -2,7 +2,7 @@
 source: canyon_migrations/src/planning/conflict.rs
 expression: "ConflictReport\n{ datasource: \"postgres_docker\", conflicts: &conflicts }.to_string()"
 ---
-Migrations for datasource `postgres_docker` stopped: 51 conflicts, nothing was applied.
+Migrations for datasource `postgres_docker` stopped: 54 conflicts, nothing was applied.
 
   1. tables `Player` and `player` only differ in case.
      SQL Server and MySQL on Windows/macOS treat them as one table. Rename one of them.
@@ -119,35 +119,44 @@ Migrations for datasource `postgres_docker` stopped: 51 conflicts, nothing was a
   40. league: SQL Server has to rebuild the table (about 2500000 rows) to change its identity column.
      Run the app with `--canyon-interactive` to confirm it, or raise `rebuild_confirm_rows`.
 
-  41. league: `total` is computed from other columns, and "rebuild table league" would rewrite it.
+  41. player: the plan drops foreign keys of the table and adds them back, and MySQL copies the table (about 2500000 rows) to add them.
+     Run the app with `--canyon-interactive` to confirm it, or raise `rebuild_confirm_rows`.
+
+  42. league: `total` is computed from other columns, and "rebuild table league" would rewrite it.
      Canyon doesn't change generated columns: change it by hand, or make the field match the database.
 
-  42. league: `points` changes type, and the table has generated columns (`total`, `double`) that may use it.
+  43. league: `points` changes type, and the table has generated columns (`total`, `double`) that may use it.
      The database refuses that change: drop or change those columns by hand first.
 
-  43. league: `points` would be dropped, and the table has generated columns (`total`) that may use it.
+  44. league: `points` would be dropped, and the table has generated columns (`total`) that may use it.
      Drop or change those columns by hand first.
 
-  44. league: the value set for the existing rows of `points` in the code doesn't fit its type, smallint.
+  45. league: the default of `name` ("Unnamed league") doesn't fit in text(5), and the type change writes it again.
+     Change or drop the default by hand first, or keep the wider type.
+
+  46. league: `notes` has a default this MySQL version doesn't show, and "make league.notes NOT NULL" would drop it.
+     Upgrade MySQL, or make the change by hand and set the default again.
+
+  47. league: the value set for the existing rows of `points` in the code doesn't fit its type, smallint.
      Set a smallint value.
 
-  45. league: `founded` can't become NOT NULL, some rows have no value, and Canyon can't write a value of its type, datetime.
+  48. league: `founded` can't become NOT NULL, some rows have no value, and Canyon can't write a value of its type, datetime.
      Fill those rows by hand first.
 
-  46. s1.player: the plan has to drop the foreign key `player_league_fkey` and add it back, but it has options Canyon doesn't write back (ON DELETE CASCADE).
+  49. s1.player: the plan has to drop the foreign key `player_league_fkey` and add it back, but it has options Canyon doesn't write back (ON DELETE CASCADE).
      Drop that foreign key by hand before the run and add it back after, or keep what it uses as it is.
 
-  47. player: the plan has to drop the foreign key `player_league_fkey` and add it back, but it has ON DELETE CASCADE, which Canyon doesn't model: it would add the key back without it.
+  50. player: the plan has to drop the foreign key `player_league_fkey` and add it back, but it has ON DELETE CASCADE, which Canyon doesn't model: it would add the key back without it.
      Remove ON DELETE CASCADE from that key by hand first, or leave out the change that needs it dropped.
 
-  48. s1.player: the plan has to drop the foreign key `player_league_fkey` and add it back, but Canyon has no right to alter `s1.player`.
+  51. s1.player: the plan has to drop the foreign key `player_league_fkey` and add it back, but Canyon has no right to alter `s1.player`.
      Drop that foreign key by hand before the run and add it back after, or keep what it uses as it is.
 
-  49. s1.player: the plan has to drop the foreign key `player_league_fkey` and add it back, but `league.id` changes type and `s1.player.league`, on a table Canyon doesn't manage, keeps its own, so the database wouldn't take the key back.
+  52. s1.player: the plan has to drop the foreign key `player_league_fkey` and add it back, but `league.id` changes type and `s1.player.league`, on a table Canyon doesn't manage, keeps its own, so the database wouldn't take the key back.
      Drop that foreign key by hand before the run and add it back after, or keep what it uses as it is.
 
-  50. s1.player: the plan has to drop the foreign key `player_league_fkey` and add it back, but it points at `league` (`code`), the left part of a key, and MySQL adds a foreign key back only on a whole key, its columns in the same order.
+  53. s1.player: the plan has to drop the foreign key `player_league_fkey` and add it back, but it points at `league` (`code`), the left part of a key, and MySQL adds a foreign key back only on a whole key, its columns in the same order.
      Drop that foreign key by hand before the run and add it back on a whole key after, or keep what it uses as it is.
 
-  51. Canyon couldn't plan this change, this is a bug: no such table `league`.
+  54. Canyon couldn't plan this change, this is a bug: no such table `league`.
      Please report it with this message.

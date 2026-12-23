@@ -52,12 +52,21 @@ pub struct ColumnExtra {
     pub generated: bool,
     /// MySQL `INVISIBLE`.
     pub(crate) invisible: bool,
+    /// The column has an expression default the catalog doesn't show (MySQL 8.0.16 on
+    /// `longtext`: `EXTRA` says `DEFAULT_GENERATED`, `COLUMN_DEFAULT` is NULL). Restating
+    /// the column would drop it. Read from the database only, never stored.
+    #[serde(skip)]
+    pub(crate) default_hidden: bool,
 }
 
 impl ColumnExtra {
     /// Nothing besides the type, nullability and default.
     pub fn is_empty(&self) -> bool {
-        *self == Self::default()
+        // `default_hidden` is never stored: alone it doesn't make `extra` worth writing
+        Self {
+            default_hidden: false,
+            ..self.clone()
+        } == Self::default()
     }
 }
 

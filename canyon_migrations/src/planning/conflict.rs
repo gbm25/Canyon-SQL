@@ -494,6 +494,13 @@ pub enum Conflict {
         table: QualifiedName,
         estimated_rows: u64,
     },
+    /// The plan drops foreign keys of `table` and adds them back (a rename, a type or key
+    /// change needs it), and MySQL copies the table to add them: more rows than
+    /// `rebuild_confirm_rows`, so it asks first. A key the code adds doesn't ask.
+    LargeKeyCopy {
+        table: QualifiedName,
+        estimated_rows: u64,
+    },
     /// `op` is the op's `describe()` text.
     GeneratedColumn {
         table: QualifiedName,
@@ -509,6 +516,21 @@ pub enum Conflict {
         table: QualifiedName,
         column: Ident,
         generated: Vec<Ident>,
+    },
+    /// The column's default is a value `to` can't hold, and changing the type writes the
+    /// default again (MySQL refuses it halfway through the plan).
+    DefaultDoesntFit {
+        table: QualifiedName,
+        column: Ident,
+        default: String,
+        to: SqlType,
+    },
+    /// The column has a default the database doesn't show (MySQL 8.0.16 on `longtext`),
+    /// and `op` (its `describe()` text) writes the column again without it.
+    HiddenDefault {
+        table: QualifiedName,
+        column: Ident,
+        op: String,
     },
     /// The value set in the decisions for the existing rows doesn't fit the column's type.
     FillValueType {
@@ -736,6 +758,13 @@ impl fmt::Display for Conflict {
                 f,
                 "{table}: SQL Server has to rebuild the table (about {estimated_rows} rows) to change its identity column.\n     Run the app with `{ANSWER_FLAG}` to confirm it, or raise `rebuild_confirm_rows`."
             ),
+            Self::LargeKeyCopy {
+                table,
+                estimated_rows,
+            } => write!(
+                f,
+                "{table}: the plan drops foreign keys of the table and adds them back, and MySQL copies the table (about {estimated_rows} rows) to add them.\n     Run the app with `{ANSWER_FLAG}` to confirm it, or raise `rebuild_confirm_rows`."
+            ),
             Self::GeneratedColumn { table, column, op } => write!(
                 f,
                 "{table}: `{column}` is computed from other columns, and \"{op}\" would rewrite it.\n     Canyon doesn't change generated columns: change it by hand, or make the field match the database."
@@ -757,6 +786,20 @@ impl fmt::Display for Conflict {
                 f,
                 "{table}: `{column}` would be dropped, and the table has generated columns ({}) that may use it.\n     Drop or change those columns by hand first.",
                 names(generated)
+            ),
+            Self::DefaultDoesntFit {
+                table,
+                column,
+                default,
+                to,
+            } => write!(
+                f,
+                "{table}: the default of `{column}` ({default:?}) doesn't fit in {}, and the type change writes it again.\n     Change or drop the default by hand first, or keep the wider type.",
+                sql_type_words(*to)
+            ),
+            Self::HiddenDefault { table, column, op } => write!(
+                f,
+                "{table}: `{column}` has a default this MySQL version doesn't show, and \"{op}\" would drop it.\n     Upgrade MySQL, or make the change by hand and set the default again."
             ),
             Self::FillValueType {
                 table,
@@ -918,6 +961,15 @@ pub enum Warning {
         wanted: Ident,
         used: Ident,
     },
+    /// The plan drops the foreign key `name` of `table` and adds it back, which needs
+    /// `REFERENCES` on `target`, and MySQL's privilege views show none for this login (a
+    /// grant through a role doesn't show, so it may still be there). Without it the add
+    /// fails and the key stays dropped (no transaction).
+    NoReferencesGrant {
+        table: QualifiedName,
+        name: Ident,
+        target: QualifiedName,
+    },
 }
 
 impl fmt::Display for Warning {
@@ -979,6 +1031,14 @@ impl fmt::Display for Warning {
             } => write!(
                 f,
                 "warning: {table}: the name `{wanted}` is taken in the database, so the new key is called `{used}`."
+            ),
+            Self::NoReferencesGrant {
+                table,
+                name,
+                target,
+            } => write!(
+                f,
+                "warning: {table}: the plan drops the foreign key `{name}` and adds it back, which needs the REFERENCES privilege on `{target}`. MySQL shows no such grant for this login (grants through a role don't show): without it the add fails and the key stays dropped."
             ),
         }
     }
@@ -1191,6 +1251,10 @@ mod tests {
                 table: q("league"),
                 estimated_rows: 2_500_000,
             },
+            Conflict::LargeKeyCopy {
+                table: q("player"),
+                estimated_rows: 2_500_000,
+            },
             Conflict::GeneratedColumn {
                 table: q("league"),
                 column: id("total"),
@@ -1205,6 +1269,17 @@ mod tests {
                 table: q("league"),
                 column: id("points"),
                 generated: vec![id("total")],
+            },
+            Conflict::DefaultDoesntFit {
+                table: q("league"),
+                column: id("name"),
+                default: "Unnamed league".into(),
+                to: SqlType::Text { max_len: Some(5) },
+            },
+            Conflict::HiddenDefault {
+                table: q("league"),
+                column: id("notes"),
+                op: "make league.notes NOT NULL".into(),
             },
             Conflict::FillValueType {
                 table: q("league"),
@@ -1314,8 +1389,13 @@ mod tests {
             table: q("player"),
             columns: vec![id("email"), id("phone")],
         };
+        let references = Warning::NoReferencesGrant {
+            table: q("player"),
+            name: id("player_league_fkey"),
+            target: q("league"),
+        };
         insta::assert_snapshot!(format!(
-            "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}\n{name}\n{guess}\n{rebuilt}\n{masks}",
+            "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}\n{name}\n{guess}\n{rebuilt}\n{masks}\n{references}",
             Info::Unmanaged { table: q("old_t") }
         ));
     }

@@ -88,6 +88,7 @@ impl DdlDialect for PgDialect {
                 table,
                 names,
                 foreign_key,
+                ..
             } => {
                 let schema = schema.as_ref().map_or(default_schema, Ident::as_str);
                 let mut quoted = W::new();
@@ -111,6 +112,10 @@ impl DdlDialect for PgDialect {
             // Never asked: `prepare` keeps it only where a table is rebuilt (SQL Server)
             Precheck::MaskedColumns(_) => {
                 w.raw("SELECT CAST(NULL AS text) AS name WHERE false");
+            }
+            // Never asked: `prepare` asks it where adding a key copies the table (MySQL)
+            Precheck::NoReferencesGrant(_) => {
+                w.raw("SELECT CAST(0 AS BIGINT)");
             }
             Precheck::RowCount(table) => {
                 w.raw("SELECT CAST(pg_catalog.count(*) AS BIGINT) FROM (SELECT 1 FROM ")

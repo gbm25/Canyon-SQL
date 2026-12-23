@@ -151,6 +151,13 @@ impl Staged {
                 // once the table exists; in one they wait for the end
                 run.flush::<D>(false).await?;
             }
+            // Done in the statement of the op it's grouped with, which ran: its own row
+            if let Some(st) =
+                (rendered.grouped_with).and_then(|head| run.rendered[head].statements.last())
+            {
+                let now = chrono::Utc::now().naive_utc();
+                (run.pending).push(Ran::new(&rendered.description, st, now, Instant::now()));
+            }
             // Also an op with no statements
             run.done = i + 1;
             if matches!(&op.op, Op::CreateTable(t) if t.name.schema.is_none() && t.name.name.as_str() == HISTORY_TABLE)
@@ -344,7 +351,7 @@ impl Run<'_> {
     ) -> MigrationError {
         let kept = (!self.transactional).then(|| {
             let ran = (self.rendered[..self.done.min(self.rendered.len())].iter())
-                .filter(|r| !r.statements.is_empty())
+                .filter(|r| !r.statements.is_empty() || r.grouped_with.is_some())
                 .map(|r| r.description.clone())
                 .collect();
             let partly_ran = (self.partial > 0)

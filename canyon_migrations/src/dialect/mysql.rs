@@ -4,7 +4,7 @@
 use super::fk_name_of;
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
 use super::{SNAPSHOT_TABLE, exists_body, length_param, names_match};
-use super::{actual_column, actual_type, add_foreign_key, desired_type, one};
+use super::{actual_column, actual_type, add_foreign_key, desired_type, foreign_key_clause, one};
 use super::{add_unique, followed_by, inline_uniques};
 use super::{is_current_timestamp, known, restated, rewritable};
 use crate::model::NativeType;
@@ -35,6 +35,9 @@ impl DdlDialect for MySql {
     const MAX_UNIQUE_KEY_BYTES: Option<u64> = Some(3072);
     const MAX_FOREIGN_KEY_BYTES: Option<u64> = Some(3072);
     const REWRITES_COLUMN: bool = true;
+    const RESTATES_DEFAULT: bool = true;
+    const ADDING_FOREIGN_KEY_COPIES: bool = true;
+    const FOREIGN_KEY_LEAVES_INDEX: bool = true;
     const FK_COLUMNS_BLOCK_IDENTITY_CHANGE: bool = true;
     const UNIQUE_MAY_BACK_FOREIGN_KEYS: bool = true;
     const FK_MAY_REFERENCE_INDEX_PREFIX: bool = true;
@@ -127,12 +130,14 @@ impl DdlDialect for MySql {
                     .param(Param::Text(table.name.as_str().to_owned()));
             }
             // Index names are per table, foreign key names per database. A foreign key
-            // takes an index of its name that starts with its columns
+            // takes an index of its name that starts with its columns; any other index of
+            // its table with that name refuses it (1061)
             Precheck::NameTaken {
                 schema,
                 table,
                 names,
                 foreign_key,
+                columns,
             } => {
                 let schema = schema.as_ref().map_or(default_schema, Ident::as_str);
                 if *foreign_key {
@@ -143,6 +148,30 @@ impl DdlDialect for MySql {
                     .param(Param::Text(schema.to_owned()))
                     .raw(" AND CONSTRAINT_TYPE = 'FOREIGN KEY' AND ");
                     names_match(w, "CONSTRAINT_NAME", names, None);
+                    w.raw(" UNION SELECT INDEX_NAME FROM information_schema.STATISTICS ")
+                        .raw("WHERE TABLE_SCHEMA = ")
+                        .param(Param::Text(schema.to_owned()))
+                        .raw(" AND TABLE_NAME = ")
+                        .param(Param::Text(table.name.as_str().to_owned()))
+                        .raw(" AND ");
+                    names_match(w, "INDEX_NAME", names, None);
+                    w.raw(" GROUP BY INDEX_NAME");
+                    if !columns.is_empty() {
+                        // Column names never differ in case only on MySQL: `=` is right
+                        w.raw(" HAVING SUM(");
+                        for (i, column) in columns.iter().enumerate() {
+                            if i > 0 {
+                                w.raw(" OR ");
+                            }
+                            // A prefix index (`SUB_PART`) can't back a key
+                            w.raw("(SEQ_IN_INDEX = ")
+                                .number(i + 1)
+                                .raw(" AND SUB_PART IS NULL AND COLUMN_NAME = ")
+                                .param(Param::Text(column.as_str().to_owned()))
+                                .raw(")");
+                        }
+                        w.raw(") < ").number(columns.len());
+                    }
                 } else {
                     w.raw("SELECT DISTINCT INDEX_NAME AS name FROM information_schema.STATISTICS ")
                         .raw("WHERE TABLE_SCHEMA = ")
@@ -164,6 +193,35 @@ impl DdlDialect for MySql {
                 w.raw(
                     ") AND FIND_IN_SET('NO_AUTO_VALUE_ON_ZERO', @@SESSION.sql_mode) = 0 AS SIGNED)",
                 );
+            }
+            // Direct grants only (global, schema, table, column), the way introspection
+            // reads the right to alter. A grant on any column of the table counts: one on
+            // other columns than the key's misses the warning (the add still fails, 1142)
+            Precheck::NoReferencesGrant(table) => {
+                let schema = table.schema.as_ref().map_or(default_schema, Ident::as_str);
+                w.raw(
+                    "SELECT CAST(NOT (EXISTS (SELECT 1 FROM information_schema.USER_PRIVILEGES p ",
+                )
+                .raw("WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'REFERENCES') ")
+                .raw("OR EXISTS (SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES p ")
+                .raw("WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'REFERENCES' AND ")
+                .param(Param::Text(schema.to_owned()))
+                .raw(" LIKE p.TABLE_SCHEMA) ")
+                .raw("OR EXISTS (SELECT 1 FROM information_schema.TABLE_PRIVILEGES p ")
+                .raw("WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'REFERENCES' ")
+                .raw("AND p.TABLE_SCHEMA = ")
+                .param(Param::Text(schema.to_owned()))
+                .raw(" AND p.TABLE_NAME = ")
+                .param(Param::Text(table.name.as_str().to_owned()))
+                .raw(") OR EXISTS (SELECT 1 FROM information_schema.COLUMN_PRIVILEGES p ")
+                .raw("WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'REFERENCES' ")
+                .raw("AND p.TABLE_SCHEMA = ")
+                .param(Param::Text(schema.to_owned()))
+                .raw(" AND p.TABLE_NAME = ")
+                .param(Param::Text(table.name.as_str().to_owned()))
+                .raw(")) AS SIGNED) FROM (SELECT ")
+                .raw(CURRENT_GRANTEE)
+                .raw(" AS grantee) AS g");
             }
             Precheck::RowCount(table) => {
                 w.raw("SELECT CAST(COUNT(*) AS SIGNED) FROM (SELECT 1 FROM ")
@@ -215,6 +273,34 @@ impl DdlDialect for MySql {
             .ident(&Ident::from_catalog(SNAPSHOT_TABLE))
             .raw(" ORDER BY id DESC LIMIT 1");
         w.finish_with(true)
+    }
+
+    // The pool resets the session when it comes back: the app's connections keep the
+    // server's setting
+    fn fresh_estimates() -> Option<&'static str> {
+        Some("SET SESSION information_schema_stats_expiry = 0")
+    }
+
+    // Every add copies the table: one ALTER for all of them, one copy
+    fn add_foreign_keys(
+        table: &QualifiedName,
+        keys: &[&ForeignKey],
+        ctx: &Ctx<'_>,
+    ) -> Result<Vec<Statement>, LowerError> {
+        let mut w = W::new();
+        w.raw("ALTER TABLE ").qualified(table).raw(" ");
+        for (i, key) in keys.iter().enumerate() {
+            if i > 0 {
+                w.raw(", ");
+            }
+            foreign_key_clause(
+                &mut w,
+                &fk_name_of(table, key),
+                key,
+                &fk_target(table, key, ctx),
+            );
+        }
+        Ok(vec![w.finish()])
     }
 
     fn lower(op: &Op, ctx: &Ctx<'_>) -> Result<Vec<Statement>, LowerError> {
@@ -381,14 +467,17 @@ impl DdlDialect for MySql {
 // An unqualified REFERENCES points into the child table's database, not the connection's:
 // a table in another schema names the default one explicitly
 fn add_fk(table: &QualifiedName, name: &Ident, key: &ForeignKey, ctx: &Ctx<'_>) -> W {
-    let ref_table = match (&table.schema, &key.ref_table.schema) {
+    add_foreign_key::<MySql>(table, name, key, &fk_target(table, key, ctx))
+}
+
+fn fk_target(table: &QualifiedName, key: &ForeignKey, ctx: &Ctx<'_>) -> QualifiedName {
+    match (&table.schema, &key.ref_table.schema) {
         (Some(_), None) => QualifiedName {
             schema: Some(Ident::from_catalog(ctx.default_schema)),
             name: key.ref_table.name.clone(),
         },
         _ => key.ref_table.clone(),
-    };
-    add_foreign_key::<MySql>(table, name, key, &ref_table)
+    }
 }
 
 fn column_def(w: &mut W, column: &ColumnDef, identity: bool) -> Result<(), LowerError> {
@@ -406,6 +495,11 @@ fn column_def(w: &mut W, column: &ColumnDef, identity: bool) -> Result<(), Lower
     }
     Ok(())
 }
+
+/// The current user as the privilege views name it, `'user'@'host'`.
+pub(crate) const CURRENT_GRANTEE: &str = "CONCAT('''', \
+    LEFT(CURRENT_USER(), CHAR_LENGTH(CURRENT_USER()) - CHAR_LENGTH(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)) - 1), \
+    '''@''', SUBSTRING_INDEX(CURRENT_USER(), '@', -1), '''')";
 
 // MODIFY restates the whole column: the default, AUTO_INCREMENT (an AUTO_INCREMENT column
 // can't have a default) and the column's `extra` are written again, or MySQL drops them.

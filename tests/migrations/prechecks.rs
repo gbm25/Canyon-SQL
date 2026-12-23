@@ -530,12 +530,14 @@ async fn prechecks_in_batches(datasource: &str) -> CanyonResult<()> {
             table: q("p"),
             names: canyon_migrations::planning::KeyNames::Own(id(name)),
             foreign_key: false,
+            columns: Vec::new(),
         };
         let fk_name = |name: &str| NameTaken {
             schema: None,
             table: q("fk_c"),
             names: canyon_migrations::planning::KeyNames::Own(id(name)),
             foreign_key: true,
+            columns: Vec::new(),
         };
         let mut prechecks: Vec<Precheck> = (0..450).map(estimate).collect();
         prechecks.extend([range(5), range(30)]);
@@ -547,6 +549,8 @@ async fn prechecks_in_batches(datasource: &str) -> CanyonResult<()> {
             Precheck::TableHasRows(q("empty_t")),
             Precheck::RowCount(q("p")),
             Precheck::RowEstimate(q("no_such_table")),
+            // The test login holds every right
+            Precheck::NoReferencesGrant(q("p")),
             name("p_idx"),
             name("nope"),
         ]);
@@ -577,6 +581,7 @@ async fn prechecks_in_batches(datasource: &str) -> CanyonResult<()> {
             found.count(&Precheck::RowEstimate(q("no_such_table"))),
             Some(0)
         );
+        assert_eq!(found.count(&Precheck::NoReferencesGrant(q("p"))), Some(0));
         assert_eq!(found.names(&name("p_idx")), Some(&["p_idx".to_owned()][..]));
         assert_eq!(found.names(&name("nope")), Some(&[][..]));
         Ok(())

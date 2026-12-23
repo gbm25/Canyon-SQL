@@ -31,6 +31,8 @@ Year format is defined as: `YYYY-m-d`
 - On MySQL the plan's warnings show before the first statement, and the error of a failed run repeats them ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/safety.md#when-a-statement-fails))
 - On MySQL the migrations stop when a key that becomes autoincrement holds a `0`, since MySQL would give that row a new number ([book](https://github.com/gbm25/canyon-book/blob/main/src/the_migrations.md#when-they-stop))
 - The migrations read how the database compares names (SQL Server collation, MySQL `lower_case_table_names`). Where `Player` and `player` are one name, a name that only changes case plans nothing. Two fields whose column names only differ in case stop the migrations, like two tables already did ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/what_canyon_manages.md#table-and-column-names-upper-and-lower-case))
+- On MySQL the migrations stop before a type change when the column's default doesn't fit the new type, and before a change that would drop a default MySQL 8.0.16 doesn't show (an expression default on `longtext`) ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/limitations.md#mysql-and-column-defaults))
+- On MySQL the foreign keys a plan drops and adds back (a table rename, a type change) go back in one statement per table, and the plan asks first when the table has more rows than `rebuild_confirm_rows`: MySQL copies the table to add them. It warns when the server shows no `REFERENCES` grant for the login on the key's target ([book](https://github.com/gbm25/canyon-book/blob/main/src/migrations/limitations.md#mysql-copies-the-table-to-add-a-foreign-key))
 
 ### Changed
 

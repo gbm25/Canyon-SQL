@@ -49,7 +49,7 @@ Migrations for datasource `mysql_docker` failed at "rename table league to leagu
   The run dropped these foreign keys and didn't get to add them back:
     - `player_league_fkey` of `player`: the next run adds it back
     - `player_team_fkey` of `player`: the next run adds it back. Its SQL: ALTER TABLE `player` ADD CONSTRAINT `player_team_fkey` FOREIGN KEY (`team`) REFERENCES `team` (`id`)
-    - `summary_league_fkey` of `reports.summary`: its table has no entity, add it back by hand: ALTER TABLE `reports`.`summary` ADD CONSTRAINT `summary_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)
+    - `summary_league_fkey` of `reports.summary`: its table has no entity, add it back by hand: ALTER TABLE `reports`.`summary` ADD CONSTRAINT `summary_league_fkey` FOREIGN KEY (`league`) REFERENCES `leagues` (`id`)
     - `daily_league_fkey` of `reports.daily`: its table has no entity and Canyon can't write it: add it back by hand
     - `odds_league_fkey` of `odds`: Canyon can't tell what the plan does with it (a Canyon bug, please report it): check it by hand
   The plan's warnings, for what ran:
@@ -63,6 +63,17 @@ Migrations for datasource `mysql_docker` failed at "add foreign key t2 (r) to t0
     - drop foreign key t2_r_fkey of t2
   The run dropped these foreign keys and didn't get to add them back:
     - `t2_r_fkey` of `t2`: the next run adds it back. Its SQL: ALTER TABLE `t2` ADD CONSTRAINT `t2_r_fkey` FOREIGN KEY (`r`) REFERENCES `t0` (`id`) (the statement that failed)
+---
+Migrations for datasource `mysql_docker` failed at "add foreign key t2 (r) to t0": failed to read Canyon configuration at "canyon.toml": permission denied.
+  Statement: ALTER TABLE `t2` ADD CONSTRAINT `t2_r_fkey` FOREIGN KEY (`r`) REFERENCES `t0` (`id`), ADD CONSTRAINT `t2_s_fkey` FOREIGN KEY (`s`) REFERENCES `t0` (`id`)
+  Statements before this one stay applied (MySQL can't roll back schema changes); the next run continues from here.
+  MySQL gave no error code (the connection may have failed), so this statement may have run too: check it before the next run.
+  What ran before it:
+    - drop foreign key t2_r_fkey of t2
+    - drop foreign key t2_s_fkey of t2
+  The run dropped these foreign keys and didn't get to add them back:
+    - `t2_r_fkey` of `t2`: the next run adds it back. Its SQL: ALTER TABLE `t2` ADD CONSTRAINT `t2_r_fkey` FOREIGN KEY (`r`) REFERENCES `t0` (`id`) (the statement that failed)
+    - `t2_s_fkey` of `t2`: the next run adds it back. Its SQL: ALTER TABLE `t2` ADD CONSTRAINT `t2_s_fkey` FOREIGN KEY (`s`) REFERENCES `t0` (`id`) (the statement that failed)
 ---
 Migrations for datasource `postgres_docker` ran, but committing them failed: failed to read Canyon configuration at "canyon.toml": permission denied. The outcome is unknown: check the database and `canyon_migration_history` before the next run.
 ---

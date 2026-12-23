@@ -2,7 +2,7 @@
 source: canyon_migrations/src/runner/prechecks.rs
 expression: "text.join(\"\\n\\n\")"
 ---
-Counts: SELECT (SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player]) THEN 1 ELSE 0 END AS BIGINT)), (SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT TOP (2) 1 AS canyon_one FROM [player]) AS canyon_r), (SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT TOP (2) 1 AS canyon_one FROM [sports].[player]) AS canyon_r), (SELECT CAST(COALESCE(SUM(p.rows), 0) AS BIGINT) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(@P1) AND p.index_id IN (0, 1)), (SELECT CAST(COALESCE(SUM(p.rows), 0) AS BIGINT) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(@P2) AND p.index_id IN (0, 1))
+Counts: SELECT (SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player]) THEN 1 ELSE 0 END AS BIGINT)), (SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT TOP (2) 1 AS canyon_one FROM [player]) AS canyon_r), (SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT TOP (2) 1 AS canyon_one FROM [sports].[player]) AS canyon_r), (SELECT CAST(COALESCE(SUM(p.rows), 0) AS BIGINT) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(@P1) AND p.index_id IN (0, 1)), (SELECT CAST(COALESCE(SUM(p.rows), 0) AS BIGINT) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(@P2) AND p.index_id IN (0, 1)), (SELECT CAST(0 AS BIGINT)), (SELECT CAST(0 AS BIGINT))
   params: [Text("[player]"), Text("[sports].[player]")]
   transactional: true
 

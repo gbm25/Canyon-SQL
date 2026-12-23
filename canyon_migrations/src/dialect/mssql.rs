@@ -121,6 +121,7 @@ impl DdlDialect for MsSql {
                 table,
                 names,
                 foreign_key,
+                ..
             } => {
                 let schema = schema.as_ref().map_or(default_schema, Ident::as_str);
                 w.raw("SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID(")
@@ -154,6 +155,10 @@ impl DdlDialect for MsSql {
                     .raw("WHERE c.object_id = OBJECT_ID(")
                     .param(Param::Text(quoted))
                     .raw(") ORDER BY c.column_id");
+            }
+            // Never asked: `prepare` asks it where adding a key copies the table (MySQL)
+            Precheck::NoReferencesGrant(_) => {
+                w.raw("SELECT CAST(0 AS BIGINT)");
             }
             Precheck::RowCount(table) => {
                 w.raw("SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT TOP (2) 1 AS canyon_one FROM ")

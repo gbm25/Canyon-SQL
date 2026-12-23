@@ -714,6 +714,7 @@ pub(crate) fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Prech
                 table: q("player"),
                 names: KeyNames::Canyon(uq_names(&q("player"), &[id("name")])),
                 foreign_key: false,
+                columns: Vec::new(),
             },
         ),
         (
@@ -723,6 +724,7 @@ pub(crate) fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Prech
                 table: q("sports.player"),
                 names: KeyNames::Own(id("player_name_ukey")),
                 foreign_key: false,
+                columns: Vec::new(),
             },
         ),
         (
@@ -732,6 +734,7 @@ pub(crate) fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Prech
                 table: q("player"),
                 names: KeyNames::Canyon(fk_names(&q("player"), &[id("league")])),
                 foreign_key: true,
+                columns: vec![id("league")],
             },
         ),
         (
@@ -741,6 +744,7 @@ pub(crate) fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Prech
                 table: q("player"),
                 names: KeyNames::Canyon(fk_names(&q(&"t".repeat(60)), &[id("league")])),
                 foreign_key: true,
+                columns: Vec::new(),
             },
         ),
         ("masked_columns", MaskedColumns(q("player"))),
@@ -755,6 +759,11 @@ pub(crate) fn all_prechecks() -> Vec<(&'static str, crate::planning::diff::Prech
         ("row_count_in_schema", RowCount(q("sports.player"))),
         ("row_estimate", RowEstimate(q("player"))),
         ("row_estimate_in_schema", RowEstimate(q("sports.player"))),
+        ("no_references_grant", NoReferencesGrant(q("league"))),
+        (
+            "no_references_grant_in_schema",
+            NoReferencesGrant(q("sports.league")),
+        ),
     ]
 }
 

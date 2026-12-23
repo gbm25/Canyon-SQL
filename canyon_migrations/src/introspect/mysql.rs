@@ -4,7 +4,7 @@
 use super::{InnodbForeignKey, IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
 use super::{bind_list, bind_rows, key, schema_filter, version};
 use crate::dialect::DdlWriter;
-use crate::dialect::mysql::is_bit_value;
+use crate::dialect::mysql::{CURRENT_GRANTEE, is_bit_value};
 use crate::model::{
     CatalogSql, ColumnDefault, ColumnExtra, Ident, Length, NameRules, NativeType, QualifiedName,
 };
@@ -43,9 +43,6 @@ const ALTERABLE: &str = ", (EXISTS (SELECT 1 FROM information_schema.USER_PRIVIL
     OR EXISTS (SELECT 1 FROM information_schema.TABLE_PRIVILEGES p \
       WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'ALTER' \
       AND p.TABLE_SCHEMA = k.TABLE_SCHEMA AND p.TABLE_NAME = k.TABLE_NAME))";
-const GRANTEE: &str = " JOIN (SELECT CONCAT('''', \
-      LEFT(CURRENT_USER(), CHAR_LENGTH(CURRENT_USER()) - CHAR_LENGTH(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)) - 1), \
-      '''@''', SUBSTRING_INDEX(CURRENT_USER(), '@', -1), '''') AS grantee) g";
 const INCOMING_FROM: &str = " FROM information_schema.REFERENTIAL_CONSTRAINTS rc \
     JOIN information_schema.KEY_COLUMN_USAGE k ON k.CONSTRAINT_SCHEMA = rc.CONSTRAINT_SCHEMA \
       AND k.TABLE_NAME = rc.TABLE_NAME AND k.CONSTRAINT_NAME = rc.CONSTRAINT_NAME \
@@ -348,6 +345,8 @@ impl Reader for MysqlReader {
                     .map(Length::Chars);
                 let precision = opt::<u64>(row, C, 6)?.and_then(|n| u8::try_from(n).ok());
                 let extra: String = opt(row, C, 8)?.unwrap_or_default();
+                let default: Option<String> = opt(row, C, 9)?;
+                let default_hidden = default.is_none() && extra.contains("DEFAULT_GENERATED");
                 Ok(RawColumn {
                     schema: required(row, C, 0)?,
                     table: required(row, C, 1)?,
@@ -355,7 +354,7 @@ impl Reader for MysqlReader {
                     native: NativeType::new(&data_type, length, precision, &column_type),
                     nullable: required::<String>(row, C, 7)? == "YES",
                     identity: extra.contains("auto_increment"),
-                    default: default_of(opt(row, C, 9)?, &extra, &data_type)?,
+                    default: default_of(default, &extra, &data_type)?,
                     extra: ColumnExtra {
                         collation: opt::<String>(row, C, 10)?.map(CatalogSql::new),
                         comment: opt::<String>(row, C, 11)?.filter(|c| !c.is_empty()),
@@ -363,6 +362,7 @@ impl Reader for MysqlReader {
                         generated: extra.contains("VIRTUAL GENERATED")
                             || extra.contains("STORED GENERATED"),
                         invisible: extra.contains("INVISIBLE"),
+                        default_hidden,
                     },
                 })
             })
@@ -384,7 +384,9 @@ impl Reader for MysqlReader {
             .raw(&KEYS["SELECT ".len()..])
             .raw(ALTERABLE)
             .raw(INCOMING_FROM)
-            .raw(GRANTEE);
+            .raw(" JOIN (SELECT ")
+            .raw(CURRENT_GRANTEE)
+            .raw(" AS grantee) g");
         w.raw(" WHERE (rc.UNIQUE_CONSTRAINT_SCHEMA, rc.REFERENCED_TABLE_NAME) IN ");
         let rows: Vec<[&str; 2]> = (tables.iter()).map(|&(s, t)| [s, t]).collect();
         bind_rows(w, &rows);
