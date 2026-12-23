@@ -192,6 +192,49 @@ pub(crate) async fn read_names(
     }
 }
 
+/// Runs `statement`, a query of one row of `BIGINT` columns, and returns them in order.
+///
+/// # Errors
+/// The query fails, or its row can't be read as numbers.
+pub(crate) async fn read_counts(
+    conn: &impl DbConnection,
+    db_type: DatabaseType,
+    statement: &Statement,
+    stage: &'static str,
+) -> Result<Vec<i64>, IntrospectError> {
+    let rows = run(conn, statement, stage).await?;
+    match db_type {
+        #[cfg(feature = "postgres")]
+        DatabaseType::PostgreSql => pg::PgReader::counts(&rows, stage),
+        #[cfg(feature = "mssql")]
+        DatabaseType::SqlServer => mssql::MssqlReader::counts(&rows, stage),
+        #[cfg(feature = "mysql")]
+        DatabaseType::MySQL => mysql::MysqlReader::counts(&rows, stage),
+    }
+}
+
+/// Runs `statement`, a query whose rows are an integer `k` and a text `name`, and
+/// returns them.
+///
+/// # Errors
+/// The query fails, or its rows can't be read.
+pub(crate) async fn read_keyed_names(
+    conn: &impl DbConnection,
+    db_type: DatabaseType,
+    statement: &Statement,
+    stage: &'static str,
+) -> Result<Vec<(usize, String)>, IntrospectError> {
+    let rows = run(conn, statement, stage).await?;
+    match db_type {
+        #[cfg(feature = "postgres")]
+        DatabaseType::PostgreSql => pg::PgReader::keyed_names(&rows, stage),
+        #[cfg(feature = "mssql")]
+        DatabaseType::SqlServer => mssql::MssqlReader::keyed_names(&rows, stage),
+        #[cfg(feature = "mysql")]
+        DatabaseType::MySQL => mysql::MysqlReader::keyed_names(&rows, stage),
+    }
+}
+
 /// MySQL: the foreign keys into `tables` (database names) that the database has and
 /// `catalog` doesn't show, the ones on tables the login has no right on, read from
 /// `INNODB_FOREIGN`. Empty on the other backends, which show those keys or roll back.
@@ -339,6 +382,23 @@ pub(crate) trait Reader {
     );
     /// The rows of a query of one text column `name` (the schemas query's, a precheck's).
     fn names(rows: &CanyonRows, stage: &'static str) -> Result<Vec<String>, IntrospectError>;
+    /// The one row of a query of `BIGINT` columns, in order (a batch of count prechecks).
+    fn counts(rows: &CanyonRows, stage: &'static str) -> Result<Vec<i64>, IntrospectError>;
+    /// The rows of a query of an integer `k` and a text `name` (a batch of name prechecks).
+    fn keyed_names(
+        rows: &CanyonRows,
+        stage: &'static str,
+    ) -> Result<Vec<(usize, String)>, IntrospectError>;
+}
+
+/// A batch row's `k`, the place of its precheck in the batch.
+pub(crate) fn key<T: TryInto<usize> + Copy + fmt::Display>(
+    k: T,
+    stage: &'static str,
+) -> Result<usize, IntrospectError> {
+    k.try_into().map_err(|_| {
+        IntrospectError::decode(stage, format_args!("`k` {k} is no place in the batch"))
+    })
 }
 
 // Each stage decodes in its own block, so its rows are gone before the next query

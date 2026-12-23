@@ -18,10 +18,10 @@ use canyon_core::types::SqlType;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What each precheck found: rows (0 = fine), the rows up to 2 for `RowCount`, the
-/// estimated rows for `RowEstimate`; names for the ones that find names
-/// ([`Precheck::finds_names`]).
+/// estimated rows for `RowEstimate`; names for the ones that find names (`NameTaken`,
+/// `MaskedColumns`).
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PrecheckResults {
+pub struct PrecheckResults {
     pub(crate) counts: BTreeMap<Precheck, u64>,
     pub(crate) names: BTreeMap<Precheck, Vec<String>>,
 }
@@ -50,6 +50,16 @@ pub(crate) struct Plan {
 }
 
 impl PrecheckResults {
+    /// What the count check `p` found; `None` when it wasn't asked.
+    pub fn count(&self, p: &Precheck) -> Option<u64> {
+        self.counts.get(p).copied()
+    }
+
+    /// The names the name check `p` found; `None` when it wasn't asked.
+    pub fn names(&self, p: &Precheck) -> Option<&[String]> {
+        self.names.get(p).map(Vec::as_slice)
+    }
+
     /// The count `p` found; for one that finds names, how many.
     fn value(&self, p: &Precheck) -> u64 {
         match p.finds_names() {

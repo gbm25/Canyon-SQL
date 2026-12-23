@@ -529,3 +529,58 @@ fn pg_text_shrink_refuses_a_row_written_after_the_checks() {
     })
     .await?;
 }
+
+async fn probe(db: &TestDb, desired: &[TableDef]) -> Result<Option<Staged>, MigrationError> {
+    use canyon_migrations::runner::probe_one;
+    use canyon_sql::query::querybuilder::syntax::dialect::*;
+    let (conn, ds, settings) = (db.conn(), "runner_test", settings(5));
+    let decisions = Decisions::default();
+    match db.db_type() {
+        #[cfg(feature = "postgres")]
+        DatabaseType::PostgreSql => {
+            probe_one::<PgDialect>(conn, ds, desired, &settings, &decisions).await
+        }
+        #[cfg(feature = "mssql")]
+        DatabaseType::SqlServer => {
+            probe_one::<MsSql>(conn, ds, desired, &settings, &decisions).await
+        }
+        #[cfg(feature = "mysql")]
+        DatabaseType::MySQL => probe_one::<MySql>(conn, ds, desired, &settings, &decisions).await,
+    }
+}
+
+/// The startup probe plans an up to date database as a run would, and stops at a
+/// change before any precheck, without the lock.
+pub(crate) async fn the_probe_stops_at_a_change(datasource: &str) -> CanyonResult<()> {
+    TestDb::with(datasource, "runner_probe", async |db| {
+        // Nothing there yet: Canyon's tables and `league` to create
+        assert!(probe(db, &[league()]).await?.is_none());
+        let staged = prepare(db, &[league()], &settings(5), &Decisions::default()).await?;
+        apply(staged, &ApplyOptions::default()).await?;
+
+        let staged = probe(db, &[league()]).await?.expect("up to date");
+        assert!(staged.conflicts().is_empty(), "{:?}", staged.conflicts());
+        assert!(render(&staged).is_empty());
+        assert!(lock_is_free(db).await?, "a probe takes no lock");
+        staged.release().await?;
+
+        // `name` made NOT NULL needs a precheck; a new table none
+        db.conn()
+            .execute("INSERT INTO league (id, name) VALUES (1, NULL)", &[])
+            .await?;
+        let not_null = TableDef::builder("League", "league")
+            .column("id", SqlType::Int, false)
+            .primary_key(None)
+            .column("name", SqlType::Text { max_len: Some(50) }, false)
+            .build()
+            .expect("a valid table");
+        assert!(probe(db, &[not_null]).await?.is_none());
+        assert!(probe(db, &[league(), player(false)]).await?.is_none());
+        Ok(())
+    })
+    .await
+}
+per_backend!(
+    the_probe_stops_at_a_change,
+    super::the_probe_stops_at_a_change
+);

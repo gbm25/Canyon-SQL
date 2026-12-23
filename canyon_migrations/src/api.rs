@@ -33,7 +33,7 @@ use crate::model::TableDef;
 use crate::planning::Conflict;
 use crate::planning::conflict::ANSWER_FLAG;
 use crate::registry::{Entities, resolve};
-use crate::runner::{Staged, prepare_one};
+use crate::runner::{Staged, prepare_one, probe_one};
 use canyon_core::canyon::Canyon;
 use canyon_core::connection::datasources::DatasourceConfig;
 use canyon_core::connection::db_connector::DatabaseConnector;
@@ -318,23 +318,49 @@ pub async fn __on_demand(
     Ok(text)
 }
 
-/// [`run_models`], with a plan made without the lock first: when every datasource is up
-/// to date, nothing is locked or written, so instances that start at once don't queue on
-/// the lock. Otherwise the lock is taken and the plan made again, as in [`run_models`].
+/// [`run_models`], with a probe without the lock first: when every datasource is up to
+/// date, nothing is locked or written, so instances that start at once don't queue on
+/// the lock. The probe stops at the first datasource with something to do, before any
+/// precheck; then the lock is taken and the plan made, as in [`run_models`].
 async fn run_unlocked_first(
     targets: &[Target<'_>],
     desired: &[TableDef],
 ) -> Result<Report, MigrationError> {
-    let decisions: Vec<Decisions> = (targets.iter())
-        .map(|t| Decisions::from_settings(&t.settings))
-        .collect();
-    let staged = stage_all(targets, desired, &decisions, false).await?;
-    if staged.iter().all(Staged::is_up_to_date) {
-        // Writes nothing: each one only reports and gives its session back
-        return apply_all(staged, &ApplyOptions::default()).await;
+    if let Some(staged) = probe_all(targets, desired).await? {
+        if staged.iter().all(Staged::is_up_to_date) {
+            // Writes nothing: each one only reports and gives its session back
+            return apply_all(staged, &ApplyOptions::default()).await;
+        }
+        release_all(staged).await;
     }
-    release_all(staged).await;
     run_models(targets, desired).await
+}
+
+/// Probes every target in turn ([`probe_one`]). `None` as soon as one has something to
+/// do; the ones probed so far are released then, and on an error.
+async fn probe_all(
+    targets: &[Target<'_>],
+    desired: &[TableDef],
+) -> Result<Option<Vec<Staged>>, MigrationError> {
+    let mut staged = Vec::with_capacity(targets.len());
+    for t in targets {
+        let decisions = Decisions::from_settings(&t.settings);
+        let probed = with_dialect!(t.conn.get_db_type(), D => {
+            probe_one::<D>(t.conn, t.datasource, desired, &t.settings, &decisions).await
+        });
+        match probed {
+            Ok(Some(s)) => staged.push(s),
+            Ok(None) => {
+                release_all(staged).await;
+                return Ok(None);
+            }
+            Err(error) => {
+                release_all(staged).await;
+                return Err(error);
+            }
+        }
+    }
+    Ok(Some(staged))
 }
 
 async fn plan_set(

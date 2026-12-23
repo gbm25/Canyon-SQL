@@ -245,17 +245,26 @@ impl Grants {
     }
 }
 
-/// Drops a SQL Server user and its login, ending the login's sessions first.
+/// Drops a SQL Server user and its login, ending the login's sessions first. A closed or
+/// killed session can still be logging out for a moment (error 15434 on `DROP LOGIN`):
+/// kill and try again, for up to 5 s.
 fn mssql_teardown(user: &str) -> Vec<String> {
     vec![
         format!("DROP USER [{user}]"),
         format!(
-            "DECLARE @k nvarchar(max) = N''; \
-             SELECT @k = @k + N'BEGIN TRY KILL ' + CAST(session_id AS nvarchar(10)) \
-             + N' END TRY BEGIN CATCH IF ERROR_NUMBER() <> 6106 THROW; END CATCH;' \
-             FROM sys.dm_exec_sessions WHERE login_name = N'{user}'; EXEC (@k)"
+            "DECLARE @tries int = 0; \
+             WHILE 1 = 1 BEGIN \
+               DECLARE @k nvarchar(max) = N''; \
+               SELECT @k = @k + N'BEGIN TRY KILL ' + CAST(session_id AS nvarchar(10)) \
+               + N' END TRY BEGIN CATCH IF ERROR_NUMBER() <> 6106 THROW; END CATCH;' \
+               FROM sys.dm_exec_sessions WHERE login_name = N'{user}'; EXEC (@k); \
+               BEGIN TRY DROP LOGIN [{user}]; BREAK; END TRY \
+               BEGIN CATCH \
+                 IF ERROR_NUMBER() <> 15434 OR @tries >= 50 THROW; \
+                 SET @tries += 1; WAITFOR DELAY '00:00:00.100'; \
+               END CATCH \
+             END"
         ),
-        format!("DROP LOGIN [{user}]"),
     ]
 }
 

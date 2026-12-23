@@ -2,7 +2,7 @@
 //! connection's.
 
 use super::{InnodbForeignKey, IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
-use super::{bind_list, bind_rows, schema_filter, version};
+use super::{bind_list, bind_rows, key, schema_filter, version};
 use crate::dialect::DdlWriter;
 use crate::dialect::mysql::is_bit_value;
 use crate::model::{
@@ -424,6 +424,27 @@ impl Reader for MysqlReader {
         rows(result, stage)?
             .iter()
             .map(|row| required(row, stage, 0))
+            .collect()
+    }
+
+    fn counts(result: &CanyonRows, stage: &'static str) -> Result<Vec<i64>, IntrospectError> {
+        let row =
+            (rows(result, stage)?.first()).ok_or_else(|| IntrospectError::missing(stage, "row"))?;
+        (0..row.len()).map(|i| required(row, stage, i)).collect()
+    }
+
+    fn keyed_names(
+        result: &CanyonRows,
+        stage: &'static str,
+    ) -> Result<Vec<(usize, String)>, IntrospectError> {
+        rows(result, stage)?
+            .iter()
+            .map(|row| {
+                Ok((
+                    key(required::<i64>(row, stage, 0)?, stage)?,
+                    required(row, stage, 1)?,
+                ))
+            })
             .collect()
     }
 }

@@ -104,8 +104,7 @@ impl DdlDialect for MsSql {
         format!("N'{}'", value.replace('\'', "''"))
     }
 
-    fn precheck(p: &Precheck, default_schema: &str) -> Statement {
-        let mut w = W::new();
+    fn precheck_sql(w: &mut W, p: &Precheck, default_schema: &str) {
         match p {
             Precheck::RowEstimate(table) => {
                 // heap (0) or clustered index (1): the other indexes repeat the count
@@ -127,7 +126,7 @@ impl DdlDialect for MsSql {
                 w.raw("SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID(")
                     .param(Param::Text(schema.to_owned()))
                     .raw(") AND ");
-                names_match(&mut w, "name", names, None);
+                names_match(w, "name", names, None);
                 // A foreign key is no index
                 if !foreign_key {
                     let mut quoted = W::new();
@@ -135,7 +134,7 @@ impl DdlDialect for MsSql {
                     w.raw(" UNION SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID(")
                         .param(Param::Text(quoted.into_sql()))
                         .raw(") AND ");
-                    names_match(&mut w, "name", names, None);
+                    names_match(w, "name", names, None);
                 }
             }
             // Every masked column, `-` before the name when the login can't read its real
@@ -177,12 +176,11 @@ impl DdlDialect for MsSql {
                         .raw(") > ")
                         .param(length_param(*max_len));
                 } else {
-                    exists_body(&mut w, p);
+                    exists_body(w, p);
                 }
                 w.raw(") THEN 1 ELSE 0 END AS BIGINT)");
             }
         }
-        w.finish_with(true)
     }
 
     fn try_lock() -> Statement {

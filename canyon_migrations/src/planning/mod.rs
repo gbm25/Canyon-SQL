@@ -37,13 +37,14 @@ pub(crate) mod test_support {
 
 pub use conflict::{Conflict, Info, ModelIssue, NotRestorable, ShownType, Warning};
 pub use decisions::Decisions;
-pub use diff::Precheck;
+pub use diff::{KeyNames, Precheck};
+pub use plan::PrecheckResults;
 pub use validate::{mysql_row_bytes, validate};
 
 pub(crate) use crate::model::{sql_type_words, type_words};
 pub(crate) use conflict::ConflictReport;
 pub(crate) use diff::{Change, DiffOutput, Risk, diff};
-pub(crate) use plan::{PlannedOp, PrecheckResults, finalize, phase};
+pub(crate) use plan::{PlannedOp, finalize, phase};
 pub(crate) use rename::{LegacyRow, Previous, previous_from_database, resolve};
 
 use crate::dialect::DdlDialect;

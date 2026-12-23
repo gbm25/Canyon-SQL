@@ -71,8 +71,7 @@ impl DdlDialect for PgDialect {
             .raw(" AS bigint)");
     }
 
-    fn precheck(p: &Precheck, default_schema: &str) -> Statement {
-        let mut w = W::new();
+    fn precheck_sql(w: &mut W, p: &Precheck, default_schema: &str) {
         match p {
             Precheck::RowEstimate(table) => {
                 // -1 is "never analyzed"; no row at all is a missing table
@@ -97,7 +96,7 @@ impl DdlDialect for PgDialect {
                     .raw("WHERE conrelid = pg_catalog.to_regclass(")
                     .param(Param::Text(quoted.into_sql()))
                     .raw(") AND ");
-                names_match(&mut w, "conname", names, Some("text"));
+                names_match(w, "conname", names, Some("text"));
                 if !foreign_key {
                     w.raw(
                         " UNION SELECT CAST(c.relname AS text) AS name FROM pg_catalog.pg_class c ",
@@ -106,7 +105,7 @@ impl DdlDialect for PgDialect {
                     .raw("WHERE n.nspname = ")
                     .param(Param::Text(schema.to_owned()))
                     .raw(" AND ");
-                    names_match(&mut w, "c.relname", names, Some("text"));
+                    names_match(w, "c.relname", names, Some("text"));
                 }
             }
             // Never asked: `prepare` keeps it only where a table is rebuilt (SQL Server)
@@ -134,12 +133,11 @@ impl DdlDialect for PgDialect {
                         .raw(")) > ")
                         .param(length_param(*max_len));
                 } else {
-                    exists_body(&mut w, p);
+                    exists_body(w, p);
                 }
                 w.raw(") THEN 1 ELSE 0 END AS BIGINT)");
             }
         }
-        w.finish_with(true)
     }
 
     fn try_lock() -> Statement {

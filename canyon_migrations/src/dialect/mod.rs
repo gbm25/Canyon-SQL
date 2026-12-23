@@ -21,7 +21,7 @@ pub(crate) use naming::{
     KeyKind, NAME_TRIES, NameSeries, fk_name, fk_names, is_canyon_unique, pk_name, uq_name,
     uq_names,
 };
-pub(crate) use writer::{DdlWriter, TypeSql};
+pub(crate) use writer::{DdlWriter, MAX_PARAMS, TypeSql};
 
 use crate::model::{CatalogSql, ColumnDef, ColumnDefault, ForeignKey, Ident, Logical};
 use crate::model::{NativeType, PrimaryKey, UniqueKey};
@@ -163,9 +163,18 @@ pub trait DdlDialect: SqlDialect + Sized {
     }
 
     /// One row, one `BIGINT` column: 1 when the data the check looks for is there, 0 when
-    /// not; for `RowCount`, the rows up to 2; for `RowEstimate`, the estimated row count. `default_schema` is the schema of
-    /// a name that has none.
-    fn precheck(p: &Precheck, default_schema: &str) -> Statement;
+    /// not; for `RowCount`, the rows up to 2; for `RowEstimate`, the estimated row count.
+    /// For the ones that find names (`NameTaken`, `MaskedColumns`), rows of one text column
+    /// `name`. `default_schema` is the schema of a name that has none.
+    fn precheck(p: &Precheck, default_schema: &str) -> Statement {
+        let mut w = DdlWriter::new();
+        Self::precheck_sql(&mut w, p, default_schema);
+        w.finish_with(true)
+    }
+
+    /// Writes [`precheck`](Self::precheck)'s query into `w`, numbering its parameters
+    /// after the ones `w` has: the runner puts several in one statement.
+    fn precheck_sql(w: &mut DdlWriter<Self>, p: &Precheck, default_schema: &str);
 
     /// One row, one `BIGINT` column: 1 when the migration lock was taken. Doesn't wait.
     /// Held by the session that took it, until `unlock` or the end of the session.

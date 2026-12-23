@@ -226,17 +226,53 @@ fn truncate(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+/// Most history rows in one INSERT: 8 parameters each (SQL Server also takes 1000 rows
+/// at most in one `VALUES`).
+const HISTORY_ROWS_PER_INSERT: usize = crate::dialect::MAX_PARAMS / 8;
+const _: () = assert!(
+    HISTORY_ROWS_PER_INSERT <= 1000,
+    "SQL Server: 1000 rows per VALUES"
+);
+
 /// Records one statement. The error column is left out when there is none, so it stays
 /// NULL.
 pub fn insert_history<D: DdlDialect>(row: &HistoryRow<'_>) -> Statement {
     let mut w = DdlWriter::<D>::new();
+    history_head(&mut w, row.error.is_some());
+    history_values(&mut w, row);
+    w.finish_with(true)
+}
+
+/// Records statements that ran fine (no error), in as few INSERTs as fit.
+pub(crate) fn insert_history_rows<D: DdlDialect>(rows: &[HistoryRow<'_>]) -> Vec<Statement> {
+    (rows.chunks(HISTORY_ROWS_PER_INSERT))
+        .map(|chunk| {
+            let mut w = DdlWriter::<D>::new();
+            history_head(&mut w, false);
+            for (i, row) in chunk.iter().enumerate() {
+                debug_assert!(row.error.is_none(), "a failed statement goes alone");
+                if i > 0 {
+                    w.raw(", ");
+                }
+                history_values(&mut w, row);
+            }
+            w.finish_with(true)
+        })
+        .collect()
+}
+
+fn history_head<D: DdlDialect>(w: &mut DdlWriter<D>, error: bool) {
     w.raw("INSERT INTO ");
-    table(&mut w, HISTORY_TABLE);
+    table(w, HISTORY_TABLE);
     w.raw(" (run_id, datasource, canyon_version, started_at, duration_ms, op, statement, status");
-    if row.error.is_some() {
+    if error {
         w.raw(", error");
     }
-    w.raw(") VALUES (")
+    w.raw(") VALUES ");
+}
+
+fn history_values<D: DdlDialect>(w: &mut DdlWriter<D>, row: &HistoryRow<'_>) {
+    w.raw("(")
         .param(Param::Text(row.run_id.into()))
         .raw(", ")
         .param(Param::Text(row.datasource.into()))
@@ -256,7 +292,6 @@ pub fn insert_history<D: DdlDialect>(row: &HistoryRow<'_>) -> Statement {
         w.raw(", ").param(Param::Text(error.into()));
     }
     w.raw(")");
-    w.finish_with(true)
 }
 
 /// Stores `doc` as the newest snapshot.
@@ -538,6 +573,25 @@ mod tests {
             insta::assert_snapshot!(format!("{}\n{}", ok.sql, failed.sql));
             assert_eq!(ok.params.len(), 8);
             assert_eq!(failed.params.len(), 9);
+        }
+
+        #[test]
+        fn history_rows_share_inserts() {
+            let rows: Vec<HistoryRow<'_>> = (0..HISTORY_ROWS_PER_INSERT + 1)
+                .map(|_| row(None))
+                .collect();
+            let sts = insert_history_rows::<PgDialect>(&rows);
+            assert_eq!(sts.len(), 2);
+            assert_eq!(sts[0].params.len(), 8 * HISTORY_ROWS_PER_INSERT);
+            assert_eq!(sts[1].params.len(), 8);
+            // One row is the statement `insert_history` writes
+            assert_eq!(sts[1], insert_history::<PgDialect>(&row(None)));
+            assert!(
+                sts[0]
+                    .sql
+                    .contains(&format!("${})", 8 * HISTORY_ROWS_PER_INSERT))
+            );
+            assert!(insert_history_rows::<PgDialect>(&[]).is_empty());
         }
 
         #[test]

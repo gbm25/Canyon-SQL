@@ -7,23 +7,25 @@
 //! session's connection goes away.
 
 mod apply;
+mod prechecks;
 mod render;
 mod restore;
 
 pub use apply::ApplyOptions;
 pub use canyon_core::connection::datasources::MigrationsConfig;
+pub use prechecks::run_prechecks;
 
 use crate::dialect::{DdlDialect, SNAPSHOT_TABLE};
 use crate::error::MigrationError;
-use crate::introspect::{Catalog, Unreadable, hidden_foreign_keys, introspect, read_names};
+use crate::introspect::{Catalog, Unreadable, hidden_foreign_keys, introspect};
 use crate::memory::{
     Declined, LEGACY_TABLE, SnapshotDoc, canyon_tables, read_legacy, read_snapshot,
 };
 use crate::model::{Ident, Logical, SchemaModel, TableDef};
 use crate::op::{Op, Statement};
 use crate::planning::{
-    Conflict, Decisions, Info, ModelIssue, PlannedOp, Precheck, PrecheckResults, Previous, Risk,
-    Warning, finalize, hidden, phase, prepare, previous_from_database,
+    Conflict, Decisions, Info, ModelIssue, PlannedOp, Previous, Risk, Warning, finalize, hidden,
+    phase, prepare, previous_from_database,
 };
 use canyon_core::connection::contracts::DbConnection;
 use canyon_core::connection::database_type::DatabaseType;
@@ -69,6 +71,44 @@ pub async fn prepare_one<D: DdlDialect>(
     decisions: &Decisions,
     lock: bool,
 ) -> Result<Staged, MigrationError> {
+    // Only a probe stops before the plan
+    stage::<D>(conn, datasource, desired, settings, decisions, lock, false)
+        .await?
+        .ok_or_else(|| {
+            let detail = "the plan stopped like a probe".to_owned();
+            MigrationError::Conflicts(vec![(
+                datasource.to_owned(),
+                vec![Conflict::Internal(detail)],
+            )])
+        })
+}
+
+/// [`prepare_one`] without the lock, that stops as soon as it knows the plan has
+/// something to do (a precheck to run, an op): `None` then, and the session is given
+/// back. A probe never runs a precheck or reads `INNODB_FOREIGN`, so instances that start
+/// at once scan no table without the lock.
+///
+/// # Errors
+/// As [`prepare_one`].
+pub async fn probe_one<D: DdlDialect>(
+    conn: &DatabaseConnector,
+    datasource: &str,
+    desired: &[TableDef],
+    settings: &MigrationsConfig,
+    decisions: &Decisions,
+) -> Result<Option<Staged>, MigrationError> {
+    stage::<D>(conn, datasource, desired, settings, decisions, false, true).await
+}
+
+async fn stage<D: DdlDialect>(
+    conn: &DatabaseConnector,
+    datasource: &str,
+    desired: &[TableDef],
+    settings: &MigrationsConfig,
+    decisions: &Decisions,
+    lock: bool,
+    probe: bool,
+) -> Result<Option<Staged>, MigrationError> {
     let session = conn
         .acquire()
         .await
@@ -82,8 +122,8 @@ pub async fn prepare_one<D: DdlDialect>(
     } else {
         None
     };
-    match plan::<D>(&session, datasource, desired, decisions).await {
-        Ok(planned) => Ok(Staged {
+    match plan::<D>(&session, datasource, desired, decisions, probe).await {
+        Ok(Some(planned)) => Ok(Some(Staged {
             session,
             unlock,
             datasource: datasource.to_owned(),
@@ -93,7 +133,11 @@ pub async fn prepare_one<D: DdlDialect>(
             outcome: planned.outcome,
             infos: planned.infos,
             warnings: planned.warnings,
-        }),
+        })),
+        Ok(None) => {
+            quiet_release(session, unlock, datasource).await;
+            Ok(None)
+        }
         Err(error) => {
             quiet_release(session, unlock, datasource).await;
             Err(error)
@@ -152,13 +196,15 @@ struct Planned {
     warnings: Vec<Warning>,
 }
 
-/// Read the database and the snapshot, run the prechecks, plan.
+/// Read the database and the snapshot, run the prechecks, plan. A `probe` gives `None`
+/// instead of running a precheck or checking hidden keys: the plan has something to do.
 async fn plan<D: DdlDialect>(
     session: &Session,
     datasource: &str,
     desired: &[TableDef],
     decisions: &Decisions,
-) -> Result<Planned, MigrationError> {
+    probe: bool,
+) -> Result<Option<Planned>, MigrationError> {
     let desired = SchemaModel::from_tables(desired.to_vec());
     let mut schemas = match &desired {
         Ok(model) => schemas_of(model),
@@ -206,14 +252,14 @@ async fn plan<D: DdlDialect>(
     let desired = match desired {
         Ok(model) => model,
         Err(e) => {
-            return Ok(Planned {
+            return Ok(Some(Planned {
                 catalog,
                 doc: SnapshotDoc::new(SchemaModel::default(), Vec::new()),
                 previous,
                 outcome: Err(vec![Conflict::InvalidModel(ModelIssue::Model(e))]),
                 infos: Vec::new(),
                 warnings: Vec::new(),
-            });
+            }));
         }
     };
     let prepared = prepare::<D>(
@@ -224,6 +270,10 @@ async fn plan<D: DdlDialect>(
         &catalog.default_schema,
         &catalog.existing_schemas,
     );
+    // A precheck only comes with a change
+    if probe && !prepared.prechecks.is_empty() {
+        return Ok(None);
+    }
     let results = run_prechecks::<D>(
         session,
         datasource,
@@ -240,6 +290,7 @@ async fn plan<D: DdlDialect>(
         &prepared.decisions,
         prepared.conflicts,
     ) {
+        Ok(plan) if probe && !plan.ops.is_empty() => return Ok(None),
         Ok(plan) => {
             let (hidden, unchecked) =
                 hidden_key_conflicts(session, datasource, &catalog, &plan.ops).await?;
@@ -256,14 +307,14 @@ async fn plan<D: DdlDialect>(
         Err(conflicts) => (Err(conflicts), diff_infos, diff_warnings),
     };
     let infos = without_declined_tighten(infos, &declined);
-    Ok(Planned {
+    Ok(Some(Planned {
         catalog,
         doc: SnapshotDoc::new(prepared.desired, declined),
         previous,
         outcome,
         infos,
         warnings,
-    })
+    }))
 }
 
 /// MySQL: the foreign keys `INNODB_FOREIGN` shows into the tables the plan changes, that
@@ -378,39 +429,6 @@ fn add_canyon_tables(ops: &mut Vec<PlannedOp>, existing: &[String]) -> Result<()
         });
     ops.splice(0..0, missing);
     Ok(())
-}
-
-/// Every precheck, by the exact value the plan looks it up with. One catalog round trip
-/// each, under the migration lock: a name check per new key and per key series a rename
-/// moves, a count per data check.
-async fn run_prechecks<D: DdlDialect>(
-    session: &Session,
-    datasource: &str,
-    prechecks: &[Precheck],
-    default_schema: &str,
-) -> Result<PrecheckResults, MigrationError> {
-    let mut found = PrecheckResults::default();
-    for p in prechecks {
-        let st = D::precheck(p, default_schema);
-        if p.finds_names() {
-            let names = read_names(session, session.db_type(), &st, "checking the names")
-                .await
-                .map_err(|source| MigrationError::Introspection {
-                    datasource: datasource.to_owned(),
-                    source: Box::new(source),
-                })?;
-            found.names.insert(p.clone(), names);
-            continue;
-        }
-        let n: i64 = session
-            .query_one_for(&st.sql, &st.query_params())
-            .await
-            .map_err(|source| database(datasource, "checking the data", source))?;
-        found
-            .counts
-            .insert(p.clone(), u64::try_from(n).unwrap_or(0));
-    }
-    Ok(found)
 }
 
 /// Tries every [`LOCK_RETRY`] until `timeout_secs` have passed. Never takes the lock

@@ -116,8 +116,7 @@ impl DdlDialect for MySql {
         };
     }
 
-    fn precheck(p: &Precheck, default_schema: &str) -> Statement {
-        let mut w = W::new();
+    fn precheck_sql(w: &mut W, p: &Precheck, default_schema: &str) {
         match p {
             Precheck::RowEstimate(table) => {
                 let schema = table.schema.as_ref().map_or(default_schema, Ident::as_str);
@@ -143,7 +142,7 @@ impl DdlDialect for MySql {
                     .raw("WHERE CONSTRAINT_SCHEMA = ")
                     .param(Param::Text(schema.to_owned()))
                     .raw(" AND CONSTRAINT_TYPE = 'FOREIGN KEY' AND ");
-                    names_match(&mut w, "CONSTRAINT_NAME", names, None);
+                    names_match(w, "CONSTRAINT_NAME", names, None);
                 } else {
                     w.raw("SELECT DISTINCT INDEX_NAME AS name FROM information_schema.STATISTICS ")
                         .raw("WHERE TABLE_SCHEMA = ")
@@ -151,7 +150,7 @@ impl DdlDialect for MySql {
                         .raw(" AND TABLE_NAME = ")
                         .param(Param::Text(table.name.as_str().to_owned()))
                         .raw(" AND ");
-                    names_match(&mut w, "INDEX_NAME", names, None);
+                    names_match(w, "INDEX_NAME", names, None);
                 }
             }
             // Never asked: `prepare` keeps it only where a table is rebuilt (SQL Server)
@@ -161,7 +160,7 @@ impl DdlDialect for MySql {
             // With NO_AUTO_VALUE_ON_ZERO the session keeps a 0 as it is
             Precheck::ZeroInKey { .. } => {
                 w.raw("SELECT CAST(EXISTS (");
-                exists_body(&mut w, p);
+                exists_body(w, p);
                 w.raw(
                     ") AND FIND_IN_SET('NO_AUTO_VALUE_ON_ZERO', @@SESSION.sql_mode) = 0 AS SIGNED)",
                 );
@@ -188,12 +187,11 @@ impl DdlDialect for MySql {
                         .raw(") > ")
                         .param(length_param(*max_len));
                 } else {
-                    exists_body(&mut w, p);
+                    exists_body(w, p);
                 }
                 w.raw(") AS SIGNED)");
             }
         }
-        w.finish_with(true)
     }
 
     // GET_LOCK names are server-wide: one per database, so two databases migrate at once

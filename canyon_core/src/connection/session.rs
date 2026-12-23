@@ -103,16 +103,20 @@ impl Session {
 
     /// Rolls back whatever is still open and closes the connection (MySQL: gives it
     /// back to the pool, without any user lock). The connection goes away even when
-    /// the rollback fails; that error is returned.
+    /// the rollback fails; that error is returned. On PostgreSQL closing is the
+    /// rollback: no statement is sent.
     pub async fn release(self) -> CanyonResult<()> {
         match self {
+            // Dropping the client ends the connection task and the server session, which
+            // rolls back an open transaction. A `ROLLBACK` outside one only adds a
+            // WARNING to the server log on every release
             #[cfg(feature = "postgres")]
             Self::Postgres(c) => {
-                let rolled_back = pg_batch(&c, "ROLLBACK").await;
-                // Dropping the client ends the connection task and the server session
                 drop(c);
-                rolled_back
+                Ok(())
             }
+            // `close` returns before the server ends the session: the rollback first, so
+            // the transaction is gone when this returns
             #[cfg(feature = "mssql")]
             Self::SqlServer(c) => {
                 let rolled_back = ms_batch(&c, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION").await;

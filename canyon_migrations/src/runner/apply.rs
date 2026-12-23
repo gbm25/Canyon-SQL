@@ -10,7 +10,9 @@ use crate::dialect::fk_name_of;
 use crate::error::{
     ForeignKeyBack, KeyPlan, MigrationError, Restore, chain, history_error, is_lock_wait,
 };
-use crate::memory::{HISTORY_TABLE, HistoryRow, insert_history, insert_snapshot};
+use crate::memory::{
+    HISTORY_TABLE, HistoryRow, insert_history, insert_history_rows, insert_snapshot,
+};
 use crate::model::QualifiedName;
 use crate::op::{Ctx, Op, Statement};
 use crate::planning::PlannedOp;
@@ -138,8 +140,9 @@ impl Staged {
                 if j + 1 == rendered.statements.len() {
                     run.done = i + 1;
                 }
-                // A history row right after its statement, once the table exists
-                run.flush::<D>().await?;
+                // Without a transaction (MySQL) a history row right after its statement,
+                // once the table exists; in one they wait for the end
+                run.flush::<D>(false).await?;
             }
             // Also an op with no statements
             run.done = i + 1;
@@ -147,11 +150,13 @@ impl Staged {
             {
                 run.history_ready = true;
             }
-            run.flush::<D>().await?;
+            run.flush::<D>(false).await?;
         }
         if options.fail_after == Some(count) {
             run.forced_failure::<D>().await?;
         }
+        // In a transaction the rows wait until here: a failure rolls them back anyway
+        run.flush::<D>(true).await?;
         run.write::<D>(
             "save the schema snapshot",
             &snapshot,
@@ -217,8 +222,17 @@ struct Run<'a> {
     transactional: bool,
     /// The history table exists (before the run, or created by it so far).
     history_ready: bool,
-    /// History rows of statements that ran before their table existed.
-    pending: Vec<Statement>,
+    /// Statements whose history row isn't written yet: the ones that ran before the
+    /// table existed, and in a transaction all of them.
+    pending: Vec<Ran>,
+}
+
+/// A statement that ran, waiting for its history row.
+struct Ran {
+    op: String,
+    statement: String,
+    started_at: NaiveDateTime,
+    duration_ms: i64,
 }
 
 impl Run<'_> {
@@ -230,16 +244,21 @@ impl Run<'_> {
         clock: Instant,
         error: Option<&str>,
     ) -> Statement {
-        insert_history::<D>(&HistoryRow {
+        let ran = Ran::new(op, st, started_at, clock);
+        insert_history::<D>(&self.row(&ran, error))
+    }
+
+    fn row<'r>(&'r self, ran: &'r Ran, error: Option<&'r str>) -> HistoryRow<'r> {
+        HistoryRow {
             run_id: self.run_id,
             datasource: &self.staged.datasource,
-            started_at,
-            duration_ms: i64::try_from(clock.elapsed().as_millis()).unwrap_or(i64::MAX),
-            op,
-            statement: &st.sql,
+            started_at: ran.started_at,
+            duration_ms: ran.duration_ms,
+            op: &ran.op,
+            statement: &ran.statement,
             status: if error.is_some() { "failed" } else { "ok" },
             error,
-        })
+        }
     }
 
     /// Runs one statement of the plan and queues its history row.
@@ -261,20 +280,22 @@ impl Run<'_> {
             duration_ms = clock.elapsed().as_millis() as u64,
             "statement applied"
         );
-        let row = self.history::<D>(op, st, started_at, clock, None);
-        self.pending.push(row);
+        self.pending.push(Ran::new(op, st, started_at, clock));
         Ok(())
     }
 
-    /// Writes the queued history rows, once their table exists.
-    async fn flush<D: DdlDialect>(&mut self) -> Result<(), MigrationError> {
-        if !self.history_ready {
+    /// Writes the queued history rows, once their table exists, in as few INSERTs as
+    /// fit. In a transaction only when `last` (before the snapshot).
+    async fn flush<D: DdlDialect>(&mut self, last: bool) -> Result<(), MigrationError> {
+        if !self.history_ready || (self.transactional && !last) || self.pending.is_empty() {
             return Ok(());
         }
-        for row in std::mem::take(&mut self.pending) {
+        let pending = std::mem::take(&mut self.pending);
+        let rows: Vec<HistoryRow<'_>> = pending.iter().map(|ran| self.row(ran, None)).collect();
+        for st in insert_history_rows::<D>(&rows) {
             self.write::<D>(
                 "record the migration history",
-                &row,
+                &st,
                 "writing the migration history",
             )
             .await?;
@@ -522,8 +543,12 @@ impl Run<'_> {
         if can_record {
             let code = history_error(&source);
             let failed = self.history::<D>(op, st, started_at, clock, Some(&code));
-            for row in std::mem::take(&mut self.pending).iter().chain([&failed]) {
-                if !self.record_quietly(row).await {
+            let pending = std::mem::take(&mut self.pending);
+            let ok_rows = pending
+                .iter()
+                .map(|r| insert_history::<D>(&self.row(r, None)));
+            for row in ok_rows.chain([failed]) {
+                if !self.record_quietly(&row).await {
                     break;
                 }
             }
@@ -531,5 +556,16 @@ impl Run<'_> {
         let own = st.sql != FORCED_FAILURE;
         self.apply_error::<D>(op, st, source, rolled_back, own)
             .await
+    }
+}
+
+impl Ran {
+    fn new(op: &str, st: &Statement, started_at: NaiveDateTime, clock: Instant) -> Self {
+        Self {
+            op: op.to_owned(),
+            statement: st.sql.clone(),
+            started_at,
+            duration_ms: i64::try_from(clock.elapsed().as_millis()).unwrap_or(i64::MAX),
+        }
     }
 }

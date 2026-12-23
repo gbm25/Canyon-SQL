@@ -1,0 +1,51 @@
+---
+source: canyon_migrations/src/runner/prechecks.rs
+expression: "text.join(\"\\n\\n\")"
+---
+Counts: SELECT (SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player]) THEN 1 ELSE 0 END AS BIGINT)), (SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT TOP (2) 1 AS canyon_one FROM [player]) AS canyon_r), (SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT TOP (2) 1 AS canyon_one FROM [sports].[player]) AS canyon_r), (SELECT CAST(COALESCE(SUM(p.rows), 0) AS BIGINT) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(@P1) AND p.index_id IN (0, 1)), (SELECT CAST(COALESCE(SUM(p.rows), 0) AS BIGINT) FROM sys.partitions p WHERE p.object_id = OBJECT_ID(@P2) AND p.index_id IN (0, 1))
+  params: [Text("[player]"), Text("[sports].[player]")]
+  transactional: true
+
+Names: SELECT 0 AS k, canyon_n.name FROM (SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID(@P1) AND (name IN (@P2) OR name LIKE @P3 ESCAPE '!') UNION SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID(@P4) AND (name IN (@P5) OR name LIKE @P6 ESCAPE '!')) AS canyon_n UNION ALL SELECT 1 AS k, canyon_n.name FROM (SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID(@P7) AND (name IN (@P8)) UNION SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID(@P9) AND (name IN (@P10))) AS canyon_n UNION ALL SELECT 2 AS k, canyon_n.name FROM (SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID(@P11) AND (name IN (@P12) OR name LIKE @P13 ESCAPE '!')) AS canyon_n UNION ALL SELECT 3 AS k, canyon_n.name FROM (SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID(@P14) AND (name IN (@P15, @P16, @P17, @P18, @P19, @P20, @P21, @P22, @P23))) AS canyon_n
+  params: [Text("main"), Text("player_name_ukey"), Text("player!_name!_%!_ukey"), Text("[player]"), Text("player_name_ukey"), Text("player!_name!_%!_ukey"), Text("sports"), Text("player_name_ukey"), Text("[sports].[player]"), Text("player_name_ukey"), Text("main"), Text("player_league_fkey"), Text("player!_league!_%!_fkey"), Text("main"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_f2464301"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_3acf1b66"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_850ab073"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_89343a3c"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_23618cc1"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_10fed122"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_02dc546f"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_bde09848"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_c3ca840d")]
+  transactional: true
+
+Scan: SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player] WHERE [league] IS NOT NULL AND [age] IS NOT NULL) THEN 1 ELSE 0 END AS BIGINT)
+  params: []
+  transactional: true
+
+Scan: SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player] WHERE [age] IS NULL) THEN 1 ELSE 0 END AS BIGINT)
+  params: []
+  transactional: true
+
+Scan: SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player] WHERE [age] < @P1 OR [age] > @P2) THEN 1 ELSE 0 END AS BIGINT)
+  params: [BigInt(-128), BigInt(127)]
+  transactional: true
+
+Scan: SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player] WHERE LEN([name]) > @P1) THEN 1 ELSE 0 END AS BIGINT)
+  params: [Int(50)]
+  transactional: true
+
+Scan: SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player] GROUP BY [name], [age] HAVING COUNT(*) > 1) THEN 1 ELSE 0 END AS BIGINT)
+  params: []
+  transactional: true
+
+Scan: SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player] GROUP BY [name], [age] HAVING COUNT(*) > 1) THEN 1 ELSE 0 END AS BIGINT)
+  params: []
+  transactional: true
+
+Scan: SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player] AS canyon_c WHERE canyon_c.[league] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM [league] AS canyon_p WHERE canyon_p.[id] = canyon_c.[league])) THEN 1 ELSE 0 END AS BIGINT)
+  params: []
+  transactional: true
+
+Scan: SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player] AS canyon_c WHERE canyon_c.[season] IS NOT NULL AND NOT EXISTS (SELECT 1 FROM [league] AS canyon_p WHERE canyon_p.[season] = canyon_c.[season] AND canyon_p.[division] = COALESCE(canyon_c.[division], @P1) AND canyon_p.[id] = @P2)) THEN 1 ELSE 0 END AS BIGINT)
+  params: [Text("a"), BigInt(7)]
+  transactional: true
+
+Scan: SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM [player] WHERE [id] = 0) THEN 1 ELSE 0 END AS BIGINT)
+  params: []
+  transactional: true
+
+Alone: SELECT CASE WHEN COALESCE(HAS_PERMS_BY_NAME(@P1, N'OBJECT', N'UNMASK', c.name, N'COLUMN'), HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'UNMASK')) = 1 THEN N'+' ELSE N'-' END + c.name AS name FROM sys.masked_columns c WHERE c.object_id = OBJECT_ID(@P2) ORDER BY c.column_id
+  params: [Text("[player]"), Text("[player]")]
+  transactional: true

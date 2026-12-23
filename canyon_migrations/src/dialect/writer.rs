@@ -22,6 +22,10 @@ impl TypeSql {
     }
 }
 
+/// Most parameters Canyon binds in one statement: SQL Server takes 2100 at most (its
+/// `sp_executesql` uses 2 of them).
+pub(crate) const MAX_PARAMS: usize = 2000;
+
 /// Builds one statement. Text goes in only as `&'static str`, names only quoted,
 /// values only as parameters.
 pub struct DdlWriter<D: DdlDialect> {
@@ -87,6 +91,13 @@ impl<D: DdlDialect> DdlWriter<D> {
     /// (a default value). Everything else goes in as a parameter.
     pub(crate) fn literal(&mut self, value: &str) -> &mut Self {
         self.sql.push_str(&D::text_literal(value));
+        self
+    }
+
+    /// `n` as a number in the text (a place in a batch, never data).
+    pub(crate) fn number(&mut self, n: usize) -> &mut Self {
+        use std::fmt::Write;
+        let _ = write!(self.sql, "{n}");
         self
     }
 

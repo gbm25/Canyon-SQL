@@ -494,3 +494,104 @@ mod mysql_zero_in_key_reads_the_sql_mode {
         super::mysql_zero_in_key_reads_the_sql_mode(crate::constants::MYSQL_DS).await?;
     }
 }
+
+/// The runner asks every precheck in batches: the same answers as one by one, also past
+/// a batch's size (counts and names), the names each name check found (an index's and a
+/// foreign key's in one batch: on MySQL two catalog views), and the scans one by one.
+pub(crate) async fn prechecks_in_batches(datasource: &str) -> CanyonResult<()> {
+    use canyon_migrations::planning::Precheck::NameTaken;
+    use canyon_migrations::planning::PrecheckResults;
+    use canyon_migrations::runner::run_prechecks;
+    TestDb::with(datasource, "prechecks_batched", async |db| {
+        setup(db).await?;
+        for ddl in [
+            "CREATE INDEX p_idx ON p (id)",
+            "CREATE TABLE fk_t (id INT PRIMARY KEY)",
+            "CREATE TABLE fk_c (id INT, t_id INT, \
+             CONSTRAINT fk_c_t FOREIGN KEY (t_id) REFERENCES fk_t (id))",
+        ] {
+            db.conn().execute(ddl, &[]).await?;
+        }
+        let schema = read(db, &[]).await.default_schema;
+        // A missing table estimates 0 rows
+        let estimate = |i: usize| Precheck::RowEstimate(q(&format!("no_t{i}")));
+        // `age` holds 10, NULL and 20: out of [0, max] for max < 20
+        let range = |max| Precheck::OutOfRange {
+            table: q("p"),
+            column: id("age"),
+            min: 0,
+            max,
+        };
+        let name = |name: &str| NameTaken {
+            schema: None,
+            table: q("p"),
+            names: canyon_migrations::planning::KeyNames::Own(id(name)),
+            foreign_key: false,
+        };
+        let fk_name = |name: &str| NameTaken {
+            schema: None,
+            table: q("fk_c"),
+            names: canyon_migrations::planning::KeyNames::Own(id(name)),
+            foreign_key: true,
+        };
+        let mut prechecks: Vec<Precheck> = (0..450).map(estimate).collect();
+        prechecks.extend([range(5), range(30)]);
+        prechecks.extend((0..210).map(|i| name(&format!("n_{i}"))));
+        prechecks.extend([
+            fk_name("fk_c_t"),
+            fk_name("nope_fk"),
+            Precheck::TableHasRows(q("p")),
+            Precheck::TableHasRows(q("empty_t")),
+            Precheck::RowCount(q("p")),
+            Precheck::RowEstimate(q("no_such_table")),
+            name("p_idx"),
+            name("nope"),
+        ]);
+        let session = db.conn().acquire().await?;
+        let found: Result<PrecheckResults, _> = {
+            use canyon_sql::query::querybuilder::syntax::dialect::*;
+            match db.db_type() {
+                #[cfg(feature = "postgres")]
+                DatabaseType::PostgreSql => {
+                    run_prechecks::<PgDialect>(&session, "ds", &prechecks, &schema).await
+                }
+                #[cfg(feature = "mssql")]
+                DatabaseType::SqlServer => {
+                    run_prechecks::<MsSql>(&session, "ds", &prechecks, &schema).await
+                }
+                #[cfg(feature = "mysql")]
+                DatabaseType::MySQL => {
+                    run_prechecks::<MySql>(&session, "ds", &prechecks, &schema).await
+                }
+            }
+        };
+        session.release().await?;
+        let found = found.expect("the prechecks run");
+        for i in 0..450 {
+            assert_eq!(found.count(&estimate(i)), Some(0), "estimate {i}");
+        }
+        assert_eq!(found.count(&range(5)), Some(1));
+        assert_eq!(found.count(&range(30)), Some(0));
+        for i in 0..210 {
+            assert_eq!(found.names(&name(&format!("n_{i}"))), Some(&[][..]));
+        }
+        // Past the first names batch
+        assert_eq!(
+            found.names(&fk_name("fk_c_t")),
+            Some(&["fk_c_t".to_owned()][..])
+        );
+        assert_eq!(found.names(&fk_name("nope_fk")), Some(&[][..]));
+        assert_eq!(found.count(&Precheck::TableHasRows(q("p"))), Some(1));
+        assert_eq!(found.count(&Precheck::TableHasRows(q("empty_t"))), Some(0));
+        assert_eq!(found.count(&Precheck::RowCount(q("p"))), Some(2));
+        assert_eq!(
+            found.count(&Precheck::RowEstimate(q("no_such_table"))),
+            Some(0)
+        );
+        assert_eq!(found.names(&name("p_idx")), Some(&["p_idx".to_owned()][..]));
+        assert_eq!(found.names(&name("nope")), Some(&[][..]));
+        Ok(())
+    })
+    .await
+}
+per_backend!(prechecks_in_batches, super::prechecks_in_batches);

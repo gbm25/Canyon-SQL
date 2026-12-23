@@ -1,7 +1,7 @@
 //! SQL Server catalog: `sys.tables` / `sys.columns` / key and foreign key views.
 
 use super::{IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
-use super::{bind_list, schema_filter, version};
+use super::{bind_list, key, schema_filter, version};
 use crate::dialect::DdlWriter;
 use crate::model::{CatalogSql, ColumnDefault, ColumnExtra, Ident, Length, NativeType};
 use canyon_core::query::querybuilder::syntax::dialect::MsSql;
@@ -251,6 +251,33 @@ impl Reader for MssqlReader {
         rows(result, stage)?
             .iter()
             .map(|row| required(row, stage, "name"))
+            .collect()
+    }
+
+    fn counts(result: &CanyonRows, stage: &'static str) -> Result<Vec<i64>, IntrospectError> {
+        let row =
+            (rows(result, stage)?.first()).ok_or_else(|| IntrospectError::missing(stage, "row"))?;
+        (0..row.len())
+            .map(|i| {
+                row.try_get::<i64, _>(i)
+                    .map_err(|e| IntrospectError::decode(stage, format_args!("column {i}: {e}")))?
+                    .ok_or_else(|| IntrospectError::missing(stage, &format!("column {i}")))
+            })
+            .collect()
+    }
+
+    fn keyed_names(
+        result: &CanyonRows,
+        stage: &'static str,
+    ) -> Result<Vec<(usize, String)>, IntrospectError> {
+        rows(result, stage)?
+            .iter()
+            .map(|row| {
+                Ok((
+                    key(int(row, stage, "k")?, stage)?,
+                    required(row, stage, "name")?,
+                ))
+            })
             .collect()
     }
 }
