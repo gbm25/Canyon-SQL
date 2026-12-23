@@ -1482,6 +1482,7 @@ async fn stops_then_continues(
                 err,
                 MigrationError::Apply {
                     rolled_back: true,
+                    kept: None,
                     ..
                 }
             ),
@@ -1505,6 +1506,15 @@ async fn stops_then_continues(
         ),
         "{err}"
     );
+    // What ran stays: the error lists it, each one an op of the plan
+    let (ran, _) = kept(&err);
+    assert!(!ran.is_empty(), "{err}");
+    for op in ran
+        .iter()
+        .filter(|op| !op.starts_with("create table canyon_"))
+    {
+        assert!(first.contains(&op.as_str()), "{op} isn't in {first:?}");
+    }
     assert_eq!(
         planned(db, &all, target_models, None).await?.0,
         want(second)
@@ -1514,10 +1524,10 @@ async fn stops_then_continues(
     Ok(())
 }
 
-// MySQL: a run that fails after the rename sees the key it dropped for it and adds it
-// back against the renamed table, under the name the plan gives it
+// MySQL: a run that fails after the rename lists the key it dropped for it, against the
+// renamed table and under the name the plan gives it. Its SQL puts the key back
 db_test_on!(
-    mysql_failed_rename_adds_back_the_self_reference,
+    mysql_failed_rename_lists_the_self_reference,
     mysql,
     async |db| {
         let mut all = settings(5);
@@ -1535,12 +1545,10 @@ db_test_on!(
         )
         .await
         .expect_err("a forced failure");
-        let MigrationError::Apply {
-            restore, warnings, ..
-        } = &err
-        else {
+        let MigrationError::Apply { warnings, .. } = &err else {
             panic!("not an apply error: {err}");
         };
+        let (ran, missing_keys) = kept(&err);
         // The rename ran: its grants warning still holds, and the error repeats it
         assert!(
             matches!(
@@ -1555,11 +1563,32 @@ db_test_on!(
             ),
             "{err}"
         );
-        let restored: Vec<String> = (restore.as_ref().expect("keys").restored.iter())
-            .map(|k| format!("{}.{}", k.table, k.name))
-            .collect();
+        assert_eq!(
+            ran,
+            [
+                "drop foreign key player_captain_fkey of player",
+                "rename table player to players"
+            ],
+            "{err}"
+        );
         // Under the name the plan gives it, so it follows the table again
-        assert_eq!(restored, ["players.players_captain_fkey"], "{err}");
+        assert_eq!(
+            missing(missing_keys),
+            ["players.players_captain_fkey"],
+            "{err}"
+        );
+        assert_eq!(
+            missing_keys[0].add_back,
+            canyon_migrations::error::AddBack::NextRun,
+            "{err}"
+        );
+        assert!(
+            foreign_keys(db, "players").await.is_empty(),
+            "not added back"
+        );
+        for sql in &missing_keys[0].statements {
+            db.conn().execute(sql, &[]).await?;
+        }
         assert_eq!(
             foreign_keys(db, "players").await,
             ["players_captain_fkey -> players"]
@@ -1567,6 +1596,82 @@ db_test_on!(
         // The key is there: the next run has nothing left to do
         assert_eq!(
             planned(db, &all, &[with_captain("players")], None).await?.0,
+            Ok(Vec::new())
+        );
+        Ok(())
+    }
+);
+
+// MySQL: a table rename is a `RENAME TABLE` and then a `RENAME INDEX` for its UNIQUE. A
+// run that fails between the two says the rename ran in part, and lists the key it
+// dropped for the rename against the new table name: its SQL works
+db_test_on!(
+    mysql_failed_rename_index_says_the_rename_ran,
+    mysql,
+    async |db| {
+        let players = |name: &str| {
+            TableDef::builder("Player", name)
+                .column("id", INT, false)
+                .primary_key(None)
+                .column("name", text(100), false)
+                .unique()
+                .column("captain", INT, true)
+                .foreign_key(name, "id")
+                .build()
+                .expect("a valid table")
+        };
+        let mut all = settings(5);
+        all.allow_destructive = true;
+        run(db, &all, &[players("player")], None).await?;
+        // The drop and the `RENAME TABLE` run, the `RENAME INDEX` doesn't
+        let err = run_models_with(
+            &target(db, all),
+            &[players("players")],
+            None,
+            &ApplyOptions {
+                fail_after: Some(2),
+            },
+        )
+        .await
+        .expect_err("a forced failure");
+        let MigrationError::Apply { kept: Some(k), .. } = &err else {
+            panic!("not an apply error without a transaction: {err}");
+        };
+        let (ran, missing_keys) = kept(&err);
+        assert_eq!(
+            ran,
+            ["drop foreign key player_captain_fkey of player"],
+            "{err}"
+        );
+        let partly = k.partly_ran.as_ref().expect("the rename ran in part");
+        assert_eq!(
+            (partly.op.as_str(), partly.statements),
+            ("rename table player to players", 1),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert!(!text.contains("Nothing of the plan ran"), "{text}");
+        assert!(
+            text.contains("Of \"rename table player to players\", only its first statement ran."),
+            "{text}"
+        );
+        assert_eq!(
+            missing(missing_keys),
+            ["players.players_captain_fkey"],
+            "{err}"
+        );
+        for sql in &missing_keys[0].statements {
+            assert!(sql.starts_with("ALTER TABLE `players`"), "{sql}");
+            db.conn().execute(sql, &[]).await?;
+        }
+        assert_eq!(
+            foreign_keys(db, "players").await,
+            ["players_captain_fkey -> players"]
+        );
+        // The next run renames the index and has nothing left
+        run(db, &all, &[players("players")], None).await?;
+        assert_eq!(
+            planned(db, &all, &[players("players")], None).await?.0,
             Ok(Vec::new())
         );
         Ok(())

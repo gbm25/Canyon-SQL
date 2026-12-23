@@ -253,3 +253,30 @@ pub(crate) async fn canyon_rows(
     }
     Ok(found)
 }
+
+/// What a failed run without a transaction (MySQL) kept: the ops that ran and the foreign
+/// keys it left dropped. Panics on another error, or on one from a run in a transaction.
+pub(crate) fn kept(
+    err: &canyon_sql::migrations::MigrationError,
+) -> (&[String], &[canyon_migrations::error::MissingKey]) {
+    use canyon_migrations::error::Kept;
+    use canyon_sql::migrations::MigrationError;
+    let MigrationError::Apply {
+        kept: Some(kept), ..
+    } = err
+    else {
+        panic!("not an apply error without a transaction: {err}");
+    };
+    let Kept {
+        ran, missing_keys, ..
+    } = &**kept;
+    (ran, missing_keys)
+}
+
+/// `table.name` of the keys a failed run left dropped.
+#[cfg(feature = "mysql")]
+pub(crate) fn missing(keys: &[canyon_migrations::error::MissingKey]) -> Vec<String> {
+    (keys.iter())
+        .map(|k| format!("{}.{}", k.table, k.name))
+        .collect()
+}

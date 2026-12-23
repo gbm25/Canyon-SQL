@@ -10,7 +10,7 @@ use crate::support::test_db::{
 };
 use crate::support::{Backend, db_test, db_test_on, on_backend};
 #[cfg(feature = "mysql")]
-use canyon_migrations::error::{KeyPlan, Restore};
+use canyon_migrations::error::AddBack;
 use canyon_migrations::model::{Generated, TableDef};
 use canyon_migrations::planning::{Conflict, NotRestorable, Warning};
 use canyon_sql::CanyonResult;
@@ -647,7 +647,7 @@ fn wider_keys() -> [canyon_migrations::model::TableDef; 2] {
 // `s1.t1`'s key to `t0.id_old` is hidden, and `id_old` changes type. A login that can
 // read `INNODB_FOREIGN` (any on 8.0.16, with PROCESS on newer) stops at the plan.
 // Without it, the run fails halfway at the type change (3780) after it dropped `t2`'s
-// key: Canyon adds that key back before it returns the error
+// key: the key stays dropped, and the error lists it with the SQL that adds it back
 db_test_on!(mysql_a_type_change_under_a_hidden_fk, mysql, async |db| {
     let s1 = fk_from_s1(db, false).await?;
     let t1 = format!("{s1}.t1");
@@ -667,6 +667,7 @@ db_test_on!(mysql_a_type_change_under_a_hidden_fk, mysql, async |db| {
     })
     .await?;
     let before = read(db, &[]).await;
+    let mut add_back = Vec::new();
     as_login(db, &Grants::own_database_only(db), async |conn| {
         if version <= NO_PROCESS_UP_TO {
             let hidden = hidden_key(&t1, "t0", "id_old");
@@ -687,34 +688,36 @@ db_test_on!(mysql_a_type_change_under_a_hidden_fk, mysql, async |db| {
         let err = run_on(conn, &desired, &d)
             .await
             .expect_err("the hidden key keeps the type");
-        let MigrationError::Apply {
-            op,
-            transactional,
-            restore,
-            ..
-        } = &err
-        else {
+        let MigrationError::Apply { op, .. } = &err else {
             panic!("not an apply error: {err}");
         };
         assert_eq!(op, "change type of t0.id_old to bigint");
         assert!(has_code(&err, 3780), "{err}");
-        assert!(!transactional, "{err}");
+        let (ran, missing_keys) = kept(&err);
         assert_eq!(
-            keys_back(restore),
-            (owned(&["t2.t2_r_fkey"]), vec![]),
+            ran,
+            owned(&[
+                "create table canyon_schema_snapshot",
+                "create table canyon_migration_history",
+                "drop foreign key t2_r_fkey of t2",
+            ]),
             "{err}"
         );
-        assert!(err.to_string().contains("Canyon added back"), "{err}");
+        assert_eq!(missing(missing_keys), owned(&["t2.t2_r_fkey"]), "{err}");
+        assert_eq!(missing_keys[0].add_back, AddBack::NextRun, "{err}");
+        add_back.clone_from(&missing_keys[0].statements);
         Ok(())
     })
     .await?;
     if version <= NO_PROCESS_UP_TO {
         return Ok(());
     }
-    // The key is back, the rest of the plan didn't run
-    let after = read(db, &[]).await;
-    assert_eq!(fk_names(db, "t2").await, ["t2_r_fkey"], "t2's key is back");
-    assert_eq!(after.model, before.model, "the database is as before");
+    // Nothing was added back, and the rest of the plan didn't run
+    assert_eq!(
+        fk_names(db, "t2").await,
+        Vec::<String>::new(),
+        "still dropped"
+    );
     let history = texts(
         db,
         "SELECT CONCAT(op, ': ', status) FROM canyon_migration_history ORDER BY id",
@@ -725,10 +728,13 @@ db_test_on!(mysql_a_type_change_under_a_hidden_fk, mysql, async |db| {
         "create table canyon_migration_history: ok",
         "drop foreign key t2_r_fkey of t2: ok",
         "change type of t0.id_old to bigint: failed",
-        "add back foreign key t2_r_fkey of t2 (the run failed): ok",
     ];
     let ran: Vec<Option<String>> = ran.iter().map(|r| Some((*r).to_owned())).collect();
     assert_eq!(history, ran, "the history says what ran");
+    // The SQL in the error brings the database back to how it was
+    let add_back: Vec<&str> = add_back.iter().map(String::as_str).collect();
+    exec(db, &add_back).await?;
+    assert_eq!(read(db, &[]).await.model, before.model, "as before");
     assert_eq!(
         fk_names(db, &t1).await,
         ["t1_r_fkey"],
@@ -737,10 +743,10 @@ db_test_on!(mysql_a_type_change_under_a_hidden_fk, mysql, async |db| {
     Ok(())
 });
 
-// Any MySQL: a run that fails (on purpose) after it dropped `t2`'s key adds it back, and
-// the next run plans the same and applies
+// Any MySQL: a run that fails (on purpose) after it dropped `t2`'s key leaves it dropped
+// and lists it; the next run plans the rest and adds it back
 db_test_on!(
-    mysql_a_failed_run_adds_back_the_keys_it_dropped,
+    mysql_a_failed_run_lists_the_keys_it_dropped,
     mysql,
     async |db| {
         exec(
@@ -771,15 +777,16 @@ db_test_on!(
         let err = run_failing_on(db.conn(), &desired, &d, 3)
             .await
             .expect_err("a forced failure");
-        let MigrationError::Apply { restore, .. } = &err else {
-            panic!("not an apply error: {err}");
-        };
-        assert_eq!(
-            keys_back(restore),
-            (owned(&["t2.t2_r_fkey"]), vec![]),
+        let (_, missing_keys) = kept(&err);
+        assert_eq!(missing(missing_keys), owned(&["t2.t2_r_fkey"]), "{err}");
+        assert!(
+            err.to_string().contains(
+                "The run dropped these foreign keys and didn't get to add them back:\n    - `t2_r_fkey` of `t2`: the next run adds it back. Its SQL: ALTER TABLE `t2` ADD CONSTRAINT `t2_r_fkey`"
+            ),
             "{err}"
         );
-        assert_eq!(read(db, &[]).await.model, before.model, "as before");
+        assert_eq!(fk_names(db, "t2").await, Vec::<String>::new(), "dropped");
+        assert_ne!(read(db, &[]).await.model, before.model, "not added back");
         let history = texts(
             db,
             "SELECT CONCAT(op, ': ', status) FROM canyon_migration_history ORDER BY id",
@@ -790,35 +797,20 @@ db_test_on!(
             "create table canyon_migration_history: ok",
             "drop foreign key t2_r_fkey of t2: ok",
             "forced failure: failed",
-            "add back foreign key t2_r_fkey of t2 (the run failed): ok",
         ];
         let ran: Vec<Option<String>> = ran.iter().map(|r| Some((*r).to_owned())).collect();
         assert_eq!(history, ran, "the history says what ran");
-        applies_on(db.conn(), db, &desired, &d, &want).await?;
+        applies_on(db.conn(), db, &desired, &d, &want[1..]).await?;
         assert_eq!(fk_names(db, "t2").await, ["t2_r_fkey"], "same name");
         Ok(())
     }
 );
 
-/// `table.name` of the keys a failed run added back, and of the ones it couldn't.
-#[cfg(feature = "mysql")]
-fn keys_back(restore: &Option<Box<Restore>>) -> (Vec<String>, Vec<String>) {
-    let Some(r) = restore else {
-        return (Vec::new(), Vec::new());
-    };
-    let names = |list: &[canyon_migrations::error::ForeignKeyBack]| {
-        (list.iter())
-            .map(|k| format!("{}.{}", k.table, k.name))
-            .collect()
-    };
-    (names(&r.restored), names(&r.not_restored))
-}
-
 // The forced failure comes after `t0.id_old` became BIGINT and before `t2.r` did: `t2`'s
-// key can't come back (3780). It's listed, and since `t2` has an entity, the next run
-// changes `t2.r` and adds the key
+// key is listed with its SQL, which MySQL refuses until `t2.r` changes too (3780). Since
+// `t2` has an entity, the next run changes `t2.r` and adds the key
 db_test_on!(
-    mysql_a_key_that_cant_come_back_is_listed,
+    mysql_a_key_whose_sql_fails_now_comes_back_on_the_next_run,
     mysql,
     async |db| {
         exec(
@@ -836,24 +828,18 @@ db_test_on!(
         let err = run_failing_on(db.conn(), &desired, &d, 4)
             .await
             .expect_err("a forced failure");
-        let MigrationError::Apply { restore, .. } = &err else {
-            panic!("not an apply error: {err}");
-        };
-        assert_eq!(
-            keys_back(restore),
-            (vec![], owned(&["t2.t2_r_fkey"])),
+        let (_, missing_keys) = kept(&err);
+        assert_eq!(missing(missing_keys), owned(&["t2.t2_r_fkey"]), "{err}");
+        let key = &missing_keys[0];
+        assert_eq!(key.add_back, AddBack::NextRun, "{err}");
+        assert!(
+            key.statements[0].contains("ADD CONSTRAINT `t2_r_fkey`"),
             "{err}"
         );
-        let not = &restore.as_ref().expect("keys").not_restored[0];
-        assert_eq!(not.plan, KeyPlan::NextRun, "{err}");
+        let refused = db.conn().execute(&key.statements[0], &[]).await;
         assert!(
-            not.statements[0].contains("ADD CONSTRAINT `t2_r_fkey`"),
-            "{err}"
-        );
-        assert!(
-            err.to_string()
-                .contains("`t2_r_fkey` of `t2`: the next run adds it back"),
-            "{err}"
+            refused.as_ref().is_err_and(|e| has_code(e, 3780)),
+            "{refused:?}"
         );
         assert_eq!(
             fk_names(db, "t2").await,
@@ -866,10 +852,7 @@ db_test_on!(
         )
         .await?;
         let last = history.last().cloned().flatten();
-        assert_eq!(
-            last.as_deref(),
-            Some("add back foreign key t2_r_fkey of t2 (the run failed): failed")
-        );
+        assert_eq!(last.as_deref(), Some("forced failure: failed"));
         let want = [
             "7 change type of t2.r to bigint",
             "11 add foreign key t2 (r) to t0",
@@ -877,6 +860,63 @@ db_test_on!(
         applies_on(db.conn(), db, &desired, &d, &want).await?;
         assert_eq!(fk_names(db, "t2").await, ["t2_r_fkey"], "same name");
         Ok(())
+    }
+);
+
+// MySQL: `t1` has no entity, and its key is cycled around `t0`'s new primary key. A run
+// that fails (on purpose) after the drop lists the key for adding back by hand: the next
+// run plans nothing for it. Its SQL brings the database back to how it was
+db_test_on!(
+    mysql_a_key_without_an_entity_left_dropped_is_added_by_hand,
+    mysql,
+    async |db| {
+        exec(
+            db,
+            &[
+                T0,
+                "ALTER TABLE t0 ADD CONSTRAINT t0_id_old_hand UNIQUE (id_old)",
+                "CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, r INT NULL, \
+                 CONSTRAINT t1_r_fkey FOREIGN KEY (r) REFERENCES t0 (id_old))",
+            ],
+        )
+        .await?;
+        let d = decisions(true);
+        let want = [
+            "1 drop foreign key t1_r_fkey of t1",
+            "4 add column t0.id (bigint)",
+            "6 drop primary key of t0",
+            "8 add primary key to t0 (id)",
+            "11 add foreign key t1 (r) to t0",
+        ];
+        let before = read(db, &[]).await;
+        // Canyon's two tables, then the drop
+        let err = run_failing_on(db.conn(), &[t0(true)], &d, 3)
+            .await
+            .expect_err("a forced failure");
+        let (_, missing_keys) = kept(&err);
+        assert_eq!(missing(missing_keys), owned(&["t1.t1_r_fkey"]), "{err}");
+        let key = &missing_keys[0];
+        assert_eq!(key.add_back, AddBack::ByHand, "{err}");
+        assert!(
+            err.to_string().contains(
+                "`t1_r_fkey` of `t1`: its table has no entity, add it back by hand: ALTER TABLE `t1` ADD CONSTRAINT `t1_r_fkey`"
+            ),
+            "{err}"
+        );
+        // The next run doesn't know about it
+        let planned = plan_on(db.conn(), db, &[t0(true)], &d).await?;
+        assert_eq!(
+            planned.map(|ops| shown(&ops)),
+            Ok(owned(&want[1..4])),
+            "planned ops"
+        );
+        let add_back: Vec<&str> = key.statements.iter().map(String::as_str).collect();
+        exec(db, &add_back).await?;
+        let after = read(db, &[]).await;
+        assert_eq!(after.model, before.model, "as before");
+        applies_on(db.conn(), db, &[t0(true)], &d, &want).await?;
+        assert_eq!(fk_names(db, "t1").await, ["t1_r_fkey"], "same name");
+        key_holds(db, "t1").await
     }
 );
 
@@ -1037,9 +1077,10 @@ db_test_on!(
 );
 
 // `t2`'s entity no longer has its foreign key: the plan drops it for good. A run that
-// fails (on purpose) after the drop adds it back too, and the next run drops it again
+// fails (on purpose) after the drop leaves it dropped and doesn't list it (the plan wanted
+// it gone); the next run does the rest
 db_test_on!(
-    mysql_a_failed_run_adds_back_a_key_the_plan_drops,
+    mysql_a_failed_run_leaves_a_key_the_plan_drops_dropped,
     mysql,
     async |db| {
         use canyon_migrations::model::TableDef;
@@ -1071,39 +1112,27 @@ db_test_on!(
             Ok(owned(&want)),
             "planned ops"
         );
-        let before = read(db, &[]).await;
         // Canyon's two tables, then the drop
         let err = run_failing_on(db.conn(), &desired, &d, 3)
             .await
             .expect_err("a forced failure");
-        let MigrationError::Apply { restore, .. } = &err else {
-            panic!("not an apply error: {err}");
-        };
+        let (ran, missing_keys) = kept(&err);
         assert_eq!(
-            keys_back(restore),
-            (owned(&["t2.t2_r_fkey"]), vec![]),
+            ran.last().map(String::as_str),
+            Some("drop foreign key t2_r_fkey of t2"),
             "{err}"
         );
-        let back = &restore.as_ref().expect("keys").restored[0];
-        assert!(back.plan == KeyPlan::ForGood, "{err}");
-        assert!(
-            err.to_string().contains(
-                "Canyon added back the foreign keys it had dropped: `t2_r_fkey` of `t2` (the plan drops it)."
-            ),
-            "{err}"
-        );
-        assert_eq!(read(db, &[]).await.model, before.model, "as before");
+        assert_eq!(missing(missing_keys), Vec::<String>::new(), "{err}");
+        assert!(!err.to_string().contains("didn't get to add"), "{err}");
+        assert_eq!(fk_names(db, "t2").await, Vec::<String>::new(), "dropped");
         let history = texts(
             db,
             "SELECT CONCAT(op, ': ', status) FROM canyon_migration_history ORDER BY id",
         )
         .await?;
         let last = history.last().cloned().flatten();
-        assert_eq!(
-            last.as_deref(),
-            Some("add back foreign key t2_r_fkey of t2 (the run failed): ok")
-        );
-        applies_on(db.conn(), db, &desired, &d, &want).await?;
+        assert_eq!(last.as_deref(), Some("forced failure: failed"));
+        applies_on(db.conn(), db, &desired, &d, &want[1..]).await?;
         assert_eq!(fk_names(db, "t2").await, Vec::<String>::new(), "dropped");
         Ok(())
     }

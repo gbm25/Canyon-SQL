@@ -1035,10 +1035,11 @@ fn drops_unique(ops: &Ops, table: &QualifiedName, name: &Ident) -> bool {
 }
 
 /// MySQL can't rename a foreign key. One Canyon named after its table, whose table the
-/// plan renames, goes in phase 1 and comes back in phase 11 under the new name: restore
-/// and the checks see the drop, and a key pointing at its own table comes back against
-/// the new name. Each add copies the table (`foreign_key_checks` on), once per key, and
-/// the key is missing from phase 1 to phase 11.
+/// plan renames, goes in phase 1 and comes back in phase 11 under the new name: the
+/// checks and the key list of a failed run see the drop, and a key pointing at its own
+/// table comes back against the new name. Each add copies the table
+/// (`foreign_key_checks` on), once per key, and the key is missing from phase 1 to
+/// phase 11.
 ///
 /// Left as they are (MySQL keeps them through the rename, under their old name): a key
 /// that couldn't come back as it was (options Canyon doesn't write, no right to alter
@@ -2260,7 +2261,7 @@ mod tests {
 
     #[cfg(feature = "postgres")]
     #[test]
-    fn a_foreign_key_dropped_for_good_needs_nothing_restored() {
+    fn a_foreign_key_dropped_for_good_is_not_added_back() {
         // A managed key the model no longer has: dropped, never added back
         let mut have_player = introspected(player());
         have_player.foreign_keys[0].extra.options = Some("ON DELETE CASCADE".into());

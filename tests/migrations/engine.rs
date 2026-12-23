@@ -326,7 +326,7 @@ async fn a_failing_alter_reports_where_it_stopped(datasource: &str) -> CanyonRes
                 "Incorrect integer value: 'b' for column 'name' at row 2",
                 "MySQL query failed (MySQL error 1366)",
                 "Statements before this one stay applied (MySQL can't roll back schema changes); \
-                 the next run continues from here.",
+                 the next run continues from here.\n  What ran before it:\n    - add column player.nick (text(20))",
             ),
         };
         let text = err.to_string();

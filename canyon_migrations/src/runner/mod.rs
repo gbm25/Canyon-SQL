@@ -7,9 +7,9 @@
 //! session's connection goes away.
 
 mod apply;
+mod missing;
 mod prechecks;
 mod render;
-mod restore;
 
 pub use apply::ApplyOptions;
 pub use canyon_core::connection::datasources::MigrationsConfig;

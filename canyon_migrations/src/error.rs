@@ -9,118 +9,117 @@ use crate::report::DatasourceReport;
 use canyon_core::error::CanyonError;
 use std::fmt;
 
-/// What a failed MySQL run did with the foreign keys it had dropped and not added back
-/// yet: MySQL can't roll back DDL, so Canyon adds them back itself. Every key the run
-/// dropped, also the ones the plan drops for good (unless every op ran and only Canyon's
-/// own write after them failed): the run didn't finish, so the database stays as close
-/// to how it was as it can. Each add back copies the table that has the
-/// key (MySQL checks its rows), so it can take a while on a big table.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a failed run without a transaction (MySQL) kept: MySQL can't roll back DDL, and
+/// Canyon doesn't try to undo or finish it. The next run plans from what's there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Restore {
-    pub restored: Vec<ForeignKeyBack>,
-    pub not_restored: Vec<ForeignKeyBack>,
+pub struct Kept {
+    /// The ops that ran every statement before the failure, in order, as the history
+    /// names them.
+    pub ran: Vec<String>,
+    /// An op that ran some of its statements, not all (on MySQL a rename runs its
+    /// `RENAME` and then one `RENAME INDEX` per UNIQUE that follows it).
+    pub partly_ran: Option<PartlyRan>,
+    /// The foreign keys the run dropped to make a change and didn't get to add back.
+    pub missing_keys: Vec<MissingKey>,
 }
 
-/// One of those keys, with the names the ops that ran left it.
+impl Kept {
+    pub(crate) fn new(
+        ran: Vec<String>,
+        partly_ran: Option<PartlyRan>,
+        missing_keys: Vec<MissingKey>,
+    ) -> Self {
+        Self {
+            ran,
+            partly_ran,
+            missing_keys,
+        }
+    }
+}
+
+/// An op of a failed run that ran only its first statements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ForeignKeyBack {
+pub struct PartlyRan {
+    /// The op, as the history names it.
+    pub op: String,
+    /// How many of its statements ran.
+    pub statements: usize,
+}
+
+impl PartlyRan {
+    pub(crate) fn new(op: String, statements: usize) -> Self {
+        Self { op, statements }
+    }
+}
+
+/// A foreign key a failed MySQL run dropped to make a change and didn't get to add back.
+/// MySQL can't roll back DDL, and Canyon doesn't add it back after a failure: the error
+/// lists it with the SQL that does. A key the plan drops for good isn't one of these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MissingKey {
+    /// Its table, with the names the statements that ran left it.
     pub table: QualifiedName,
+    /// Its name: the one the plan gives it when a rename that ran changed its table or
+    /// columns.
     pub name: Ident,
-    /// The SQL that adds it back. Empty when Canyon can't write it, or (a bug) can't
-    /// follow the ops that ran: then check it by hand.
+    /// The SQL that adds it back, against the database as the run left it. Empty when
+    /// Canyon can't write it.
     pub statements: Vec<String>,
-    /// What the plan does with it.
-    pub plan: KeyPlan,
+    /// Who adds it back.
+    pub add_back: AddBack,
 }
 
-/// What the plan of a failed run does with a key the run dropped.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Who adds back a [`MissingKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum KeyPlan {
-    /// The plan adds it back and its table has an entity: the next run adds it back.
+pub enum AddBack {
+    /// Its table has an entity: the next run adds it back.
     NextRun,
-    /// The plan adds it back, but its table has no entity: only this run would have.
-    NoEntity,
-    /// The plan drops it for good: the next run drops it again.
-    ForGood,
-    /// The plan drops it for good, and it has options Canyon doesn't write (`ON DELETE
-    /// CASCADE`): not added back, since it would come back without them.
-    ForGoodWithOptions(String),
-    /// The run dropped its table or one of its columns (or what it points at) before it
-    /// failed: it can't come back. Its names are the ones it had when it was dropped.
-    Gone,
-    /// Canyon couldn't follow the ops that ran (a bug): check it by hand.
+    /// Its table has no entity: only this run would have added it back. Add it by hand.
+    ByHand,
+    /// Canyon couldn't follow the ops that ran (a bug): it may be one the plan drops for
+    /// good. Check it by hand.
     Unknown,
 }
 
-impl ForeignKeyBack {
+impl MissingKey {
     pub(crate) fn new(
         table: QualifiedName,
         name: Ident,
         statements: Vec<String>,
-        plan: KeyPlan,
+        add_back: AddBack,
     ) -> Self {
         Self {
             table,
             name,
             statements,
-            plan,
+            add_back,
         }
     }
 }
 
-impl fmt::Display for Restore {
+impl fmt::Display for MissingKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let named = |k: &ForeignKeyBack| format!("`{}` of `{}`", k.name, k.table);
-        if !self.restored.is_empty() {
-            let keys: Vec<String> = (self.restored.iter())
-                .map(|k| match k.plan {
-                    KeyPlan::ForGood => format!("{} (the plan drops it)", named(k)),
-                    _ => named(k),
-                })
-                .collect();
-            write!(
+        write!(f, "`{}` of `{}`: ", self.name, self.table)?;
+        let sql = self.statements.join("; ");
+        match (self.add_back, sql.is_empty()) {
+            (AddBack::NextRun, true) => write!(f, "the next run adds it back"),
+            (AddBack::NextRun, false) => write!(f, "the next run adds it back. Its SQL: {sql}"),
+            (AddBack::ByHand, true) => write!(
                 f,
-                "\n  Canyon added back the foreign keys it had dropped: {}.",
-                keys.join(", ")
-            )?;
-        }
-        if !self.not_restored.is_empty() {
-            write!(
-                f,
-                "\n  Canyon couldn't add back these foreign keys it had dropped:"
-            )?;
-            for k in &self.not_restored {
-                write!(f, "\n    - {}: ", named(k))?;
-                let sql = k.statements.join("; ");
-                match (&k.plan, sql.is_empty()) {
-                    (KeyPlan::Gone, _) => write!(f, "its table or a column is gone")?,
-                    (KeyPlan::Unknown, _) => write!(
-                        f,
-                        "Canyon can't tell what the plan does with it, check it by hand"
-                    )?,
-                    (KeyPlan::NextRun, _) => write!(f, "the next run adds it back")?,
-                    (KeyPlan::ForGood, true) => {
-                        write!(f, "the plan drops it (the next run drops it again)")?;
-                    }
-                    (KeyPlan::ForGood, false) => write!(
-                        f,
-                        "the plan drops it (the next run drops it again). Its SQL: {sql}"
-                    )?,
-                    (KeyPlan::ForGoodWithOptions(options), _) => write!(
-                        f,
-                        "the plan drops it (the next run drops it again), and Canyon can't write it with `{options}`"
-                    )?,
-                    (KeyPlan::NoEntity, true) => {
-                        write!(f, "Canyon can't write it, add it by hand")?
-                    }
-                    (KeyPlan::NoEntity, false) => write!(f, "add it by hand: {sql}")?,
-                }
+                "its table has no entity and Canyon can't write it: add it back by hand"
+            ),
+            (AddBack::ByHand, false) => {
+                write!(f, "its table has no entity, add it back by hand: {sql}")
             }
+            (AddBack::Unknown, _) => write!(
+                f,
+                "Canyon can't tell what the plan does with it (a Canyon bug, please report it): check it by hand"
+            ),
         }
-        Ok(())
     }
 }
 
@@ -156,9 +155,9 @@ pub enum MigrationError {
         transactional: bool,
         /// The transaction was rolled back. Only meaningful when `transactional`.
         rolled_back: bool,
-        /// Without a transaction (MySQL): what Canyon did with the foreign keys the run
-        /// had dropped to make a change. `None` when there were none.
-        restore: Option<Box<Restore>>,
+        /// Without a transaction (MySQL): what ran and the foreign keys it left dropped.
+        /// `None` in a transaction.
+        kept: Option<Box<Kept>>,
         /// The plan's warnings. The message shows them when what ran stays (no
         /// transaction, or the rollback failed).
         warnings: Vec<Warning>,
@@ -263,7 +262,7 @@ impl fmt::Display for MigrationError {
                 source,
                 transactional,
                 rolled_back,
-                restore,
+                kept,
                 warnings,
             } => {
                 write!(
@@ -278,8 +277,45 @@ impl fmt::Display for MigrationError {
                             "Statements before this one stay applied (MySQL can't roll back schema changes); the next run continues from here.".to_owned(),
                     }
                 )?;
-                if let Some(restore) = restore {
-                    write!(f, "{restore}")?;
+                if let Some(Kept {
+                    ran,
+                    partly_ran,
+                    missing_keys,
+                }) = kept.as_deref()
+                {
+                    // No server code: MySQL never refused it, the connection may have failed
+                    if server_code(&**source).is_none() {
+                        write!(
+                            f,
+                            "\n  MySQL gave no error code (the connection may have failed), so this statement may have run too: check it before the next run."
+                        )?;
+                    }
+                    if ran.is_empty() && partly_ran.is_none() {
+                        write!(f, "\n  Nothing of the plan ran before it.")?;
+                    } else if !ran.is_empty() {
+                        write!(f, "\n  What ran before it:")?;
+                        for op in ran {
+                            write!(f, "\n    - {op}")?;
+                        }
+                    }
+                    if let Some(PartlyRan { op, statements }) = partly_ran {
+                        match statements {
+                            1 => write!(f, "\n  Of \"{op}\", only its first statement ran.")?,
+                            n => write!(f, "\n  Of \"{op}\", only its first {n} statements ran.")?,
+                        }
+                    }
+                    if !missing_keys.is_empty() {
+                        write!(
+                            f,
+                            "\n  The run dropped these foreign keys and didn't get to add them back:"
+                        )?;
+                        for key in missing_keys {
+                            write!(f, "\n    - {key}")?;
+                            if key.statements.iter().any(|s| s == statement) {
+                                write!(f, " (the statement that failed)")?;
+                            }
+                        }
+                    }
                 }
                 if !warnings.is_empty() && !(*transactional && *rolled_back) {
                     write!(f, "\n  The plan's warnings, for what ran:")?;
@@ -420,12 +456,6 @@ pub(crate) fn history_error(error: &(dyn std::error::Error + 'static)) -> String
     }
 }
 
-/// MySQL's lock wait timeout (1205) is the first server error down the chain: the same
-/// statement may work on a second try.
-pub(crate) fn is_lock_wait(error: &(dyn std::error::Error + 'static)) -> bool {
-    server_code(error) == Some(ServerCode::Mysql(1205))
-}
-
 /// The code a database server answered with. Shown as `SQLSTATE 23505`,
 /// `SQL Server error 2627` or `MySQL error 1062`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,7 +579,7 @@ mod tests {
                 source: Box::new(driver_error()),
                 transactional: true,
                 rolled_back: true,
-                restore: None,
+                kept: None,
                 // Rolled back: nothing ran, so they aren't shown
                 warnings: vec![Warning::GrantsDontFollow {
                     from: q("player"),
@@ -564,7 +594,7 @@ mod tests {
                 source: Box::new(driver_error()),
                 transactional: true,
                 rolled_back: false,
-                restore: None,
+                kept: None,
                 warnings: Vec::new(),
             },
             MigrationError::Apply {
@@ -574,52 +604,65 @@ mod tests {
                 source: Box::new(driver_error()),
                 transactional: false,
                 rolled_back: false,
-                restore: None,
+                kept: Some(Box::default()),
                 warnings: Vec::new(),
             },
             MigrationError::Apply {
                 datasource: "mysql_docker".into(),
-                op: "drop primary key of league".into(),
-                statement: "ALTER TABLE `league` DROP PRIMARY KEY".into(),
+                op: "rename table league to leagues".into(),
+                statement: "ALTER TABLE `leagues` RENAME INDEX `league_name_key` TO `leagues_name_key`".into(),
                 source: Box::new(driver_error()),
                 transactional: false,
                 rolled_back: false,
-                restore: Some(Box::new(Restore {
-                    restored: vec![
-                        ForeignKeyBack::new(q("player"), id("player_league_fkey"), Vec::new(), KeyPlan::NextRun),
-                        ForeignKeyBack::new(q("player"), id("player_old_fkey"), Vec::new(), KeyPlan::ForGood),
+                kept: Some(Box::new(Kept::new(
+                    vec![
+                        "drop foreign key player_league_fkey of player".into(),
+                        "drop foreign key summary_league_fkey of reports.summary".into(),
+                        "drop foreign key odds_league_fkey of odds".into(),
                     ],
-                    not_restored: vec![
-                        ForeignKeyBack::new(
+                    Some(PartlyRan::new("rename table league to leagues".into(), 1)),
+                    vec![
+                        MissingKey::new(q("player"), id("player_league_fkey"), Vec::new(), AddBack::NextRun),
+                        MissingKey::new(
+                            q("player"),
+                            id("player_team_fkey"),
+                            vec!["ALTER TABLE `player` ADD CONSTRAINT `player_team_fkey` FOREIGN KEY (`team`) REFERENCES `team` (`id`)".into()],
+                            AddBack::NextRun,
+                        ),
+                        MissingKey::new(
                             q("reports.summary"),
                             id("summary_league_fkey"),
                             vec!["ALTER TABLE `reports`.`summary` ADD CONSTRAINT `summary_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)".into()],
-                            KeyPlan::NoEntity,
+                            AddBack::ByHand,
                         ),
-                        ForeignKeyBack::new(q("player"), id("player_team_fkey"), Vec::new(), KeyPlan::NextRun),
-                        ForeignKeyBack::new(q("reports.daily"), id("daily_league_fkey"), Vec::new(), KeyPlan::NoEntity),
-                        ForeignKeyBack::new(
-                            q("reports.weekly"),
-                            id("weekly_league_fkey"),
-                            vec!["ALTER TABLE `reports`.`weekly` ADD CONSTRAINT `weekly_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)".into()],
-                            KeyPlan::ForGood,
-                        ),
-                        ForeignKeyBack::new(q("reports.monthly"), id("monthly_league_fkey"), Vec::new(), KeyPlan::ForGood),
-                        ForeignKeyBack::new(
-                            q("reports.yearly"),
-                            id("yearly_league_fkey"),
-                            Vec::new(),
-                            KeyPlan::ForGoodWithOptions("ON DELETE CASCADE".into()),
-                        ),
-                        ForeignKeyBack::new(q("stats"), id("stats_league_fkey"), Vec::new(), KeyPlan::Gone),
-                        ForeignKeyBack::new(q("odds"), id("odds_league_fkey"), Vec::new(), KeyPlan::Unknown),
+                        MissingKey::new(q("reports.daily"), id("daily_league_fkey"), Vec::new(), AddBack::ByHand),
+                        MissingKey::new(q("odds"), id("odds_league_fkey"), Vec::new(), AddBack::Unknown),
                     ],
-                })),
+                ))),
                 warnings: vec![Warning::GrantsDontFollow {
                     from: q("player"),
                     to: q("players"),
                     left_on_old_name: true,
                 }],
+            },
+            MigrationError::Apply {
+                datasource: "mysql_docker".into(),
+                op: "add foreign key t2 (r) to t0".into(),
+                statement: "ALTER TABLE `t2` ADD CONSTRAINT `t2_r_fkey` FOREIGN KEY (`r`) REFERENCES `t0` (`id`)".into(),
+                source: Box::new(driver_error()),
+                transactional: false,
+                rolled_back: false,
+                kept: Some(Box::new(Kept::new(
+                    vec!["drop foreign key t2_r_fkey of t2".into()],
+                    None,
+                    vec![MissingKey::new(
+                        q("t2"),
+                        id("t2_r_fkey"),
+                        vec!["ALTER TABLE `t2` ADD CONSTRAINT `t2_r_fkey` FOREIGN KEY (`r`) REFERENCES `t0` (`id`)".into()],
+                        AddBack::NextRun,
+                    )],
+                ))),
+                warnings: Vec::new(),
             },
             MigrationError::Commit {
                 datasource: ds(),
@@ -652,7 +695,7 @@ mod tests {
                     source: Box::new(driver_error()),
                     transactional: false,
                     rolled_back: false,
-                    restore: None,
+                    kept: Some(Box::default()),
                     warnings: Vec::new(),
                 }),
             },
@@ -750,7 +793,28 @@ mod tests {
 
     #[cfg(feature = "mysql")]
     #[test]
-    fn only_mysql_1205_is_a_lock_wait() {
+    fn a_mysql_refusal_does_not_say_the_statement_may_have_run() {
+        let server = mysql_async::Error::Server(mysql_async::ServerError {
+            code: 1366,
+            message: "x".into(),
+            state: "HY000".into(),
+        });
+        let error = MigrationError::Apply {
+            datasource: "m".into(),
+            op: "o".into(),
+            statement: "s".into(),
+            source: Box::new(QueryError::mysql(server).into()),
+            transactional: false,
+            rolled_back: false,
+            kept: Some(Box::default()),
+            warnings: Vec::new(),
+        };
+        assert!(!error.to_string().contains("no error code"), "{error}");
+    }
+
+    #[cfg(feature = "mysql")]
+    #[test]
+    fn a_mysql_server_error_gives_its_code() {
         let server = |code: u16| -> CanyonError {
             QueryError::mysql(mysql_async::Error::Server(mysql_async::ServerError {
                 code,
@@ -759,9 +823,6 @@ mod tests {
             }))
             .into()
         };
-        assert!(is_lock_wait(&server(1205)));
-        assert!(!is_lock_wait(&server(1206)));
-        assert!(!is_lock_wait(&driver_error()));
         assert_eq!(server_code(&server(1205)), Some(ServerCode::Mysql(1205)));
     }
 

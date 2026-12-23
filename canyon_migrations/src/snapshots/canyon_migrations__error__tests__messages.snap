@@ -34,22 +34,35 @@ Migrations for datasource `postgres_docker` failed at "alter column player.age":
 Migrations for datasource `mysql_docker` failed at "add column player.age": failed to read Canyon configuration at "canyon.toml": permission denied.
   Statement: ALTER TABLE `player` ADD COLUMN `age` int
   Statements before this one stay applied (MySQL can't roll back schema changes); the next run continues from here.
+  MySQL gave no error code (the connection may have failed), so this statement may have run too: check it before the next run.
+  Nothing of the plan ran before it.
 ---
-Migrations for datasource `mysql_docker` failed at "drop primary key of league": failed to read Canyon configuration at "canyon.toml": permission denied.
-  Statement: ALTER TABLE `league` DROP PRIMARY KEY
+Migrations for datasource `mysql_docker` failed at "rename table league to leagues": failed to read Canyon configuration at "canyon.toml": permission denied.
+  Statement: ALTER TABLE `leagues` RENAME INDEX `league_name_key` TO `leagues_name_key`
   Statements before this one stay applied (MySQL can't roll back schema changes); the next run continues from here.
-  Canyon added back the foreign keys it had dropped: `player_league_fkey` of `player`, `player_old_fkey` of `player` (the plan drops it).
-  Canyon couldn't add back these foreign keys it had dropped:
-    - `summary_league_fkey` of `reports.summary`: add it by hand: ALTER TABLE `reports`.`summary` ADD CONSTRAINT `summary_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)
-    - `player_team_fkey` of `player`: the next run adds it back
-    - `daily_league_fkey` of `reports.daily`: Canyon can't write it, add it by hand
-    - `weekly_league_fkey` of `reports.weekly`: the plan drops it (the next run drops it again). Its SQL: ALTER TABLE `reports`.`weekly` ADD CONSTRAINT `weekly_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)
-    - `monthly_league_fkey` of `reports.monthly`: the plan drops it (the next run drops it again)
-    - `yearly_league_fkey` of `reports.yearly`: the plan drops it (the next run drops it again), and Canyon can't write it with `ON DELETE CASCADE`
-    - `stats_league_fkey` of `stats`: its table or a column is gone
-    - `odds_league_fkey` of `odds`: Canyon can't tell what the plan does with it, check it by hand
+  MySQL gave no error code (the connection may have failed), so this statement may have run too: check it before the next run.
+  What ran before it:
+    - drop foreign key player_league_fkey of player
+    - drop foreign key summary_league_fkey of reports.summary
+    - drop foreign key odds_league_fkey of odds
+  Of "rename table league to leagues", only its first statement ran.
+  The run dropped these foreign keys and didn't get to add them back:
+    - `player_league_fkey` of `player`: the next run adds it back
+    - `player_team_fkey` of `player`: the next run adds it back. Its SQL: ALTER TABLE `player` ADD CONSTRAINT `player_team_fkey` FOREIGN KEY (`team`) REFERENCES `team` (`id`)
+    - `summary_league_fkey` of `reports.summary`: its table has no entity, add it back by hand: ALTER TABLE `reports`.`summary` ADD CONSTRAINT `summary_league_fkey` FOREIGN KEY (`league`) REFERENCES `league` (`id`)
+    - `daily_league_fkey` of `reports.daily`: its table has no entity and Canyon can't write it: add it back by hand
+    - `odds_league_fkey` of `odds`: Canyon can't tell what the plan does with it (a Canyon bug, please report it): check it by hand
   The plan's warnings, for what ran:
   warning: `player` becomes `players` and MySQL leaves its grants on `player`. Revoke them on `player` and grant them again on `players` after the run: any table named `player`, in this run or later, gets them.
+---
+Migrations for datasource `mysql_docker` failed at "add foreign key t2 (r) to t0": failed to read Canyon configuration at "canyon.toml": permission denied.
+  Statement: ALTER TABLE `t2` ADD CONSTRAINT `t2_r_fkey` FOREIGN KEY (`r`) REFERENCES `t0` (`id`)
+  Statements before this one stay applied (MySQL can't roll back schema changes); the next run continues from here.
+  MySQL gave no error code (the connection may have failed), so this statement may have run too: check it before the next run.
+  What ran before it:
+    - drop foreign key t2_r_fkey of t2
+  The run dropped these foreign keys and didn't get to add them back:
+    - `t2_r_fkey` of `t2`: the next run adds it back. Its SQL: ALTER TABLE `t2` ADD CONSTRAINT `t2_r_fkey` FOREIGN KEY (`r`) REFERENCES `t0` (`id`) (the statement that failed)
 ---
 Migrations for datasource `postgres_docker` ran, but committing them failed: failed to read Canyon configuration at "canyon.toml": permission denied. The outcome is unknown: check the database and `canyon_migration_history` before the next run.
 ---
@@ -62,6 +75,8 @@ Aborted: nothing was applied.
 Migrations for datasource `mysql_docker` failed at "add column player.age": failed to read Canyon configuration at "canyon.toml": permission denied.
   Statement: ALTER TABLE `player` ADD COLUMN `age` int
   Statements before this one stay applied (MySQL can't roll back schema changes); the next run continues from here.
+  MySQL gave no error code (the connection may have failed), so this statement may have run too: check it before the next run.
+  Nothing of the plan ran before it.
   Already applied and kept (each database commits on its own): `postgres_docker` (2 statements).
   `sqlserver_docker` was not attempted.
   The next run continues with the rest.
