@@ -1,17 +1,15 @@
 use crate::query_operations::consts;
+use canyon_entities::table_name::TableName;
 use proc_macro2::TokenStream;
 use quote::quote;
 use std::borrow::Cow;
 
 pub fn generate_count_operations_tokens(table_schema_data: &str) -> TokenStream {
-    let table_metadata =
-        canyon_core::query::querybuilder::syntax::table_metadata::TableMetadata::from(
-            table_schema_data,
-        );
-    let schema_name = table_metadata.schema;
+    let table_metadata = TableName::parse(table_schema_data);
+    let schema_name = table_metadata.schema.map(Cow::Owned);
     let table_name = table_metadata.name;
-    let count = create_count_macro(schema_name.clone(), table_name.as_ref());
-    let count_with = create_count_with_macro(schema_name, table_name.as_ref());
+    let count = create_count_macro(schema_name.clone(), &table_name);
+    let count_with = create_count_with_macro(schema_name, &table_name);
 
     quote! {
         #count
@@ -109,11 +107,40 @@ fn get_mssql_arm_tokens_if_enabled(is_with_input: bool) -> TokenStream {
 
 fn get_schema_tokens(schema_name: Option<Cow<'_, str>>) -> TokenStream {
     match schema_name {
-        Some(schema_name) => quote! { Some(#schema_name) },
+        Some(schema_name) => quote! { Some(std::borrow::Cow::Borrowed(#schema_name)) },
         None => quote! { None },
     }
 }
 
 fn create_cow_borrowed_table_name(table_name: &str) -> TokenStream {
     quote! { std::borrow::Cow::Borrowed(#table_name) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_count_operations_tokens;
+
+    fn generated_tokens(table_schema_data: &str) -> String {
+        generate_count_operations_tokens(table_schema_data)
+            .to_string()
+            .replace(' ', "")
+    }
+
+    #[test]
+    fn the_schema_is_a_borrowed_cow() {
+        let tokens = generated_tokens("league.players");
+        assert!(
+            tokens.contains(r#"Some(std::borrow::Cow::Borrowed("league")),std::borrow::Cow::Borrowed("players")"#),
+            "{tokens}"
+        );
+    }
+
+    #[test]
+    fn no_schema_is_none() {
+        let tokens = generated_tokens("players");
+        assert!(
+            tokens.contains(r#"None,std::borrow::Cow::Borrowed("players")"#),
+            "{tokens}"
+        );
+    }
 }

@@ -23,6 +23,7 @@ All types of contributions are encouraged and valued. See the [Table of Contents
 - [Styleguides](#styleguides)
 - [Commit Messages](#commit-messages)
 - [Join The Project Team](#join-the-project-team)
+- [Testing](#testing)
 
 ## Code of Conduct
 
@@ -105,6 +106,21 @@ Enhancement suggestions are tracked as [GitHub issues](/issues).
 - **Describe the current behavior** and **explain which behavior you expected to see instead** and why. At this point you can also tell which alternatives do not work for you.
 - You may want to **include screenshots and animated GIFs** which help you demonstrate the steps or point out the part which the suggestion is related to. You can use [this tool](https://www.cockos.com/licecap/) to record GIFs on macOS and Windows, and [this tool](https://github.com/colinkeenan/silentcast) or [this tool](https://github.com/GNOME/byzanz) on Linux.
 - **Explain why this enhancement would be useful** to most CONTRIBUTING.md users. You may also want to point out the other projects that solved it better and which could serve as inspiration.
+
+## Testing
+
+How we test Canyon, and how to run the suites with the databases, is in the book: [Test and contribute](https://github.com/gbm25/canyon-book/blob/main/src/testing.md).
+
+Without any database:
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace --all-features --lib
+cargo test --workspace --all-features --doc
+cargo test -p tests --test compile_tests --all-features
+```
+
+`--lib` and `--doc` are separate runs: Cargo doesn't take them together. The compile tests check the fixture crate in `tests/ui/` (one `bin` per case) with the features each case needs.
 
 ## Attribution
 

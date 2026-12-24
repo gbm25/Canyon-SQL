@@ -127,3 +127,25 @@ impl<'a> Display for TableMetadata<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TableMetadata;
+    use canyon_entities::table_name::TableName;
+
+    /// The derives split a table name with `TableName::parse`, the queries with this
+    /// `From`: both have to read `schema.table` the same way.
+    #[test]
+    fn splits_like_the_derives() {
+        for dotted in ["league", "public.league", "a.b.c", ".x", "x.", ""] {
+            let derives = TableName::parse(dotted);
+            let queries = TableMetadata::from(dotted);
+            assert_eq!(
+                queries.schema.as_deref(),
+                derives.schema.as_deref(),
+                "{dotted}"
+            );
+            assert_eq!(queries.name, derives.name, "{dotted}");
+        }
+    }
+}

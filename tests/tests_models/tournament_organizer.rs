@@ -7,6 +7,7 @@ use canyon_sql::macros::*;
 pub struct TournamentOrganizer {
     #[primary_key]
     id: i32,
+    #[canyon_column(unique)]
     external_id: i64,
     name: String,
 }

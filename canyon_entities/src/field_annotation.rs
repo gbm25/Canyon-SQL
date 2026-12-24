@@ -41,31 +41,26 @@ impl EntityFieldAnnotation {
         }
     }
 
-    fn parse_primary_key(
-        ident: &Ident,
-        args: syn::Result<Punctuated<MetaNameValue, Token![,]>>,
-    ) -> syn::Result<Self> {
-        let Ok(args) = args else {
-            return Ok(Self::PrimaryKey(true));
-        };
-
+    /// `#[primary_key]` and `#[primary_key()]` are autoincremental; a list must parse.
+    fn parse_primary_key(args: Punctuated<MetaNameValue, Token![,]>) -> syn::Result<Self> {
         let mut autoincremental = None;
 
         for arg in &args {
             match arg_key(arg)?.as_str() {
-                "autoincremental" => {
+                "autoincremental" if autoincremental.is_none() => {
                     autoincremental = Some(parse_bool_value(arg)?);
+                }
+                "autoincremental" => {
+                    return Err(syn::Error::new_spanned(
+                        &arg.path,
+                        "Duplicate `autoincremental` argument on the Primary Key annotation",
+                    ));
                 }
                 unknown => return Err(unknown_argument(arg, unknown)),
             }
         }
 
-        autoincremental.map(Self::PrimaryKey).ok_or_else(|| {
-            syn::Error::new_spanned(
-                ident,
-                "Missing `autoincremental` argument on the Primary Key annotation",
-            )
-        })
+        Ok(Self::PrimaryKey(autoincremental.unwrap_or(true)))
     }
 
     fn parse_foreign_key(
@@ -81,7 +76,7 @@ impl EntityFieldAnnotation {
         for arg in &args {
             match arg_key(arg)?.as_str() {
                 "references" if reference.is_none() => {
-                    reference = Some(parse_foreign_key_reference(arg)?);
+                    reference = Some(parse_foreign_key_reference(&arg.value)?);
                 }
                 "references" => {
                     return Err(syn::Error::new_spanned(
@@ -104,6 +99,9 @@ impl EntityFieldAnnotation {
     }
 }
 
+/// The hint for a `#[primary_key]` Canyon can't read.
+const PRIMARY_KEY_FORMS: &str = "use `#[primary_key]` or `#[primary_key(autoincremental = false)]`";
+
 impl TryFrom<&&Attribute> for EntityFieldAnnotation {
     type Error = syn::Error;
 
@@ -117,7 +115,17 @@ impl TryFrom<&&Attribute> for EntityFieldAnnotation {
             attribute.parse_args_with(Punctuated::<MetaNameValue, Token![,]>::parse_terminated);
 
         match ident.to_string().as_str() {
-            "primary_key" => Self::parse_primary_key(ident, args),
+            "primary_key" => {
+                match &attribute.meta {
+                    syn::Meta::Path(_) => Ok(Self::PrimaryKey(true)),
+                    syn::Meta::List(_) => Self::parse_primary_key(args.map_err(|e| {
+                        syn::Error::new(e.span(), format!("{e}: {PRIMARY_KEY_FORMS}"))
+                    })?),
+                    syn::Meta::NameValue(value) => {
+                        Err(syn::Error::new_spanned(value, PRIMARY_KEY_FORMS))
+                    }
+                }
+            }
             "foreign_key" => Self::parse_foreign_key(ident, args),
             _ => Err(syn::Error::new_spanned(
                 ident,
@@ -134,33 +142,17 @@ fn arg_key(arg: &MetaNameValue) -> syn::Result<String> {
         .ok_or_else(|| syn::Error::new_spanned(&arg.path, "Expected argument ident"))
 }
 
-fn parse_string_value(arg: &MetaNameValue) -> syn::Result<String> {
-    match &arg.value {
-        Expr::Lit(expr_lit) => match &expr_lit.lit {
-            Lit::Str(lit) => Ok(lit.value()),
-            _ => Err(syn::Error::new_spanned(
-                &arg.value,
-                "Expected string literal",
-            )),
-        },
-        _ => Err(syn::Error::new_spanned(
-            &arg.value,
-            "Expected literal expression",
-        )),
-    }
-}
-
-fn parse_foreign_key_reference(arg: &MetaNameValue) -> syn::Result<(Path, Ident)> {
-    let Expr::Path(reference) = &arg.value else {
+pub(crate) fn parse_foreign_key_reference(value: &Expr) -> syn::Result<(Path, Ident)> {
+    let Expr::Path(reference) = value else {
         return Err(syn::Error::new_spanned(
-            &arg.value,
+            value,
             "Expected a typed foreign-key reference such as `Team::id`",
         ));
     };
 
     if reference.qself.is_some() {
         return Err(syn::Error::new_spanned(
-            &arg.value,
+            value,
             "Qualified self types are not supported in foreign-key references",
         ));
     }
@@ -172,7 +164,7 @@ fn parse_foreign_key_reference(arg: &MetaNameValue) -> syn::Result<(Path, Ident)
         .map(|pair| pair.into_value())
         .ok_or_else(|| {
             syn::Error::new_spanned(
-                &arg.value,
+                value,
                 "A foreign-key reference must contain an entity and a field",
             )
         })?;
@@ -183,7 +175,7 @@ fn parse_foreign_key_reference(arg: &MetaNameValue) -> syn::Result<(Path, Ident)
 
     if entity.segments.is_empty() || !matches!(field.arguments, PathArguments::None) {
         return Err(syn::Error::new_spanned(
-            &arg.value,
+            value,
             "A foreign-key reference must have the form `Entity::field`",
         ));
     }
@@ -191,15 +183,23 @@ fn parse_foreign_key_reference(arg: &MetaNameValue) -> syn::Result<(Path, Ident)
     Ok((entity, field.ident))
 }
 
+/// `true` / `false`, or the same as a string (`"false"`), the form Canyon took first.
 fn parse_bool_value(arg: &MetaNameValue) -> syn::Result<bool> {
-    parse_string_value(arg).and_then(|value| {
-        value.parse::<bool>().map_err(|_| {
-            syn::Error::new_spanned(
-                &arg.value,
-                format!("Expected boolean string literal, found `{value}`"),
-            )
-        })
-    })
+    if let Expr::Lit(expr_lit) = &arg.value {
+        match &expr_lit.lit {
+            Lit::Bool(lit) => return Ok(lit.value),
+            Lit::Str(lit) => {
+                if let Ok(value) = lit.value().parse() {
+                    return Ok(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(syn::Error::new_spanned(
+        &arg.value,
+        "Expected `true` or `false`",
+    ))
 }
 
 fn unknown_argument(arg: &MetaNameValue, ident: &str) -> syn::Error {
@@ -292,23 +292,76 @@ mod tests {
 
         let error = annotation_from(field_attribute(&field)).unwrap_err();
 
-        assert!(
-            error
-                .to_string()
-                .contains("Expected boolean string literal, found `yes`")
-        );
+        assert!(error.to_string().contains("Expected `true` or `false`"));
     }
 
     #[test]
-    fn rejects_primary_key_with_non_string_literal_value() {
+    fn parses_primary_key_with_a_bool_literal() {
         let field: Field = parse_quote! {
-            #[primary_key(autoincremental = true)]
+            #[primary_key(autoincremental = false)]
+            id: i32
+        };
+
+        let annotation = annotation_from(field_attribute(&field)).unwrap();
+
+        assert!(matches!(
+            annotation,
+            EntityFieldAnnotation::PrimaryKey(false)
+        ));
+    }
+
+    #[test]
+    fn rejects_primary_key_with_a_non_bool_literal() {
+        let field: Field = parse_quote! {
+            #[primary_key(autoincremental = 1)]
             id: i32
         };
 
         let error = annotation_from(field_attribute(&field)).unwrap_err();
 
-        assert!(error.to_string().contains("Expected string literal"));
+        assert!(error.to_string().contains("Expected `true` or `false`"));
+    }
+
+    #[test]
+    fn parses_primary_key_with_a_true_literal_or_empty_parentheses() {
+        for field in [
+            parse_quote!(#[primary_key(autoincremental = true)] id: i32),
+            parse_quote!(#[primary_key()] id: i32),
+        ] {
+            let field: Field = field;
+            assert!(matches!(
+                annotation_from(field_attribute(&field)).unwrap(),
+                EntityFieldAnnotation::PrimaryKey(true)
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_primary_key_shapes() {
+        for (field, message) in [
+            (
+                parse_quote!(#[primary_key(false)] id: i32),
+                "expected identifier, found keyword `false`: use `#[primary_key]` or `#[primary_key(autoincremental = false)]`",
+            ),
+            (
+                parse_quote!(#[primary_key = false] id: i32),
+                "use `#[primary_key]` or `#[primary_key(autoincremental = false)]`",
+            ),
+            (
+                parse_quote!(#[primary_key(autoincremental)] id: i32),
+                "expected `=`: use `#[primary_key]` or `#[primary_key(autoincremental = false)]`",
+            ),
+            (
+                parse_quote!(#[primary_key(autoincremental = false, autoincremental = true)] id: i32),
+                "Duplicate `autoincremental` argument",
+            ),
+        ] {
+            let field: Field = field;
+            let error = annotation_from(field_attribute(&field))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     #[test]

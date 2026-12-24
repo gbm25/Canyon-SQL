@@ -1,0 +1,7 @@
+---
+source: canyon_migrations/src/dialect/mysql.rs
+expression: show(&st)
+---
+SELECT CAST(EXISTS (SELECT 1 FROM `player` WHERE `id` = 0) AND FIND_IN_SET('NO_AUTO_VALUE_ON_ZERO', @@SESSION.sql_mode) = 0 AS SIGNED)
+  params: []
+  transactional: true

@@ -1,0 +1,7 @@
+---
+source: canyon_migrations/src/dialect/mssql.rs
+expression: show(&st)
+---
+SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID(@P1) AND (name IN (@P2)) UNION SELECT name FROM sys.indexes WHERE object_id = OBJECT_ID(@P3) AND (name IN (@P4))
+  params: [Text("sports"), Text("player_name_ukey"), Text("[sports].[player]"), Text("player_name_ukey")]
+  transactional: true

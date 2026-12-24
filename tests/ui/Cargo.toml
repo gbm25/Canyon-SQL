@@ -7,4 +7,12 @@ publish = false
 [workspace]
 
 [dependencies]
-canyon_sql = { path = "../..", features = ["postgres"] }
+canyon_sql = { path = "../..", default-features = false }
+
+# Each case picks its set (`--no-default-features --features ...`); the older fixtures use the default
+[features]
+default = ["postgres"]
+postgres = ["canyon_sql/postgres"]
+mssql = ["canyon_sql/mssql"]
+mysql = ["canyon_sql/mysql"]
+migrations = ["canyon_sql/migrations"]

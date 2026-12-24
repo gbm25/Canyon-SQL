@@ -4,11 +4,6 @@
 
 extern crate proc_macro;
 
-#[cfg(feature = "migrations")]
-use canyon_macro::main_with_queries;
-#[cfg(feature = "migrations")]
-mod canyon_macro;
-
 mod canyon_entity_macro;
 
 mod canyon_mapper_macro;
@@ -17,8 +12,8 @@ mod query_operations;
 mod utils;
 
 use proc_macro::TokenStream as CompilerTokenStream;
-use proc_macro2::TokenStream;
-use quote::quote;
+use proc_macro2::{Span, TokenStream};
+use quote::{quote, quote_spanned};
 use syn::{DeriveInput, Error, parse_macro_input};
 
 use crate::{
@@ -69,8 +64,44 @@ fn derive_operations_tokens(input: CompilerTokenStream, generator: DeriveGenerat
 
 /// Canyon's application entry point.
 ///
-/// Initializes Canyon inside its Tokio runtime before executing the user's
-/// `main` body and, when enabled, runs the generated migration setup.
+/// Starts Canyon inside its Tokio runtime, then runs the user's `main` body. With the
+/// `migrations` feature, it first migrates the datasources with `at_startup` to the
+/// `#[canyon_entity]` structs of this crate. If starting or migrating fails, it prints
+/// the error and exits with code 1. When the migrations apply something or have a
+/// warning, it prints the summary to stderr. An up to date start prints nothing.
+///
+/// With `migrations`, a flag on the command line runs the migrations on demand instead of
+/// the body. Canyon does the step on every datasource with migrations enabled (with
+/// `at_startup` or not), prints what it did and exits. The body never runs, so the
+/// program's own argument parsing never sees the flag.
+///
+/// - `--canyon-plan`: prints the plan and changes nothing. Exit code 0, also with
+///   conflicts. Exit code 1 when Canyon can't start, the entities are wrong or a database
+///   can't be read.
+/// - `--canyon-run`: applies the changes. Exit code 0, or 1 when the migrations stop.
+/// - `--canyon-interactive`: asks the open questions on the terminal (renames, changes
+///   that lose data), then applies. Exit code 0, or 1 when the migrations stop. The
+///   answers can come from a pipe, and a closed input stops it.
+///
+/// Any other argument starting with `--canyon-`, or two different flags, exits with code
+/// 2 before Canyon starts. Arguments after `--` are left to the program.
+///
+/// ```text
+/// cargo run -- --canyon-plan
+/// ./my_app --canyon-interactive
+/// ```
+///
+/// The body can use `.await`:
+///
+/// ```ignore
+/// use canyon_sql::crud::Read;
+///
+/// #[canyon_sql::main]
+/// fn main() {
+///     let teams = Team::find_all().await.unwrap();
+///     println!("{} teams", teams.len());
+/// }
+/// ```
 #[proc_macro_attribute]
 pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerTokenStream {
     let function = parse_macro_input!(input as FunctionParser);
@@ -89,26 +120,59 @@ pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerT
     let attributes = function.attrs;
     let body = function.block.stmts;
 
-    #[allow(unused_mut, unused_assignments)]
-    let mut migrations_tokens = quote! {};
+    // A `--canyon-*` flag runs its step and exits, so the body never sees the flag
+    let (flag_tokens, migrations_tokens) = if cfg!(feature = "migrations") {
+        let flag = quote_spanned! { Span::mixed_site() =>
+            let __canyon_on_demand =
+                match ::canyon_sql::migrations::__on_demand_flag(::std::env::args_os().skip(1)) {
+                    ::core::result::Result::Ok(__canyon_step) => __canyon_step,
+                    ::core::result::Result::Err(__canyon_text) => ::canyon_sql::__bad_flag(&__canyon_text),
+                };
+        };
+        // The same span as `flag`, because it reads `__canyon_on_demand`
+        let migrations = quote_spanned! { Span::mixed_site() =>
+            match __canyon_on_demand {
+                ::core::option::Option::Some(__canyon_step) => ::canyon_sql::__on_demand_done(
+                    ::canyon_sql::migrations::__on_demand(::core::env!("CARGO_CRATE_NAME"), __canyon_step)
+                        .await,
+                ),
+                ::core::option::Option::None => {
+                    if let ::core::result::Result::Err(__canyon_error) =
+                        ::canyon_sql::migrations::__startup(::core::env!("CARGO_CRATE_NAME"))
+                            .await
+                    {
+                        ::canyon_sql::__migrations_failed(&__canyon_error);
+                    }
+                }
+            }
+        };
+        (flag, migrations)
+    } else {
+        (quote! {}, quote! {})
+    };
 
-    #[cfg(feature = "migrations")]
-    {
-        migrations_tokens = main_with_queries();
-    }
+    // `tests/fixtures/startup_traced.rs` copies these steps by hand (init, then the `None`
+    // arm of `migrations` above), so change it too when these change.
+    // Mixed-site, so the body can't see these locals. The binding names have a prefix,
+    // because hygiene doesn't stop a `const` with the same name from turning them into
+    // patterns
+    let init_tokens = quote_spanned! { Span::mixed_site() =>
+        if let ::core::result::Result::Err(__canyon_error) =
+            ::canyon_sql::core::Canyon::init().await
+        {
+            ::canyon_sql::__init_failed(&__canyon_error);
+        }
+    };
 
+    // The flag is read before the runtime starts, so a bad one exits with 2 before Canyon starts
     quote! {
         #(#attributes)*
         #visibility #signature {
+            #flag_tokens
             canyon_sql::runtime::get_canyon_tokio_runtime()
                 .handle()
                 .block_on(async {
-                    canyon_sql::core::Canyon::init()
-                        .await
-                        .expect(
-                            "error initializing Canyon's connection pools",
-                        );
-
+                    #init_tokens
                     #migrations_tokens
                     #(#body)*
                 })
@@ -128,8 +192,77 @@ pub fn canyon_tokio_test(
         .into()
 }
 
-/// Registers the table metadata and runtime field information required by
-/// Canyon.
+/// Maps a struct to a database table.
+///
+/// Arguments, each at most once:
+///
+/// - `table_name = "..."`: the table. Default: the struct name in snake case
+///   (`TeamPlayer` → `team_player`).
+/// - `schema = "..."`: the schema. Default: the database's default schema. On MySQL a
+///   schema is a database, so the migrations create it with `CREATE DATABASE`.
+///
+/// Field attributes:
+///
+/// - `#[primary_key]`: the field that identifies a row, one per entity. The database
+///   generates the key (autoincrement) and `insert` writes it back to the struct. If
+///   the application sets the key, use `#[primary_key(autoincremental = false)]`.
+/// - `#[foreign_key(references = Entity::field)]`: the field points to a row of
+///   another entity. For a `Player` with `#[foreign_key(references = Team::id)]`,
+///   `Read` gives `player.find_team()` and `Player::find_all_by_team(&team)`.
+/// - `#[canyon_column(...)]`, for the migrations:
+///   - `length = n`: the maximum length of a `String` column.
+///   - `precision = p`: the digits for the fractions of a second of a `NaiveTime` or
+///     `NaiveDateTime` column, 6 by default.
+///   - `unique`: a UNIQUE constraint on this one column. Not on an `Option` field or
+///     the primary key.
+///
+/// A field can have a key attribute and `#[canyon_column]` together. Put the derives
+/// before `#[canyon_entity]`, because the other order is an error when a field has one of
+/// these attributes.
+///
+/// With the `migrations` feature:
+///
+/// - Every `#[canyon_entity]` is a table to migrate. A struct without it isn't, and
+///   neither is one with `#[canyon_crud(maps_to = ...)]`.
+///   `#[canyon_sql::main]` migrates the entities of its own crate.
+/// - Each field type needs `ColumnType` (`canyon_sql::core::ColumnType`): `bool`,
+///   `i16`, `i32`, `i64`, `String`, `NaiveDate`, `NaiveTime`, `NaiveDateTime` and
+///   `Option` of them.
+/// - An autoincrement primary key must be an integer, and a primary key can't be
+///   `Option`.
+/// - A foreign key creates the constraint in the database. It must point to the other
+///   entity's primary key, a field with `unique`, or a column with a UNIQUE constraint in
+///   the database. The other struct must be a `#[canyon_entity]`.
+/// - With SQL Server or MySQL enabled, a `String` primary key, foreign key or `unique`
+///   field needs `length`: at most 450 with SQL Server and 768 with MySQL.
+/// - `table_name` and `schema` must be valid identifiers, and a generic struct needs
+///   `#[canyon_crud(maps_to = ...)]`.
+///
+/// ```ignore
+/// use canyon_sql::date_time::NaiveDateTime;
+/// use canyon_sql::macros::{CanyonMapper, Crud, Fields, canyon_entity};
+///
+/// #[derive(Debug, Fields, Crud, CanyonMapper)]
+/// #[canyon_entity(table_name = "teams")]
+/// pub struct Team {
+///     #[primary_key]
+///     id: i32,
+///     #[canyon_column(length = 100, unique)]
+///     name: String,
+/// }
+///
+/// #[derive(Debug, Fields, Crud, CanyonMapper)]
+/// #[canyon_entity(table_name = "players")]
+/// pub struct Player {
+///     #[primary_key(autoincremental = false)]
+///     #[canyon_column(length = 20)]
+///     code: String,
+///     #[foreign_key(references = Team::id)]
+///     team_id: i32,
+///     #[canyon_column(precision = 3)]
+///     joined_at: NaiveDateTime,
+/// }
+/// ```
 #[proc_macro_attribute]
 pub fn canyon_entity(meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerTokenStream {
     let attributes = parse_macro_input!(

@@ -1,0 +1,10 @@
+---
+source: canyon_migrations/src/dialect/mssql.rs
+expression: "render::<MsSql>(&op, &actual, \"dbo\")"
+---
+EXEC sp_rename @P1, @P2, 'COLUMN'
+  params: [Text("[player].[name]"), Text("nick")]
+  transactional: true
+EXEC sp_rename @P1, @P2, 'OBJECT'
+  params: [Text("[player_name_ukey]"), Text("player_nick_ukey")]
+  transactional: true

@@ -1,0 +1,7 @@
+---
+source: canyon_migrations/src/dialect/mssql.rs
+expression: show(&st)
+---
+SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID(@P1) AND (name IN (@P2, @P3, @P4, @P5, @P6, @P7, @P8, @P9, @P10))
+  params: [Text("main"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_f2464301"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_3acf1b66"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_850ab073"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_89343a3c"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_23618cc1"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_10fed122"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_02dc546f"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_bde09848"), Text("tttttttttttttttttttttttttttttttttttttttttttttttttttttt_c3ca840d")]
+  transactional: true

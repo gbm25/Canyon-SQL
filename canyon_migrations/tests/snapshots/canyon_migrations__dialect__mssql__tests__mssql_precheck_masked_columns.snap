@@ -1,0 +1,7 @@
+---
+source: canyon_migrations/src/dialect/mssql.rs
+expression: show(&st)
+---
+SELECT CASE WHEN COALESCE(HAS_PERMS_BY_NAME(@P1, N'OBJECT', N'UNMASK', c.name, N'COLUMN'), HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'UNMASK')) = 1 THEN N'+' ELSE N'-' END + c.name AS name FROM sys.masked_columns c WHERE c.object_id = OBJECT_ID(@P2) ORDER BY c.column_id
+  params: [Text("[player]"), Text("[player]")]
+  transactional: true

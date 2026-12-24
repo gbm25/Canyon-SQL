@@ -1,6 +1,7 @@
 use proc_macro2::Ident;
 use quote::ToTokens;
 use std::fmt::{Display, Formatter};
+use syn::ext::IdentExt;
 use syn::{Field, Type};
 
 pub(crate) struct PrimaryKeyAttribute<'a> {
@@ -28,7 +29,7 @@ impl<'a> From<&'a Field> for PrimaryKeyAttribute<'a> {
         Self {
             ident: field.ident.as_ref().unwrap(),
             ty: &field.ty,
-            name: field.ident.as_ref().unwrap().to_string(),
+            name: field.ident.as_ref().unwrap().unraw().to_string(),
         }
     }
 }

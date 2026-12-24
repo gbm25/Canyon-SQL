@@ -1,6 +1,7 @@
 use crate::utils::macro_tokens::MacroTokens;
 use proc_macro2::TokenStream;
 use quote::quote;
+use syn::ext::IdentExt;
 
 // Generates the TokenStream for the _insert operation
 pub(crate) fn generate_insert_method_tokens(
@@ -85,10 +86,10 @@ mod __details {
         });
 
         if let Some((pk_ident, pk_type)) = pk_ident_and_type.as_ref() {
-            let primary_key = pk_ident.to_string();
+            let primary_key = pk_ident.unraw().to_string();
 
             let returning_columns = helpers::get_fields_as_iterable_of_column_refs(vec![(
-                pk_ident.to_string(),
+                primary_key.clone(),
                 primary_key,
             )]);
 

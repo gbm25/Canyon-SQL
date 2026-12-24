@@ -1,0 +1,10 @@
+---
+source: canyon_migrations/src/dialect/pg.rs
+expression: "render::<PgDialect>(&op, &actual, \"public\")"
+---
+ALTER TABLE "player" RENAME COLUMN "league" TO "division"
+  params: []
+  transactional: true
+ALTER TABLE "player" RENAME CONSTRAINT "player_league_fkey" TO "player_division_fkey"
+  params: []
+  transactional: true

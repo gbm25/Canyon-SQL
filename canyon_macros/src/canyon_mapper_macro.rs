@@ -3,6 +3,7 @@
 use proc_macro::TokenStream as CompilerTokenStream;
 use proc_macro2::{Ident, TokenStream};
 use quote::quote;
+use syn::ext::IdentExt;
 use syn::{DeriveInput, GenericArgument, PathArguments, Type, Visibility};
 
 use crate::utils::macro_tokens::MacroTokens;
@@ -21,13 +22,17 @@ pub fn canyon_mapper_tokens(input: CompilerTokenStream) -> MacroResult {
 /// entity annotated with `CanyonMapper`.
 fn canyon_mapper_impl_tokens(ast: MacroTokens) -> MacroResult {
     let ty = ast.ty;
-    let ty_str = ty.to_string();
-    let fields = ast.fields();
+    #[cfg(any(feature = "postgres", feature = "mssql", feature = "mysql"))]
+    let (ty_str, fields) = (ty.to_string(), ast.fields());
     let (impl_generics, ty_generics, where_clause) = ast.generics.split_for_impl();
     let table = crate::utils::helpers::table_schema_parser(&ast)
         .map_err(|tokens| syn::Error::new_spanned(tokens, "failed to parse Canyon table metadata"))?
         .sql();
 
+    #[cfg_attr(
+        not(any(feature = "postgres", feature = "mssql", feature = "mysql")),
+        allow(unused_mut)
+    )]
     let mut mapper_methods = TokenStream::new();
 
     #[cfg(feature = "postgres")]
@@ -97,7 +102,7 @@ fn create_postgres_fields_mapping<'a>(
     fields: &'a [(Visibility, Ident, Type)],
 ) -> impl Iterator<Item = TokenStream> + use<'a> {
     fields.iter().map(move |(_, ident, field_type)| {
-        let column_name = ident.to_string();
+        let column_name = ident.unraw().to_string();
 
         quote! {
             #ident: row
@@ -117,7 +122,7 @@ fn create_mysql_fields_mapping<'a>(
     fields: &'a [(Visibility, Ident, Type)],
 ) -> impl Iterator<Item = TokenStream> + use<'a> {
     fields.iter().map(move |(_, ident, _)| {
-        let column_name = ident.to_string();
+        let column_name = ident.unraw().to_string();
 
         quote! {
             #ident: row
@@ -144,7 +149,7 @@ fn create_sqlserver_fields_mapping<'a>(
     fields
         .iter()
         .map(move |(_, ident, field_type)| {
-            let column_name = ident.to_string();
+            let column_name = ident.unraw().to_string();
 
             let deserialization =
                 create_tiberius_field_deserialization(entity_name, field_type, &column_name)?;

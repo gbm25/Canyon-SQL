@@ -1,0 +1,7 @@
+---
+source: canyon_migrations/src/dialect/mysql.rs
+expression: show(&st)
+---
+SELECT CAST(NOT (EXISTS (SELECT 1 FROM information_schema.USER_PRIVILEGES p WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'REFERENCES') OR EXISTS (SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES p WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'REFERENCES' AND ? LIKE p.TABLE_SCHEMA) OR EXISTS (SELECT 1 FROM information_schema.TABLE_PRIVILEGES p WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'REFERENCES' AND p.TABLE_SCHEMA = ? AND p.TABLE_NAME = ?) OR EXISTS (SELECT 1 FROM information_schema.COLUMN_PRIVILEGES p WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'REFERENCES' AND p.TABLE_SCHEMA = ? AND p.TABLE_NAME = ?)) AS SIGNED) FROM (SELECT CONCAT('''', LEFT(CURRENT_USER(), CHAR_LENGTH(CURRENT_USER()) - CHAR_LENGTH(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)) - 1), '''@''', SUBSTRING_INDEX(CURRENT_USER(), '@', -1), '''') AS grantee) AS g
+  params: [Text("sports"), Text("sports"), Text("league"), Text("sports"), Text("league")]
+  transactional: true

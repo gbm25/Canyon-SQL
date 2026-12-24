@@ -17,6 +17,9 @@ pub enum CanyonError {
     Query(QueryError),
     QueryBuilder(QueryBuilderError),
     Mapping(MappingError),
+    /// A failure of the migrations runner. Downcast it to
+    /// `canyon_migrations::error::MigrationError` for the details.
+    Migration(Box<dyn Error + Send + Sync>),
 }
 
 impl Display for CanyonError {
@@ -27,6 +30,7 @@ impl Display for CanyonError {
             Self::Query(error) => Display::fmt(error, formatter),
             Self::QueryBuilder(error) => Display::fmt(error, formatter),
             Self::Mapping(error) => Display::fmt(error, formatter),
+            Self::Migration(error) => Display::fmt(error, formatter),
         }
     }
 }
@@ -39,6 +43,7 @@ impl Error for CanyonError {
             Self::Query(error) => Some(error),
             Self::QueryBuilder(error) => Some(error),
             Self::Mapping(error) => Some(error),
+            Self::Migration(error) => Some(error.as_ref()),
         }
     }
 }
@@ -59,8 +64,70 @@ impl_canyon_error_from!(Query, QueryError);
 impl_canyon_error_from!(QueryBuilder, QueryBuilderError);
 impl_canyon_error_from!(Mapping, MappingError);
 
+/// The error and every `source()` below it, joined with ": ", without a part the text
+/// already ends with, and without the closing ".". Canyon's own errors only say
+/// "SQL Server query failed"; the driver's reason is further down the chain.
+///
+/// A `canyon.toml` syntax error keeps its line and column but not the quoted line,
+/// which can hold a password.
+#[doc(hidden)]
+pub fn error_chain(error: &(dyn Error + 'static)) -> String {
+    let mut text = String::new();
+    let mut next = Some(error);
+    while let Some(e) = next {
+        let part = shown(e);
+        if text.is_empty() {
+            text = part;
+        } else if !text.ends_with(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        next = e.source();
+    }
+    text.trim_end().trim_end_matches('.').to_owned()
+}
+
+fn shown(error: &(dyn Error + 'static)) -> String {
+    let Some(toml) = error.downcast_ref::<toml::de::Error>() else {
+        return error.to_string();
+    };
+    let full = toml.to_string();
+    let message = without_value(toml.message().trim());
+    match full
+        .lines()
+        .next()
+        .filter(|l| l.starts_with("TOML parse error at"))
+    {
+        Some(at) => format!("{at}: {message}"),
+        None => message,
+    }
+}
+
+/// serde quotes the value it got ("invalid type: integer `1234`, expected a string"),
+/// and that value can be a password: keep only its kind.
+fn without_value(message: &str) -> String {
+    for prefix in ["invalid type: ", "invalid value: "] {
+        if let Some((got, expected)) =
+            (message.strip_prefix(prefix)).and_then(|rest| rest.rsplit_once(", expected "))
+        {
+            let kind = got
+                .split(['`', '"', '\''])
+                .next()
+                .unwrap_or_default()
+                .trim();
+            let kind = if kind.is_empty() { "value" } else { kind };
+            return format!("{prefix}{kind}, expected {expected}");
+        }
+    }
+    if let Some((_, expected)) =
+        (message.strip_prefix("unknown variant ")).and_then(|rest| rest.rsplit_once(", expected "))
+    {
+        return format!("unknown variant, expected {expected}");
+    }
+    message.to_owned()
+}
+
 /// Errors produced while locating, reading or deserializing Canyon configuration.
-#[derive(Debug)]
 #[non_exhaustive]
 pub enum ConfigurationError {
     NotFound,
@@ -77,6 +144,35 @@ pub enum ConfigurationError {
         min_size: u32,
         max_size: u32,
     },
+}
+
+impl fmt::Debug for ConfigurationError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("NotFound"),
+            Self::Read { path, source } => f
+                .debug_struct("Read")
+                .field("path", path)
+                .field("source", source)
+                .finish(),
+            // toml's own Debug carries the whole file, passwords included
+            Self::Deserialize(error) => f.debug_tuple("Deserialize").field(&shown(error)).finish(),
+            Self::InvalidAuthentication { backend } => f
+                .debug_struct("InvalidAuthentication")
+                .field("backend", backend)
+                .finish(),
+            Self::InvalidPoolConfiguration {
+                backend,
+                min_size,
+                max_size,
+            } => f
+                .debug_struct("InvalidPoolConfiguration")
+                .field("backend", backend)
+                .field("min_size", min_size)
+                .field("max_size", max_size)
+                .finish(),
+        }
+    }
 }
 
 impl Display for ConfigurationError {
@@ -544,8 +640,95 @@ impl Error for MappingError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CanyonError, MappingError};
+    use super::{CanyonError, ConfigurationError, MappingError, error_chain};
     use std::error::Error;
+
+    fn config_error(toml: &str) -> CanyonError {
+        let error = toml::from_str::<crate::connection::datasources::CanyonSqlConfig>(toml)
+            .expect_err("a broken config");
+        ConfigurationError::Deserialize(error).into()
+    }
+
+    #[test]
+    fn a_config_syntax_error_keeps_the_place_not_the_line() {
+        let error = config_error(
+            "[canyon_sql]\n[[canyon_sql.datasources]]\nname = 'a'\npassword = 'hunter2\n",
+        );
+        let text = error_chain(&error);
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(
+            text.starts_with(
+                "failed to deserialize Canyon configuration: TOML parse error at line 4, column "
+            ),
+            "{text}"
+        );
+        assert!(!text.contains('\n'), "{text}");
+    }
+
+    const NUMERIC_PASSWORD: &str = "[canyon_sql]\n[[canyon_sql.datasources]]\nname = 'a'\n\
+        [canyon_sql.datasources.auth]\n\
+        postgresql = { basic = { username = 'u', password = 12345678 } }\n\
+        [canyon_sql.datasources.properties]\nhost = 'h'\ndb_name = 'd'\n";
+
+    #[test]
+    fn a_config_type_error_drops_the_value() {
+        let text = error_chain(&config_error(NUMERIC_PASSWORD));
+        assert!(!text.contains("12345678"), "{text}");
+        assert!(
+            text.contains("invalid type: integer, expected a string"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_config_error_debug_has_no_secrets() {
+        let syntax = config_error(
+            "[canyon_sql]\n[[canyon_sql.datasources]]\nname = 'a'\npassword = 'hunter2\n",
+        );
+        let debug = format!("{syntax:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(debug.contains("Deserialize"), "{debug}");
+        let typed = format!("{:?}", config_error(NUMERIC_PASSWORD));
+        assert!(!typed.contains("12345678"), "{typed}");
+    }
+
+    #[test]
+    fn serde_values_are_cut_from_the_message() {
+        let cases = [
+            (
+                "invalid type: string \"pw\", expected u16",
+                "invalid type: string, expected u16",
+            ),
+            (
+                "invalid value: floating point `1.5`, expected u32",
+                "invalid value: floating point, expected u32",
+            ),
+            (
+                "unknown variant `pw`, expected `basic` or `jwt`",
+                "unknown variant, expected `basic` or `jwt`",
+            ),
+            ("missing field `db_name`", "missing field `db_name`"),
+            (
+                "invalid type: string \"a, expected b\", expected a u16",
+                "invalid type: string, expected a u16",
+            ),
+        ];
+        for (message, expected) in cases {
+            assert_eq!(super::without_value(message), expected);
+        }
+    }
+
+    #[test]
+    fn a_chain_skips_a_repeated_cause_and_the_closing_stop() {
+        let error = ConfigurationError::Read {
+            path: "canyon.toml".into(),
+            source: std::io::Error::other("permission denied."),
+        };
+        assert_eq!(
+            error_chain(&error),
+            r#"failed to read Canyon configuration at "canyon.toml": permission denied"#
+        );
+    }
 
     #[test]
     fn canyon_error_preserves_its_typed_mapping_error() {

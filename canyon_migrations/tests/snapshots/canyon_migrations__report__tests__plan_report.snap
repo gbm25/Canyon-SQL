@@ -1,0 +1,20 @@
+---
+source: canyon_migrations/src/report.rs
+expression: report.to_string()
+---
+Plan for datasource `postgres_docker` (nothing is applied):
+
+  phase 3  create table player
+           CREATE TABLE "player" ("id" integer GENERATED ALWAYS AS IDENTITY NOT NULL)
+  phase 11 add foreign key player (league) to league
+           ALTER TABLE "player" ADD CONSTRAINT "fk" FOREIGN KEY ("league") REFERENCES "league" ("id")
+  phase 11 add foreign key player (captain) to player
+           (in the statement above)
+  info: league.region is text, the field needs text(50). It works; run the app with `--canyon-interactive` to tighten it.
+
+Plan for datasource `mysql_docker`: nothing to change.
+
+Plan for datasource `sqlserver_docker`: 1 conflict to solve before running.
+
+  1. tables `gamer`, `player` swap names. Canyon can't do that in one run.
+     Rename one of them to a temporary name first.

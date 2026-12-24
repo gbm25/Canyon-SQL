@@ -46,7 +46,7 @@ pub fn generated_enum_type_for_struct_data(canyon_entity: &CanyonEntity) -> Toke
         /// keeping strong typing and avoiding magic strings.
         ///
         /// # Example
-        /// ```
+        /// ```text
         /// pub struct League {
         ///     id: i32,
         ///     name: String,
@@ -63,7 +63,9 @@ pub fn generated_enum_type_for_struct_data(canyon_entity: &CanyonEntity) -> Toke
         /// ```
         #[derive(Clone)]
         #visibility enum #enum_name #generics  {
+            /// The struct's identifier.
             Name,
+            /// The database table name.
             DbName
         }
 
@@ -233,6 +235,7 @@ mod __detail {
     use crate::entity::CanyonEntity;
     use proc_macro2::{Ident, TokenStream};
     use quote::quote;
+    use syn::ext::IdentExt;
 
     pub(crate) fn create_column_name_match_arms_for_enum_variants<'a>(
         entity: &'a CanyonEntity,
@@ -241,7 +244,7 @@ mod __detail {
     ) -> impl Iterator<Item = TokenStream> + 'a {
         entity.fields.iter().map(move |f| {
             let field_ident = &f.name;
-            let field_name = field_ident.to_string();
+            let field_name = field_ident.unraw().to_string();
 
             quote! {
                 #enum_ident::#field_ident(_) => canyon_sql::query::ColumnRef {

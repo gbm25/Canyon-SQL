@@ -1,0 +1,16 @@
+---
+source: canyon_migrations/src/planning/conflict.rs
+expression: "format!(\"{i}\\n{w}\\n{}\\n{unchecked}\\n{no_view}\\n{dropped}\\n{left}\\n{name}\\n{guess}\\n{rebuilt}\\n{masks}\\n{references}\",\nInfo::Unmanaged { table: q(\"old_t\") })"
+---
+info: t.c is text, the field needs text(10). It works; run the app with `--canyon-interactive` to tighten it.
+warning: t.c is text(100), smaller than text for the field. Values that don't fit will fail on insert.
+info: table `old_t` has no entity anymore. Canyon left it as it is; drop it by hand if it's not needed.
+warning: Canyon couldn't check `t0`, `reports.daily` for hidden foreign keys: it needs the `PROCESS` privilege. If one blocks a change, the run fails halfway. Grant this login `SELECT` on the tables that have those keys, or run the migrations with another login that has `PROCESS`.
+warning: Canyon couldn't check `t0` for hidden foreign keys: this server has no `information_schema.INNODB_FOREIGN`. If one blocks a change, the run fails halfway. Grant this login `SELECT` on the tables that have those keys.
+warning: `player` becomes `league.player` and the database drops every permission on it, DENY too. Grant and deny them again on `league.player` after the run.
+warning: `player` becomes `league.player` and MySQL leaves its grants on `player`. Revoke them on `player` and grant them again on `league.player` after the run: any table named `player`, in this run or later, gets them.
+warning: player: the name `player_league_fkey` is taken in the database, so the new key is called `player_league_2_fkey`.
+info: rename `player` → `gamer` (inferred: 2 of 3 non-key columns match; `allow_inferred_renames` is enabled for this datasource).
+warning: `league` is rebuilt (a new table takes its rows and its name) and the database drops every permission on it, DENY too. Grant and deny them again on `league` after the run.
+warning: `player` is rebuilt and the new table has no masks on `email`, `phone`: every login that can read it sees the real values. Add the masks back after the run.
+warning: player: the plan drops the foreign key `player_league_fkey` and adds it back, which needs the REFERENCES privilege on `league`. MySQL shows no such grant for this login (grants through a role don't show): without it the add fails and the key stays dropped.

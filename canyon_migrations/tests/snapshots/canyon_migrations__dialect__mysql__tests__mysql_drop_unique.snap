@@ -1,0 +1,7 @@
+---
+source: canyon_migrations/src/dialect/mysql.rs
+expression: "render::<MySql>(&op, &actual(None), \"canyon\")"
+---
+ALTER TABLE `player` DROP INDEX `player_name_ukey`
+  params: []
+  transactional: false

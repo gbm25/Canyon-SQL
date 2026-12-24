@@ -136,11 +136,19 @@ impl DatasourceConfig {
         self.auth.get_db_type()
     }
 
-    /// Reports whether experimental migrations are enabled for this datasource.
+    /// Reports whether migrations are enabled for this datasource.
     pub fn has_migrations_enabled(&self) -> bool {
         self.properties
             .migrations
             .is_some_and(|migrations| migrations.has_migrations_enabled())
+    }
+
+    /// The migration settings, or `None` when migrations are disabled or not configured.
+    pub fn migrations_settings(&self) -> Option<MigrationsConfig> {
+        self.properties
+            .migrations
+            .filter(Migrations::has_migrations_enabled)
+            .map(|migrations| migrations.settings())
     }
 
     /// Returns the configured port or the standard port for the selected backend.
@@ -261,7 +269,8 @@ pub struct DatasourceProperties {
     pub port: Option<u16>,
     /// Database name used by this datasource.
     pub db_name: String,
-    /// Experimental migration setting for this datasource.
+    /// Migrations for this datasource: `'enabled'`, `'disabled'` or a [`MigrationsConfig`]
+    /// table. Missing means disabled.
     pub migrations: Option<Migrations>,
     /// Connection-pool limits. Missing settings use [`PoolConfig::default`].
     #[serde(default)]
@@ -390,10 +399,47 @@ mod pool_tests {
     }
 }
 
-/// Represents the enabled or disabled migrations for a whole datasource.
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+/// Migrations for a datasource: `migrations = 'enabled'`, or a table with settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Migrations {
-    /// Enables the experimental migrations subsystem.
+    /// The plain switch, with every setting at its default.
+    Simple(MigrationsSwitch),
+    /// The `[migrations]` table.
+    Full(MigrationsConfig),
+}
+
+impl<'de> Deserialize<'de> for Migrations {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{
+            Error, IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer,
+        };
+
+        struct MigrationsVisitor;
+
+        impl<'de> Visitor<'de> for MigrationsVisitor {
+            type Value = Migrations;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("'enabled', 'disabled', or a table of migration settings")
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Migrations, E> {
+                MigrationsSwitch::deserialize(value.into_deserializer()).map(Migrations::Simple)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Migrations, A::Error> {
+                MigrationsConfig::deserialize(MapAccessDeserializer::new(map)).map(Migrations::Full)
+            }
+        }
+
+        deserializer.deserialize_any(MigrationsVisitor)
+    }
+}
+
+/// The plain `enabled` / `disabled` form of the migrations setting.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+pub enum MigrationsSwitch {
+    /// Enables the migrations subsystem.
     #[serde(alias = "Enabled", alias = "enabled")]
     Enabled,
 
@@ -402,10 +448,244 @@ pub enum Migrations {
     Disabled,
 }
 
+/// The migration settings of one datasource: the `migrations` table of its properties in
+/// `canyon.toml`. Only `enabled` is required, and an unknown key is an error.
+/// `migrations = 'enabled'` is the same as `enabled = true` with every other key at its
+/// default.
+///
+/// ```toml
+/// [canyon_sql.datasources.properties.migrations]
+/// enabled = true
+/// at_startup = true
+/// allow_destructive = false
+/// allow_inferred_renames = false
+/// inferred_rename_threshold = 50
+/// rebuild_confirm_rows = 100000
+/// lock_timeout_secs = 60
+/// ```
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MigrationsConfig {
+    /// Whether migrations run for this datasource.
+    pub enabled: bool,
+    /// Whether `#[canyon_sql::main]` migrates this datasource when the application
+    /// starts. Default `true`.
+    #[serde(default = "default_at_startup")]
+    pub at_startup: bool,
+    /// Whether changes that can lose data (dropping a column or a primary key, a type
+    /// change that can't keep every value) are applied. Default `false`, and then they stop
+    /// the migrations before any change.
+    #[serde(default)]
+    pub allow_destructive: bool,
+    /// Whether a table rename Canyon guesses from shared columns is applied without asking
+    /// (it shows in the summary). Default `false`, and then the migrations stop before any
+    /// change and `--canyon-interactive` asks.
+    #[serde(default)]
+    pub allow_inferred_renames: bool,
+    /// How many of the old table's columns besides the key a new table must have (same
+    /// name, a type the values fit in) to be a guessed rename of it, in whole percent from
+    /// 1 to 100. Rounded up. Default `50`.
+    #[serde(
+        default = "default_inferred_rename_threshold",
+        deserialize_with = "inferred_rename_threshold"
+    )]
+    pub inferred_rename_threshold: u8,
+    /// SQL Server rebuilds a table to turn autoincrement (identity) on or off on a column,
+    /// and MySQL copies a table to add back the foreign keys a plan drops. Over this many
+    /// rows the migrations stop before any change. Raise it to let them run. Default
+    /// `100000`.
+    #[serde(default = "default_rebuild_confirm_rows")]
+    pub rebuild_confirm_rows: u64,
+    /// How many seconds to wait while another instance holds the migrations lock of the
+    /// same database. Default `60`.
+    #[serde(default = "default_lock_timeout_secs")]
+    pub lock_timeout_secs: u64,
+}
+
+/// Migrations disabled, every other setting at its default.
+impl Default for MigrationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            at_startup: default_at_startup(),
+            allow_destructive: false,
+            allow_inferred_renames: false,
+            inferred_rename_threshold: default_inferred_rename_threshold(),
+            rebuild_confirm_rows: default_rebuild_confirm_rows(),
+            lock_timeout_secs: default_lock_timeout_secs(),
+        }
+    }
+}
+
+fn default_at_startup() -> bool {
+    true
+}
+
+fn default_inferred_rename_threshold() -> u8 {
+    50
+}
+
+fn inferred_rename_threshold<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u8, D::Error> {
+    let value = i64::deserialize(deserializer)?;
+    match u8::try_from(value) {
+        Ok(percent @ 1..=100) => Ok(percent),
+        _ => Err(serde::de::Error::custom(format!(
+            "inferred_rename_threshold is a percent from 1 to 100, not {value}"
+        ))),
+    }
+}
+
+fn default_rebuild_confirm_rows() -> u64 {
+    100_000
+}
+
+fn default_lock_timeout_secs() -> u64 {
+    60
+}
+
 impl Migrations {
     /// Returns `true` when migrations are enabled.
     pub fn has_migrations_enabled(&self) -> bool {
-        matches!(self, Self::Enabled)
+        match self {
+            Self::Simple(switch) => matches!(switch, MigrationsSwitch::Enabled),
+            Self::Full(config) => config.enabled,
+        }
+    }
+
+    /// The effective settings, with defaults for the plain switch.
+    pub fn settings(&self) -> MigrationsConfig {
+        match self {
+            Self::Simple(switch) => MigrationsConfig {
+                enabled: matches!(switch, MigrationsSwitch::Enabled),
+                ..MigrationsConfig::default()
+            },
+            Self::Full(config) => *config,
+        }
+    }
+}
+
+#[cfg(test)]
+mod migrations_config_tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct Holder {
+        migrations: Migrations,
+    }
+
+    fn try_parse(toml_text: &str) -> Result<Migrations, toml::de::Error> {
+        toml::from_str::<Holder>(toml_text).map(|holder| holder.migrations)
+    }
+
+    fn parse(toml_text: &str) -> Migrations {
+        try_parse(toml_text).expect("parses")
+    }
+
+    #[test]
+    fn todays_form_still_parses() {
+        assert!(parse("migrations = 'enabled'").has_migrations_enabled());
+        assert!(parse("migrations = 'Enabled'").has_migrations_enabled());
+        assert!(!parse("migrations = 'disabled'").has_migrations_enabled());
+        assert!(!parse("migrations = 'Disabled'").has_migrations_enabled());
+        let s = parse("migrations = 'enabled'").settings();
+        assert!(s.at_startup && !s.allow_destructive);
+        assert_eq!((s.rebuild_confirm_rows, s.lock_timeout_secs), (100_000, 60));
+    }
+
+    #[test]
+    fn full_form() {
+        let m = parse(
+            "[migrations]\nenabled = true\nat_startup = false\nallow_destructive = true\nrebuild_confirm_rows = 10\nlock_timeout_secs = 5",
+        );
+        let s = m.settings();
+        assert!(m.has_migrations_enabled() && !s.at_startup && s.allow_destructive);
+        assert_eq!((s.rebuild_confirm_rows, s.lock_timeout_secs), (10, 5));
+    }
+
+    #[test]
+    fn full_form_defaults() {
+        let s = parse("[migrations]\nenabled = true").settings();
+        assert!(s.at_startup && !s.allow_destructive);
+        assert_eq!((s.rebuild_confirm_rows, s.lock_timeout_secs), (100_000, 60));
+    }
+
+    #[test]
+    fn default_is_disabled_with_the_default_settings() {
+        let d = MigrationsConfig::default();
+        assert!(!d.enabled);
+        assert_eq!(parse("migrations = 'disabled'").settings(), d);
+        assert_eq!(
+            parse("[migrations]\nenabled = true").settings(),
+            MigrationsConfig {
+                enabled: true,
+                ..MigrationsConfig::default()
+            }
+        );
+    }
+
+    #[test]
+    fn full_form_disabled() {
+        assert!(!parse("[migrations]\nenabled = false").has_migrations_enabled());
+    }
+
+    fn error_of(toml_text: &str) -> String {
+        try_parse(toml_text).expect_err("rejected").to_string()
+    }
+
+    #[test]
+    fn unknown_key_names_the_key() {
+        let msg = error_of("[migrations]\nenabled = true\nalow_destructive = true");
+        assert!(msg.contains("alow_destructive"), "{msg}");
+    }
+
+    #[test]
+    fn wrong_type_names_the_field() {
+        let msg = error_of("[migrations]\nenabled = true\nat_startup = 'yes'");
+        assert!(msg.contains("at_startup"), "{msg}");
+    }
+
+    #[test]
+    fn missing_enabled_names_the_field() {
+        let msg = error_of("[migrations]\nat_startup = true");
+        assert!(msg.contains("enabled"), "{msg}");
+    }
+
+    #[test]
+    fn inferred_renames() {
+        let s = parse("[migrations]\nenabled = true").settings();
+        assert!(!s.allow_inferred_renames);
+        assert_eq!(s.inferred_rename_threshold, 50);
+        let s = parse(
+            "[migrations]\nenabled = true\nallow_inferred_renames = true\ninferred_rename_threshold = 1",
+        )
+        .settings();
+        assert!(s.allow_inferred_renames);
+        assert_eq!(s.inferred_rename_threshold, 1);
+        let s = parse("[migrations]\nenabled = true\ninferred_rename_threshold = 100").settings();
+        assert_eq!(s.inferred_rename_threshold, 100);
+    }
+
+    #[test]
+    fn inferred_rename_threshold_out_of_range_names_the_setting() {
+        for bad in ["0", "101", "-5", "300"] {
+            let msg = error_of(&format!(
+                "[migrations]\nenabled = true\ninferred_rename_threshold = {bad}"
+            ));
+            assert!(
+                msg.contains("inferred_rename_threshold") && msg.contains("1 to 100"),
+                "{msg}"
+            );
+        }
+        let msg = error_of("[migrations]\nenabled = true\ninferred_rename_threshold = 50.5");
+        assert!(msg.contains("inferred_rename_threshold"), "{msg}");
+    }
+
+    #[test]
+    fn unknown_switch_lists_the_values() {
+        let msg = error_of("migrations = 'maybe'");
+        assert!(msg.contains("enabled") && msg.contains("disabled"), "{msg}");
     }
 }
 

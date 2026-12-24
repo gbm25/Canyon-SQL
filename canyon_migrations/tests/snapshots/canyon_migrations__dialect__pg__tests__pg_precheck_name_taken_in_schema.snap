@@ -1,0 +1,7 @@
+---
+source: canyon_migrations/src/dialect/pg.rs
+expression: show(&st)
+---
+SELECT CAST(conname AS text) AS name FROM pg_catalog.pg_constraint WHERE conrelid = pg_catalog.to_regclass($1) AND (CAST(conname AS text) IN (CAST($2 AS text))) UNION SELECT CAST(c.relname AS text) AS name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $3 AND (CAST(c.relname AS text) IN (CAST($4 AS text)))
+  params: [Text("\"sports\".\"player\""), Text("player_name_ukey"), Text("sports"), Text("player_name_ukey")]
+  transactional: true

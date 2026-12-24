@@ -1,0 +1,7 @@
+---
+source: canyon_migrations/src/dialect/mysql.rs
+expression: show(&st)
+---
+SELECT NULL AS name FROM DUAL WHERE FALSE
+  params: []
+  transactional: true
