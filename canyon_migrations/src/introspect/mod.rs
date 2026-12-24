@@ -87,8 +87,10 @@ pub(crate) struct InnodbForeignKey {
 #[non_exhaustive]
 pub struct Catalog {
     /// The server's version. No planning rule reads it yet. We keep it for rules that will
-    /// depend on the version, and the tests use it to skip cases.
-    pub server: ServerVersion,
+    /// depend on the version, and the tests use it to skip cases. It's `None` when Canyon
+    /// can't read the version text. That doesn't stop the run, because nothing needs it.
+    /// A rule that does need it should take `None` as the oldest version we support.
+    pub server: Option<ServerVersion>,
     /// The connection's default schema (MySQL: its database).
     pub default_schema: String,
     /// The schemas we asked for, besides the default one, that exist.
@@ -378,7 +380,7 @@ fn seen_keys(model: &SchemaModel, default_schema: &str) -> Vec<String> {
 
 /// The answers of the first catalog query.
 pub(crate) struct Session {
-    pub(crate) server: ServerVersion,
+    pub(crate) server: Option<ServerVersion>,
     pub(crate) default_schema: String,
     pub(crate) no_backslash_escapes: bool,
     pub(crate) names: NameRules,

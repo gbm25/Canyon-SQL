@@ -127,11 +127,8 @@ impl Reader for PgReader {
         let version_num: String = get(row, S, "v")?;
         let default_schema = get::<Option<String>>(row, S, "s")?
             .ok_or_else(|| IntrospectError::decode(S, "no current schema (empty search_path)"))?;
-        let server = version::parse_pg(&version_num).ok_or_else(|| {
-            IntrospectError::decode(S, format_args!("can't parse `{version_num}`"))
-        })?;
         Ok(Session {
-            server,
+            server: version::logged(&version_num, version::parse_pg(&version_num)),
             default_schema,
             no_backslash_escapes: false,
             // Canyon quotes every name, so names are always compared exactly

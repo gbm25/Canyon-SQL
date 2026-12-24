@@ -119,11 +119,11 @@ mod tests {
 
     fn catalog(model: SchemaModel) -> Catalog {
         Catalog {
-            server: ServerVersion {
+            server: Some(ServerVersion {
                 major: 14,
                 minor: 0,
                 patch: 0,
-            },
+            }),
             default_schema: "public".into(),
             existing_schemas: Vec::new(),
             no_backslash_escapes: false,

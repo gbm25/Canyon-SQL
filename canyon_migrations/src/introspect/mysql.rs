@@ -321,11 +321,8 @@ impl Reader for MysqlReader {
         let version_text: String = required(row, S, 0)?;
         let default_schema: String = opt(row, S, 1)?
             .ok_or_else(|| IntrospectError::decode(S, "the connection has no database selected"))?;
-        let server = version::parse_mysql(&version_text).ok_or_else(|| {
-            IntrospectError::decode(S, format_args!("can't parse `{version_text}`"))
-        })?;
         Ok(Session {
-            server,
+            server: version::logged(&version_text, version::parse_mysql(&version_text)),
             default_schema,
             no_backslash_escapes: required::<i64>(row, S, 2)? == 1,
             names: NameRules::mysql(required::<i64>(row, S, 3)?),

@@ -1064,7 +1064,7 @@ db_test!(uniques_read_in_key_order, async |db| {
         .await?;
         assert_eq!(uniques(db, "i").await, [uq("i_a_ukey", &["a"])]);
         let catalog = read(db, &[]).await;
-        if catalog.server.major >= 15 {
+        if catalog.server.expect("the test server's version").major >= 15 {
             exec(
                 db,
                 &["CREATE TABLE n (id INT NOT NULL PRIMARY KEY, a INT NULL, \

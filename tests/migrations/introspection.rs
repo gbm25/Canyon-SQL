@@ -135,7 +135,7 @@ async fn reads_the_fixture(datasource: &str) -> CanyonResult<()> {
     );
 
     assert!(
-        catalog.server.major >= 8,
+        catalog.server.is_some_and(|v| v.major >= 8),
         "server version read: {:?}",
         catalog.server
     );

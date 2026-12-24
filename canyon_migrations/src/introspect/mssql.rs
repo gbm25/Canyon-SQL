@@ -145,10 +145,8 @@ impl Reader for MssqlReader {
             .first()
             .ok_or_else(|| IntrospectError::missing(S, "row"))?;
         let product = required(row, S, "v")?;
-        let server = version::parse_mssql(&product)
-            .ok_or_else(|| IntrospectError::decode(S, format_args!("can't parse `{product}`")))?;
         Ok(Session {
-            server,
+            server: version::logged(&product, version::parse_mssql(&product)),
             default_schema: required(row, S, "s")?,
             no_backslash_escapes: false,
             names: match int(row, S, "k")? {

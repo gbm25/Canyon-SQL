@@ -86,7 +86,8 @@ impl PrecheckResults {
 /// 7. change types and nullability
 /// 8. add primary keys and UNIQUE constraints
 /// 9. add identities, rebuild tables (SQL Server)
-/// 10. drop columns and tables
+/// 10. drop columns. No op drops a table. A SQL Server rebuild in phase 9 drops the old
+///     copy, but only after it copied every row.
 /// 11. add foreign keys
 pub(crate) fn phase(op: &Op) -> u8 {
     match op {

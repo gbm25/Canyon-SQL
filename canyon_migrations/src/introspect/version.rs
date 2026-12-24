@@ -2,6 +2,14 @@
 
 use crate::op::ServerVersion;
 
+/// The version, or `None` with the text in the debug log when we can't parse it.
+pub(crate) fn logged(text: &str, version: Option<ServerVersion>) -> Option<ServerVersion> {
+    if version.is_none() {
+        tracing::debug!(version = %text, "can't parse the server version");
+    }
+    version
+}
+
 /// `server_version_num`: `major * 10000 + minor` since PostgreSQL 10.
 #[cfg(feature = "postgres")]
 pub(crate) fn parse_pg(version_num: &str) -> Option<ServerVersion> {
