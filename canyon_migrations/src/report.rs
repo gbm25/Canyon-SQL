@@ -204,7 +204,7 @@ mod tests {
                 },
             ],
         };
-        insta::assert_snapshot!(report.to_string());
+        snapshot!(report.to_string());
     }
 
     #[test]
@@ -262,7 +262,7 @@ mod tests {
                 },
             ],
         };
-        insta::assert_snapshot!(report.to_string());
+        snapshot!(report.to_string());
     }
 
     #[test]

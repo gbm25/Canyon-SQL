@@ -10,6 +10,7 @@ use crate::model::same_columns;
 use crate::model::*;
 use canyon_core::types::SqlType;
 use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
 
 fn sql_type() -> impl Strategy<Value = SqlType> {
     prop_oneof![
@@ -738,13 +739,25 @@ fn cases() -> u32 {
         .unwrap_or(256)
 }
 
+/// The properties' settings. The seeds of past failures are in
+/// `tests/proptest-regressions`, with the snapshots and the rest of the test data.
+fn config() -> ProptestConfig {
+    ProptestConfig {
+        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/proptest-regressions/planning.txt"
+        )))),
+        ..ProptestConfig::with_cases(cases())
+    }
+}
+
 #[cfg(feature = "postgres")]
 mod postgres {
     use super::*;
     use canyon_core::query::querybuilder::syntax::dialect::PgDialect as D;
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(cases()))]
+        #![proptest_config(config())]
 
         #[test]
         fn no_changes_for_an_identical_model(m in model()) {
@@ -779,7 +792,7 @@ mod sql_server {
     use canyon_core::query::querybuilder::syntax::dialect::MsSql as D;
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(cases()))]
+        #![proptest_config(config())]
 
         #[test]
         fn no_changes_for_an_identical_model(m in model()) {
@@ -818,7 +831,7 @@ mod mysql {
     use canyon_core::query::querybuilder::syntax::dialect::MySql as D;
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(cases()))]
+        #![proptest_config(config())]
 
         #[test]
         fn no_changes_for_an_identical_model(m in model()) {
@@ -888,7 +901,7 @@ fn a_held_back_key_is_not_a_planner_bug() {
 /// A table without entity keeps a `BigInt` foreign key to a key the model turns into
 /// `Int`. The plan stops with `ForeignKeyNotRestorable { TypeChange }`, and that stop is
 /// real. The check used to call it a planner bug (the shrunk case is also in
-/// `proptest-regressions/planning/proptests.txt`).
+/// `tests/proptest-regressions/planning.txt`).
 #[test]
 fn an_unmanaged_key_left_on_the_old_type_stops_the_plan() {
     use SqlType::{BigInt, Bool, Int};

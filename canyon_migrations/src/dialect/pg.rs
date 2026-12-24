@@ -460,7 +460,7 @@ mod tests {
         for (name, p) in all_prechecks() {
             let st = PgDialect::precheck(&p, "main");
             assert!(st.transactional);
-            insta::assert_snapshot!(format!("pg_precheck_{name}"), show(&st));
+            snapshot!(format!("pg_precheck_{name}"), show(&st));
         }
     }
 
@@ -472,19 +472,19 @@ mod tests {
             ("latest_snapshot", PgDialect::latest_snapshot()),
         ] {
             assert!(st.transactional);
-            insta::assert_snapshot!(format!("pg_{name}"), show(&st));
+            snapshot!(format!("pg_{name}"), show(&st));
         }
     }
 
     #[test]
     fn lowering_snapshots() {
         for (name, op) in all_ops() {
-            insta::assert_snapshot!(
+            snapshot!(
                 format!("pg_{name}"),
                 render::<PgDialect>(&op, &actual(), "public")
             );
         }
-        insta::assert_snapshot!(
+        snapshot!(
             "pg_rebuild_table",
             render::<PgDialect>(&rebuild_op(), &actual(), "public")
         );
@@ -495,7 +495,7 @@ mod tests {
         for (name, op, actual) in
             edge_cases("integer", "character varying(100)", r#"pg_catalog."C""#)
         {
-            insta::assert_snapshot!(
+            snapshot!(
                 format!("pg_edge_{name}"),
                 render::<PgDialect>(&op, &actual, "public")
             );

@@ -40,3 +40,29 @@ pub(crate) fn introspected(mut t: TableDef) -> TableDef {
     }
     t
 }
+
+// Test data lives in `tests/`. A plain `insta::assert_snapshot!` (instead of `snapshot!`),
+// or a `proptest!` without `config()`, would write it next to the code again.
+#[test]
+fn test_data_stays_in_tests() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(
+        !root.join("proptest-regressions").exists(),
+        "proptest seeds go in tests/proptest-regressions (use `config()`)"
+    );
+    let mut dirs = vec![root.join("src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                assert_ne!(
+                    path.file_name().unwrap(),
+                    "snapshots",
+                    "snapshots go in tests/snapshots (use `snapshot!`): {}",
+                    path.display()
+                );
+                dirs.push(path);
+            }
+        }
+    }
+}

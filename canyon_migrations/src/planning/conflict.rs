@@ -1340,7 +1340,7 @@ mod tests {
     #[test]
     fn conflict_messages() {
         let conflicts = every_conflict();
-        insta::assert_snapshot!(
+        snapshot!(
             ConflictReport {
                 datasource: "postgres_docker",
                 conflicts: &conflicts
@@ -1398,7 +1398,7 @@ mod tests {
             name: id("player_league_fkey"),
             target: q("league"),
         };
-        insta::assert_snapshot!(format!(
+        snapshot!(format!(
             "{i}\n{w}\n{}\n{unchecked}\n{no_view}\n{dropped}\n{left}\n{name}\n{guess}\n{rebuilt}\n{masks}\n{references}",
             Info::Unmanaged { table: q("old_t") }
         ));

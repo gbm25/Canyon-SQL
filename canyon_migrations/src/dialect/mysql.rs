@@ -630,7 +630,7 @@ mod tests {
         for (name, p) in all_prechecks() {
             let st = MySql::precheck(&p, "main");
             assert!(st.transactional);
-            insta::assert_snapshot!(format!("mysql_precheck_{name}"), show(&st));
+            snapshot!(format!("mysql_precheck_{name}"), show(&st));
         }
     }
 
@@ -642,19 +642,19 @@ mod tests {
             ("latest_snapshot", MySql::latest_snapshot()),
         ] {
             assert!(st.transactional);
-            insta::assert_snapshot!(format!("mysql_{name}"), show(&st));
+            snapshot!(format!("mysql_{name}"), show(&st));
         }
     }
 
     #[test]
     fn lowering_snapshots() {
         for (name, op) in all_ops() {
-            insta::assert_snapshot!(
+            snapshot!(
                 format!("mysql_{name}"),
                 render::<MySql>(&op, &actual(None), "canyon")
             );
         }
-        insta::assert_snapshot!(
+        snapshot!(
             "mysql_rebuild_table",
             render::<MySql>(&rebuild_op(), &actual(None), "canyon")
         );
@@ -663,7 +663,7 @@ mod tests {
     #[test]
     fn edge_case_snapshots() {
         for (name, op, actual) in edge_cases("int", "varchar(100)", "latin1_bin") {
-            insta::assert_snapshot!(
+            snapshot!(
                 format!("mysql_edge_{name}"),
                 render::<MySql>(&op, &actual, "canyon")
             );
@@ -675,7 +675,7 @@ mod tests {
         for (label, default) in [("expr", expr("now()")), ("literal", literal("it's"))] {
             for (name, op) in all_ops() {
                 if matches!(name, "alter_column_type" | "set_not_null" | "drop_not_null") {
-                    insta::assert_snapshot!(
+                    snapshot!(
                         format!("mysql_{name}_with_{label}_default"),
                         render::<MySql>(&op, &actual(Some(default.clone())), "canyon")
                     );

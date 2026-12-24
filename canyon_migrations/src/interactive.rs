@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn every_question_reads_plainly() {
         let text: Vec<String> = all_questions().iter().map(render).collect();
-        insta::assert_snapshot!(text.join("\n---\n"));
+        snapshot!(text.join("\n---\n"));
     }
 
     #[test]

@@ -753,7 +753,7 @@ mod tests {
     #[test]
     fn messages() {
         let text: Vec<String> = all().iter().map(ToString::to_string).collect();
-        insta::assert_snapshot!(text.join("\n---\n"));
+        snapshot!(text.join("\n---\n"));
     }
 
     #[test]

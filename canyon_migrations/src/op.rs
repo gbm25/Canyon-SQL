@@ -523,7 +523,7 @@ mod tests {
         let lines: Vec<String> = (ops.into_iter())
             .map(|(name, op)| format!("{name}: {}", op.describe()))
             .collect();
-        insta::assert_snapshot!(lines.join("\n"));
+        snapshot!(lines.join("\n"));
     }
 
     #[test]

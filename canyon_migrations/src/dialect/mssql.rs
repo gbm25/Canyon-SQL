@@ -580,7 +580,7 @@ mod tests {
         for (name, p) in all_prechecks() {
             let st = MsSql::precheck(&p, "main");
             assert!(st.transactional);
-            insta::assert_snapshot!(format!("mssql_precheck_{name}"), show(&st));
+            snapshot!(format!("mssql_precheck_{name}"), show(&st));
         }
     }
 
@@ -592,19 +592,19 @@ mod tests {
             ("latest_snapshot", MsSql::latest_snapshot()),
         ] {
             assert!(st.transactional);
-            insta::assert_snapshot!(format!("mssql_{name}"), show(&st));
+            snapshot!(format!("mssql_{name}"), show(&st));
         }
     }
 
     #[test]
     fn lowering_snapshots() {
         for (name, op) in all_ops() {
-            insta::assert_snapshot!(
+            snapshot!(
                 format!("mssql_{name}"),
                 render::<MsSql>(&op, &actual(None), "dbo")
             );
         }
-        insta::assert_snapshot!(
+        snapshot!(
             "mssql_rebuild_table",
             render::<MsSql>(&rebuild_op(), &actual(None), "dbo")
         );
@@ -613,7 +613,7 @@ mod tests {
     #[test]
     fn edge_case_snapshots() {
         for (name, op, actual) in edge_cases("int", "nvarchar(100)", "Latin1_General_BIN") {
-            insta::assert_snapshot!(
+            snapshot!(
                 format!("mssql_edge_{name}"),
                 render::<MsSql>(&op, &actual, "dbo")
             );
@@ -628,7 +628,7 @@ mod tests {
                 name,
                 "drop_column" | "alter_column_type" | "set_not_null" | "drop_not_null"
             ) {
-                insta::assert_snapshot!(
+                snapshot!(
                     format!("mssql_{name}_with_default"),
                     render::<MsSql>(&op, &actual(default.clone()), "dbo")
                 );

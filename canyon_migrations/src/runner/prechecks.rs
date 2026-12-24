@@ -271,7 +271,7 @@ mod tests {
         let text: Vec<String> = (batches::<D>(&prechecks, "main").iter())
             .map(|b| format!("{:?}: {}", b.answer, show(&b.statement)))
             .collect();
-        insta::assert_snapshot!(name, text.join("\n\n"));
+        snapshot!(name, text.join("\n\n"));
     }
 
     #[cfg(feature = "postgres")]

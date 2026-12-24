@@ -10,6 +10,18 @@
 // Only what the facade, the generated code and tests/ use is `pub`. The lint flags the rest
 #![warn(unreachable_pub)]
 
+// The snapshot tests keep their files in `tests/snapshots`, so `src` only has code.
+// It's a macro so insta still names each file after the test that wrote it.
+#[cfg(test)]
+macro_rules! snapshot {
+    ($($args:tt)*) => {
+        insta::with_settings!(
+            { snapshot_path => concat!(env!("CARGO_MANIFEST_DIR"), "/tests/snapshots") },
+            { insta::assert_snapshot!($($args)*) }
+        )
+    };
+}
+
 // No promise of a public API yet, so everything is hidden until the API is decided
 /// Plan and apply the migrations over every datasource with migrations enabled.
 #[doc(hidden)]

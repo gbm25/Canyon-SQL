@@ -574,7 +574,7 @@ mod tests {
         fn history_sql_has_only_placeholders() {
             let ok = insert_history::<PgDialect>(&row(None));
             let failed = insert_history::<PgDialect>(&row(Some("boom")));
-            insta::assert_snapshot!(format!("{}\n{}", ok.sql, failed.sql));
+            snapshot!(format!("{}\n{}", ok.sql, failed.sql));
             assert_eq!(ok.params.len(), 8);
             assert_eq!(failed.params.len(), 9);
         }
