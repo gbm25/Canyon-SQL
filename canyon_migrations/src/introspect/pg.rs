@@ -1,7 +1,7 @@
-//! PostgreSQL catalog: `pg_attribute` / `pg_constraint`.
+//! The PostgreSQL catalog: `pg_attribute` and `pg_constraint`.
 //!
-//! Every function is called as `pg_catalog.<name>`: an unqualified call can resolve to a
-//! function another role created on the search path.
+//! We call every function as `pg_catalog.<name>`. A call without the schema could end up
+//! in a function another role created on the search path.
 
 use super::{IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
 use super::{bind_list, key, schema_filter, version};
@@ -13,11 +13,11 @@ use tokio_postgres::Row;
 
 pub(super) struct PgReader;
 
-// `SHOW server_version_num` can't be selected next to another column
+// `SHOW server_version_num` can't go in a SELECT with another column, so we use `current_setting`
 const VERSION: &str = "SELECT pg_catalog.current_setting('server_version_num') AS v, \
     pg_catalog.current_schema()::text AS s";
 
-// Generated columns keep their expression in pg_attrdef too: it isn't a default
+// Generated columns also keep their expression in pg_attrdef, but it isn't a default
 const COLUMNS: &str = "SELECT n.nspname::text AS schema_name, c.relname::text AS table_name, \
     a.attname::text AS column_name, t.typname::text AS type_name, \
     pg_catalog.format_type(a.atttypid, a.atttypmod) AS raw_type, a.atttypmod AS typmod, \
@@ -35,7 +35,7 @@ const COLUMNS: &str = "SELECT n.nspname::text AS schema_name, c.relname::text AS
       ON d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.attgenerated = '' \
     LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation \
     LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace";
-// A partitioned table is one table: its partitions are left out
+// A partitioned table is one table, so we leave its partitions out
 const COLUMNS_TAIL: &str = " AND c.relkind IN ('r', 'p') AND NOT c.relispartition \
     AND a.attnum > 0 AND NOT a.attisdropped ORDER BY 1, 2, a.attnum";
 
@@ -57,7 +57,7 @@ const KEYS: &str = "SELECT n.nspname::text AS schema_name, c.relname::text AS ta
       CASE WHEN con.condeferrable THEN 'DEFERRABLE' END, \
       CASE WHEN (pg_catalog.to_jsonb(con) ->> 'conenforced') = 'false' THEN 'NOT ENFORCED' \
         WHEN NOT con.convalidated THEN 'NOT VALID' END), '') END AS fk_options";
-// Altering a table takes owning it (or a role that does) and the right to use its schema
+// To alter a table you must own it (or be in a role that does) and be allowed to use its schema
 const ALTERABLE: &str = ", pg_catalog.pg_has_role(c.relowner, 'USAGE') \
     AND pg_catalog.has_schema_privilege(n.oid, 'USAGE') AS alterable";
 const KEYS_FROM: &str = " FROM pg_catalog.pg_constraint con \
@@ -65,20 +65,20 @@ const KEYS_FROM: &str = " FROM pg_catalog.pg_constraint con \
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
     LEFT JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid \
     LEFT JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace";
-// A deferrable UNIQUE can't be a foreign key's target: left out
+// A deferrable UNIQUE can't be the target of a foreign key, so we leave it out
 const KEYS_TAIL: &str = " AND con.contype IN ('p', 'f', 'u') \
     AND NOT (con.contype = 'u' AND con.condeferrable) AND NOT c.relispartition \
     ORDER BY 1, 2, 3";
 
 const SCHEMA_COLUMN: &str = "n.nspname::text";
 
-// A partition's copy of its table's key (`conparentid`) is left out with the partition
+// A partition has a copy of its table's key (`conparentid`), and we leave it out with the partition
 const INCOMING_TABLES: &str = " AND c.oid IN (SELECT con.conrelid FROM pg_catalog.pg_constraint con \
     JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid \
     JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace \
     WHERE con.contype = 'f' AND con.conparentid = 0 AND rn.nspname::text IN ";
 
-/// ` WHERE <schema> NOT IN (…)`: the tables outside the wanted schemas.
+/// ` WHERE <schema> NOT IN (…)`: the tables outside the schemas we want.
 fn outside(w: &mut DdlWriter<PgDialect>, schemas: &[String]) {
     w.raw(" WHERE ").raw(SCHEMA_COLUMN).raw(" NOT IN ");
     bind_list(w, schemas);
@@ -98,7 +98,7 @@ fn get<'a, T: tokio_postgres::types::FromSql<'a>>(
         .map_err(|e| IntrospectError::decode(stage, format_args!("`{column}`: {e}")))
 }
 
-/// Length and fractional digits from `atttypmod`.
+/// The length and the digits of the fractions of a second, from `atttypmod`.
 fn native(type_name: String, typmod: i32, raw: &str) -> NativeType {
     let (length, precision) = match type_name.as_str() {
         "varchar" | "bpchar" if typmod >= 4 => {
@@ -134,7 +134,7 @@ impl Reader for PgReader {
             server,
             default_schema,
             no_backslash_escapes: false,
-            // Canyon quotes every name: always compared exactly
+            // Canyon quotes every name, so names are always compared exactly
             names: NameRules::default(),
         })
     }
@@ -190,7 +190,7 @@ impl Reader for PgReader {
         w.raw(")").raw(COLUMNS_TAIL);
     }
 
-    // One database's catalog, already filtered by schema: no need to name the tables
+    // The catalog of one database, already filtered by schema, so we don't need to name the tables
     fn incoming_keys_query(w: &mut DdlWriter<PgDialect>, schemas: &[String], _: &[(&str, &str)]) {
         w.raw(KEYS).raw(ALTERABLE).raw(KEYS_FROM);
         outside(w, schemas);
@@ -308,8 +308,8 @@ mod tests {
         assert_eq!(st.params.len(), 2);
     }
 
-    /// UNIQUE constraints are read, but not deferrable ones: those can't be a foreign
-    /// key's target.
+    /// We read UNIQUE constraints, but not deferrable ones, because those can't be the
+    /// target of a foreign key.
     #[test]
     fn keys_include_unique_constraints_but_not_deferrable_ones() {
         let mut w = DdlWriter::<PgDialect>::new();
@@ -348,8 +348,8 @@ mod tests {
         }
     }
 
-    /// The foreign keys from the tables outside the wanted schemas that point into them,
-    /// with the right to alter their tables; the columns of only those tables.
+    /// The foreign keys from tables outside the wanted schemas that point into them, with
+    /// the right to alter their tables, and only the columns of those tables.
     #[test]
     fn incoming_keys_and_their_columns() {
         let schemas = ["public".to_owned(), "s1".to_owned()];
@@ -386,8 +386,8 @@ mod tests {
         );
         assert_eq!(st.params.len(), 4);
 
-        // The tables of the wanted schemas too: one without an entity may belong to
-        // another role
+        // The tables of the wanted schemas get the right too, because one without an
+        // entity may belong to another role
         let mut w = DdlWriter::<PgDialect>::new();
         PgReader::keys_query(&mut w, &schemas);
         assert!(w.finish().sql.contains(ALTERABLE));

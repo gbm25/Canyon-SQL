@@ -1,5 +1,5 @@
-//! Reads the database's real schema into the model: tables, columns, defaults, primary
-//! and foreign keys, UNIQUE constraints, plus the server version. Read-only.
+//! Reads the real schema of the database into the model: tables, columns, defaults,
+//! primary and foreign keys, UNIQUE constraints, and the server version. It only reads.
 
 #[cfg(feature = "mssql")]
 mod mssql;
@@ -29,10 +29,10 @@ use std::fmt;
 use crate::dialect::SNAPSHOT_TABLE;
 use crate::memory::{HISTORY_TABLE, LEGACY_TABLE};
 
-/// Tables Canyon keeps for itself in the default schema: never part of the user's model.
+/// Tables Canyon keeps for itself in the default schema. They're never part of the user's model.
 pub(crate) const CANYON_TABLES: [&str; 3] = [SNAPSHOT_TABLE, HISTORY_TABLE, LEGACY_TABLE];
 
-/// One column as a catalog reports it.
+/// One column, as a catalog shows it.
 #[derive(Debug, Clone)]
 pub(crate) struct RawColumn {
     pub(crate) schema: String,
@@ -52,7 +52,7 @@ pub(crate) enum KeyKind {
     Unique,
 }
 
-/// One row per key column. `ordinal` starts at 1.
+/// One row for each column of a key. `ordinal` starts at 1.
 #[derive(Debug, Clone)]
 pub(crate) struct RawKey {
     pub(crate) schema: String,
@@ -64,15 +64,15 @@ pub(crate) struct RawKey {
     pub(crate) ref_schema: Option<String>,
     pub(crate) ref_table: Option<String>,
     pub(crate) ref_column: Option<String>,
-    /// A foreign key's options Canyon doesn't write (see [`ForeignKeyExtra`]).
+    /// The options of a foreign key that Canyon doesn't write (see [`ForeignKeyExtra`]).
     pub(crate) fk_options: Option<String>,
-    /// The connection may alter the key's table.
+    /// The connection is allowed to alter the key's table.
     pub(crate) alterable: bool,
 }
 
-/// MySQL: a foreign key `INNODB_FOREIGN` lists, with its names in the database (the
-/// default schema as `None`). The ones the catalog views didn't show are on tables the
-/// login has no right on.
+/// MySQL: a foreign key that `INNODB_FOREIGN` lists, with its names as the database has
+/// them (the default schema as `None`). The ones the catalog views didn't show are on
+/// tables the login has no right on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InnodbForeignKey {
     pub(crate) table: QualifiedName,
@@ -86,27 +86,27 @@ pub(crate) struct InnodbForeignKey {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Catalog {
-    /// The server's version. No planning rule reads it yet: kept for rules that depend
-    /// on the version, and the tests skip cases with it.
+    /// The server's version. No planning rule reads it yet. We keep it for rules that will
+    /// depend on the version, and the tests use it to skip cases.
     pub server: ServerVersion,
     /// The connection's default schema (MySQL: its database).
     pub default_schema: String,
-    /// The schemas asked for besides the default one that exist.
+    /// The schemas we asked for, besides the default one, that exist.
     pub existing_schemas: Vec<Ident>,
-    /// MySQL's `NO_BACKSLASH_ESCAPES` sql_mode; always false on the other backends.
+    /// MySQL's `NO_BACKSLASH_ESCAPES` sql_mode. Always false on the other backends.
     pub no_backslash_escapes: bool,
-    /// How the server compares names. Where it ignores case, the run lines up the names
-    /// read here with the entities' spelling before it plans.
+    /// How the server compares names. Where it ignores case, the run gives the names read
+    /// here the entities' spelling before it plans.
     pub names: NameRules,
-    /// Which of Canyon's own tables exist in the default schema, sorted. They are not in
+    /// Which of Canyon's own tables exist in the default schema, sorted. They aren't in
     /// `model`.
     pub canyon_tables: Vec<String>,
-    /// The tables of the asked schemas, plus the tables of any other schema with a
-    /// foreign key into them: those come with that key and its columns only.
+    /// The tables of the schemas we asked for, plus the tables of any other schema with a
+    /// foreign key into them. Those only come with that key and its columns.
     ///
     /// Where `names` ignores case, the runner gives these names the entities' spelling
-    /// before it plans: compare them with names the server returns through `names`
-    /// (`NameRules::same_table` / `same_column`), never with `==`.
+    /// before it plans. So compare them with names the server returns through `names`
+    /// (`NameRules::same_table` or `same_column`), never with `==`.
     pub model: SchemaModel,
 }
 
@@ -159,11 +159,11 @@ impl IntrospectError {
 }
 
 /// The real schema: the connection's default schema plus `schemas` (the other ones the
-/// entities use; may be empty), and the server version.
+/// entities use, maybe none), and the server version.
 ///
-/// Run it under the migration lock and with no DDL transaction open: each catalog query
-/// may go to another pooled connection, so the reads share no snapshot, and on SQL Server
-/// they wait for another session's uncommitted DDL.
+/// Run it under the migration lock when you can, and with no DDL transaction open. When
+/// `conn` is a pool, each catalog query may go to a different connection, so the reads
+/// don't share a snapshot. On SQL Server they wait for another session's uncommitted DDL.
 ///
 /// # Errors
 /// A catalog query fails, or returns something that can't be read.
@@ -182,7 +182,7 @@ pub async fn introspect(
     }
 }
 
-/// Runs `statement`, a query whose rows are one text column `name`, and returns them.
+/// Runs `statement`, a query whose rows have one text column `name`, and returns them.
 ///
 /// # Errors
 /// The query fails, or its rows can't be read as text.
@@ -203,7 +203,7 @@ pub(crate) async fn read_names(
     }
 }
 
-/// Runs `statement`, a query of one row of `BIGINT` columns, and returns them in order.
+/// Runs `statement`, a query that returns one row of `BIGINT` columns, and returns them in order.
 ///
 /// # Errors
 /// The query fails, or its row can't be read as numbers.
@@ -224,7 +224,7 @@ pub(crate) async fn read_counts(
     }
 }
 
-/// Runs `statement`, a query whose rows are an integer `k` and a text `name`, and
+/// Runs `statement`, a query whose rows have an integer `k` and a text `name`, and
 /// returns them.
 ///
 /// # Errors
@@ -246,15 +246,15 @@ pub(crate) async fn read_keyed_names(
     }
 }
 
-/// MySQL: the foreign keys into `tables` (database names) that the database has and
-/// `catalog` doesn't show, the ones on tables the login has no right on, read from
-/// `INNODB_FOREIGN`. Empty on the other backends, which show those keys or roll back.
-/// `Err` when it can't be read (newer servers ask for PROCESS): the plan runs as it would
-/// without this check, with a warning.
+/// MySQL: the foreign keys into `tables` that the database has but `catalog` doesn't show,
+/// because they're on tables the login has no right on. We read them from
+/// `INNODB_FOREIGN`. Empty on the other backends: PostgreSQL shows those keys, and SQL
+/// Server rolls back if a statement breaks one. `Err` when it can't be read (newer servers
+/// need PROCESS). Then the plan runs like it would without this check, with a warning.
 ///
 /// # Errors
-/// The query fails for another reason, or returns something that can't be read: the run
-/// stops rather than go on unchecked.
+/// The query fails for another reason, or returns something we can't read. Then the run
+/// stops instead of going on without the check.
 #[cfg_attr(not(feature = "mysql"), allow(unused_variables))]
 pub(crate) async fn hidden_foreign_keys(
     conn: &impl DbConnection,
@@ -278,8 +278,8 @@ async fn hidden_mysql_keys(
 ) -> Result<Result<Vec<InnodbForeignKey>, Unreadable>, IntrospectError> {
     const STAGE: &str = "foreign keys in INNODB_FOREIGN";
     let default = catalog.default_schema.as_str();
-    // InnoDB keeps the names in lower case where the server ignores case for them: bind
-    // them that way, the model has the entities' spelling
+    // Where the server ignores case, InnoDB keeps the names in lower case, so we bind them
+    // that way. The model has the entities' spelling
     let asked: Vec<(String, QualifiedName)> = (tables.iter())
         .map(|t| {
             let schema = t.schema.as_ref().map_or(default, Ident::as_str);
@@ -325,8 +325,8 @@ async fn hidden_mysql_keys(
     Ok(Ok(keys))
 }
 
-/// The columns each key points at in the model's spelling: column names ignore case on
-/// MySQL, and the model may spell them otherwise than InnoDB stored them.
+/// Gives the columns each key points to the model's spelling. Column names ignore case on
+/// MySQL, and the model may spell them differently from how InnoDB stored them.
 #[cfg(feature = "mysql")]
 fn respell_ref_columns(keys: &mut [InnodbForeignKey], model: &SchemaModel, names: NameRules) {
     for key in keys {
@@ -347,13 +347,13 @@ fn respell_ref_columns(keys: &mut [InnodbForeignKey], model: &SchemaModel, names
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
 pub(crate) enum Unreadable {
-    /// The login may not (1227: no PROCESS; 1142, 1044: no right).
+    /// The login isn't allowed (1227: no PROCESS, 1142 and 1044: no right).
     NoRight,
     /// The server has no such table (1109).
     NoView,
 }
 
-/// `Some` when `error` says `INNODB_FOREIGN` can't be read; any other error is `None`.
+/// `Some` when `error` says `INNODB_FOREIGN` can't be read. Any other error is `None`.
 #[cfg(feature = "mysql")]
 fn unreadable(error: &CanyonError) -> Option<Unreadable> {
     match server_code(error)? {
@@ -363,8 +363,8 @@ fn unreadable(error: &CanyonError) -> Option<Unreadable> {
     }
 }
 
-/// `db/name` of every named foreign key `model` has, as `INNODB_FOREIGN` writes its `ID`
-/// (key names are unique per database on MySQL).
+/// `db/name` of every foreign key with a name in `model`, like `INNODB_FOREIGN` writes its
+/// `ID` (on MySQL key names are unique in each database).
 #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
 fn seen_keys(model: &SchemaModel, default_schema: &str) -> Vec<String> {
     (model.tables.iter())
@@ -376,7 +376,7 @@ fn seen_keys(model: &SchemaModel, default_schema: &str) -> Vec<String> {
         .collect()
 }
 
-/// The first catalog query's answers.
+/// The answers of the first catalog query.
 pub(crate) struct Session {
     pub(crate) server: ServerVersion,
     pub(crate) default_schema: String,
@@ -384,47 +384,47 @@ pub(crate) struct Session {
     pub(crate) names: NameRules,
 }
 
-/// One backend's catalog queries and how to read their rows.
+/// The catalog queries of one backend, and how to read their rows.
 pub(crate) trait Reader {
     type Dialect: DdlDialect;
 
-    /// Version, default schema, the backend's flags and how it compares names, in one row.
+    /// The version, the default schema, the backend's flags and how it compares names, in one row.
     const VERSION: &'static str;
-    /// Head of the query for the asked schemas that exist, followed by the bound list.
+    /// The start of the query for the asked schemas that exist. The bound list goes after it.
     const SCHEMAS: &'static str;
 
     fn session(rows: &CanyonRows) -> Result<Session, IntrospectError>;
-    /// The columns query, filtered to `schemas` (the default one first).
+    /// The columns query, filtered on `schemas` (the default one first).
     fn columns_query(w: &mut DdlWriter<Self::Dialect>, schemas: &[String]);
     fn columns(rows: &CanyonRows) -> Result<Vec<RawColumn>, IntrospectError>;
-    /// The keys query, filtered like the columns one.
+    /// The keys query, filtered like the columns query.
     fn keys_query(w: &mut DdlWriter<Self::Dialect>, schemas: &[String]);
     fn keys(rows: &CanyonRows) -> Result<Vec<RawKey>, IntrospectError>;
-    /// The foreign keys of the tables outside `schemas` that point at a table in them,
-    /// rows like the keys query's. `tables`: (schema, table) of each table read in them.
+    /// The foreign keys of tables outside `schemas` that point to a table in them, with
+    /// rows like the keys query's. `tables` has (schema, table) of each table we read in them.
     fn incoming_keys_query(
         w: &mut DdlWriter<Self::Dialect>,
         schemas: &[String],
         tables: &[(&str, &str)],
     );
-    /// The columns query for the tables of `keys` (what the query above found).
+    /// The columns query for the tables of `keys`, which the query above found.
     fn incoming_columns_query(
         w: &mut DdlWriter<Self::Dialect>,
         schemas: &[String],
         keys: &[RawKey],
     );
-    /// The rows of a query of one text column `name` (the schemas query's, a precheck's).
+    /// The rows of a query with one text column `name` (the schemas query, a precheck).
     fn names(rows: &CanyonRows, stage: &'static str) -> Result<Vec<String>, IntrospectError>;
-    /// The one row of a query of `BIGINT` columns, in order (a batch of count prechecks).
+    /// The only row of a query with `BIGINT` columns, in order (a batch of count prechecks).
     fn counts(rows: &CanyonRows, stage: &'static str) -> Result<Vec<i64>, IntrospectError>;
-    /// The rows of a query of an integer `k` and a text `name` (a batch of name prechecks).
+    /// The rows of a query with an integer `k` and a text `name` (a batch of name prechecks).
     fn keyed_names(
         rows: &CanyonRows,
         stage: &'static str,
     ) -> Result<Vec<(usize, String)>, IntrospectError>;
 }
 
-/// A batch row's `k`, the place of its precheck in the batch.
+/// The `k` of a batch row, the position of its precheck in the batch.
 pub(crate) fn key<T: TryInto<usize> + Copy + fmt::Display>(
     k: T,
     stage: &'static str,
@@ -434,7 +434,7 @@ pub(crate) fn key<T: TryInto<usize> + Copy + fmt::Display>(
     })
 }
 
-// Each stage decodes in its own block, so its rows are gone before the next query
+// Each stage reads its rows in its own block, so they're dropped before the next query
 async fn read<R: Reader>(
     conn: &impl DbConnection,
     schemas: &[Ident],
@@ -444,8 +444,8 @@ async fn read<R: Reader>(
         w.raw(R::VERSION);
         R::session(&run(conn, &w.finish(), "version").await?)?
     };
-    // The default schema as read above, bound: the server's own `current_schema()` could
-    // answer differently on another pooled connection
+    // We bind the default schema we read above. The server's own `current_schema()` could
+    // answer something else on another connection of the pool
     let wanted: Vec<String> = std::iter::once(session.default_schema.clone())
         .chain(schemas.iter().map(ToString::to_string))
         .collect();
@@ -459,8 +459,8 @@ async fn read<R: Reader>(
         R::keys_query(&mut w, &wanted);
         R::keys(&run(conn, &w.finish(), "keys").await?)?
     };
-    // Foreign keys from any other schema into the wanted ones: a plan that drops what
-    // they reference has to see them. Their tables come with those keys' columns only
+    // Foreign keys from any other schema into the ones we want. A plan that drops what
+    // they point to has to see them. Their tables only come with the columns of those keys
     let mut tables: Vec<(&str, &str)> = (columns.iter())
         .map(|c| (c.schema.as_str(), c.table.as_str()))
         .collect();
@@ -515,8 +515,8 @@ async fn read<R: Reader>(
     })
 }
 
-/// The columns of `theirs` that a key of `keys` uses: a table outside the model comes
-/// with what its foreign keys need, nothing Canyon could diff.
+/// The columns of `theirs` that a key of `keys` uses. A table outside the model only
+/// comes with what its foreign keys need, nothing Canyon could compare.
 fn key_columns_only(theirs: Vec<RawColumn>, keys: &[RawKey]) -> Vec<RawColumn> {
     (theirs.into_iter())
         .filter(|c| {
@@ -549,7 +549,7 @@ pub(crate) fn bind_list<D: DdlDialect>(w: &mut DdlWriter<D>, names: &[String]) {
     w.raw(")");
 }
 
-/// `((<a1>, <b1>), (<a2>, <b2>), …)` with the values bound: for a row-value `IN`.
+/// `((<a1>, <b1>), (<a2>, <b2>), …)` with the values bound, for an `IN` on several columns.
 #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
 pub(crate) fn bind_rows<D: DdlDialect, const N: usize>(w: &mut DdlWriter<D>, rows: &[[&str; N]]) {
     w.raw("(");
@@ -566,7 +566,7 @@ pub(crate) fn bind_rows<D: DdlDialect, const N: usize>(w: &mut DdlWriter<D>, row
     w.raw(")");
 }
 
-/// ` WHERE <column> IN (…)` over the wanted schemas.
+/// ` WHERE <column> IN (…)` over the schemas we want.
 pub(crate) fn schema_filter<D: DdlDialect>(
     w: &mut DdlWriter<D>,
     column: &'static str,
@@ -583,10 +583,11 @@ fn qualify(default_schema: &str, schema: &str, table: &str) -> QualifiedName {
     }
 }
 
-/// Raw catalog rows to the model. Leaves Canyon's own tables out of the default schema.
+/// Turns the catalog rows into the model. It leaves Canyon's own tables in the default
+/// schema out.
 ///
 /// # Errors
-/// A foreign key row without its referenced table or column.
+/// A foreign key row without the table or column it points to.
 pub(crate) fn build_model(
     default_schema: &str,
     columns: Vec<RawColumn>,
@@ -680,7 +681,7 @@ pub(crate) fn build_model(
         }
     }
 
-    // Only a single-column key is an identity in the model
+    // In the model only a key of one column can be an identity
     for table in tables.values_mut() {
         if let Some(pk) = table.primary_key.as_mut()
             && let [column] = pk.columns.as_slice()
@@ -931,7 +932,7 @@ mod tests {
                 key((P, "t"), "t_ab_hand", KeyKind::Unique, "a", 2, None),
                 key((P, "t"), "t_ab_hand", KeyKind::Unique, "b", 1, None),
                 key((P, "t"), "t_a_ukey", KeyKind::Unique, "a", 1, None),
-                // A table Canyon keeps for itself stays out, uniques included
+                // A table Canyon keeps for itself stays out, with its UNIQUEs
                 key(
                     (P, "canyon_migration_history"),
                     "h_ukey",
@@ -975,8 +976,8 @@ mod tests {
         ));
     }
 
-    /// A table outside the model with a foreign key into it: only that key's columns,
-    /// its options and the right to alter it come along.
+    /// A table outside the model with a foreign key into it. Only the key's columns, its
+    /// options and the right to alter it come with it.
     #[test]
     fn a_foreign_key_from_another_schema_brings_its_columns_only() {
         let id = Ident::from_catalog;
@@ -1044,7 +1045,7 @@ mod tests {
             name: Some(id("t2_fkey")),
             ..ForeignKey::new(vec![id("r")], q("t0"), vec![id("id")])
         });
-        // No name: nothing to compare
+        // No name, so nothing to compare
         t2.foreign_keys
             .push(ForeignKey::new(vec![id("r")], q("t0"), vec![id("id")]));
         let model = SchemaModel::from_tables(vec![t1, t2]).unwrap();
@@ -1053,8 +1054,8 @@ mod tests {
         assert_eq!(seen, ["s1/seen_fkey", "shop-prod/t2_fkey"]);
     }
 
-    /// No right to read `INNODB_FOREIGN`, or no such table: today's behaviour. Anything
-    /// else (a lost connection) stops the run.
+    /// No right to read `INNODB_FOREIGN`, or no such table: the plan goes on with a
+    /// warning. Any other error (a lost connection) stops the run.
     #[cfg(feature = "mysql")]
     #[test]
     fn only_a_missing_right_skips_the_innodb_check() {

@@ -1,4 +1,4 @@
-//! The datasources to migrate, and the order their locks are taken in.
+//! The datasources to migrate, and the order we take their locks in.
 
 use crate::error::MigrationError;
 use crate::memory::DATASOURCE_MAX_LEN;
@@ -7,12 +7,12 @@ use canyon_core::canyon::Canyon;
 use canyon_core::connection::datasources::DatasourceConfig;
 use canyon_core::connection::db_connector::DatabaseConnector;
 
-/// Which database a datasource points at: backend, host (lowercase), effective port and
-/// name. Its order is the order in which the locks are taken. The default value (unknown,
-/// port 0) keeps the configured order.
+/// Which database a datasource points at: backend, host (lowercase), the port it really
+/// connects to, and database name. We take the locks sorted by it. The default value
+/// (unknown, port 0) keeps the configured order.
 ///
-/// Host names are compared as written: `localhost` and `127.0.0.1` count as two
-/// databases, they are not resolved.
+/// Host names are compared as written, we don't resolve them: `localhost` and
+/// `127.0.0.1` count as two databases.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DbIdentity {
     db_type: String,
@@ -23,7 +23,7 @@ pub struct DbIdentity {
 
 impl DbIdentity {
     /// The database `ds` points at. A datasource without `port` gets its backend's
-    /// default port, the one it connects to.
+    /// default port, because that's the one it connects to.
     pub fn of(ds: &DatasourceConfig) -> Self {
         Self {
             db_type: format!("{:?}", ds.get_db_type()),
@@ -39,16 +39,16 @@ pub struct Target<'a> {
     pub datasource: &'a str,
     pub conn: &'a DatabaseConnector,
     pub settings: MigrationsConfig,
-    /// The database behind `conn`, for the order of the locks ([`DbIdentity::of`]).
+    /// The database behind `conn`, to sort the locks ([`DbIdentity::of`]).
     pub identity: DbIdentity,
 }
 
-/// The datasources of `canyon.toml` with migrations enabled, in their order.
+/// The datasources in `canyon.toml` with migrations enabled, in their order.
 ///
 /// # Errors
-/// [`MigrationError::Config`] for an enabled datasource with no name, a name longer than
-/// the history table takes, no connection, or that points at the same database as an
-/// earlier one (each would wait for the other's lock).
+/// [`MigrationError::Config`] for an enabled datasource with no name, with a name longer
+/// than the history table can store, with no connection, or that points at the same
+/// database as an earlier one (each one would wait for the other's lock).
 pub(super) fn configured_targets(
     canyon: &'static Canyon,
 ) -> Result<Vec<Target<'static>>, MigrationError> {
@@ -69,7 +69,7 @@ pub(super) fn configured_targets(
 }
 
 /// The datasources with migrations enabled, with their settings and identity, after the
-/// checks that need no connection.
+/// checks that don't need a connection.
 fn enabled_datasources(
     datasources: &[DatasourceConfig],
 ) -> Result<Vec<(&DatasourceConfig, MigrationsConfig, DbIdentity)>, MigrationError> {
@@ -78,7 +78,7 @@ fn enabled_datasources(
         let Some(settings) = ds.migrations_settings() else {
             continue;
         };
-        // An empty name would get the default datasource's connection
+        // An empty name would get the connection of the default datasource
         if ds.name.is_empty() {
             return Err(config_error(ds, "the datasource has no name"));
         }
@@ -118,9 +118,9 @@ fn first_with<'n, 'i>(
     seen.find(|(_, i)| *i == identity).map(|(name, _)| name)
 }
 
-/// Target indices in the order to take their locks: by database identity, so two runs
-/// over the same databases never wait on each other in a circle. Equal (or unknown)
-/// identities keep the configured order.
+/// The indices of the targets, in the order we take their locks: sorted by database
+/// identity, so two runs over the same databases never end up waiting for each other.
+/// Equal or unknown identities keep the configured order.
 pub(super) fn lock_order(targets: &[Target<'_>]) -> Vec<usize> {
     order_of(&targets.iter().map(|t| &t.identity).collect::<Vec<_>>())
 }
@@ -157,7 +157,7 @@ mod tests {
     fn locks_are_taken_by_database_not_by_configuration() {
         let (b, a, a2) = (db("h", 5432, "b"), db("H", 5432, "a"), db("h", 5432, "a"));
         assert_eq!(order_of(&[&b, &a]), [1, 0]);
-        // Same host in another case is the same database; ties keep the given order
+        // The same host in other case is the same database, and ties keep the given order
         assert_eq!(a, a2);
         assert_eq!(order_of(&[&a, &b, &a2]), [0, 2, 1]);
         // Unknown identities keep the configured order
@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(first_with(seen.into_iter(), &db("h", 5432, "c")), None);
     }
 
-    /// The auth of the first backend built in, and its default port.
+    /// The auth of the first enabled backend, and its default port.
     fn any_auth() -> (Auth, u16) {
         #[cfg(feature = "postgres")]
         return (
@@ -253,7 +253,7 @@ mod tests {
     fn an_enabled_datasource_without_name_is_refused() {
         let err = names(&[datasource("", None, "a", true)]).expect_err("no name");
         assert!(err.contains("no name"), "{err}");
-        // Disabled, it doesn't matter
+        // It's disabled, so it doesn't matter
         assert_eq!(names(&[datasource("", None, "a", false)]), Ok(vec![]));
     }
 
@@ -284,7 +284,7 @@ mod tests {
         ])
         .expect_err("same port");
         assert!(err.starts_with("second:"), "{err}");
-        // Another port or another database is another one
+        // Another port or another database name is a different database
         let other_port = default_port + 1;
         assert!(
             names(&[
@@ -294,7 +294,7 @@ mod tests {
             ])
             .is_ok()
         );
-        // A disabled one doesn't take the database
+        // A disabled datasource doesn't count for the same database
         assert!(
             names(&[
                 datasource("off", None, "a", false),

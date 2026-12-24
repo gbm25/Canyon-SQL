@@ -1,7 +1,7 @@
-//! The `#[canyon_sql::main]` flags: `--canyon-plan`, `--canyon-run` and
-//! `--canyon-interactive` do their step on the datasources with migrations enabled
-//! (`at_startup` or not) and exit before the app's body runs. The apps in
-//! `tests/fixtures/` print `started` in their body.
+//! The flags of `#[canyon_sql::main]`. `--canyon-plan`, `--canyon-run` and
+//! `--canyon-interactive` do their step on every datasource with migrations enabled,
+//! with `at_startup` or not, and exit before the app's body runs. The apps in
+//! `tests/fixtures/` print `started` in their body, so we can tell if it ran.
 
 use crate::support::migrations::apps::*;
 use crate::support::migrations::*;
@@ -12,12 +12,13 @@ use canyon_sql::connection::DbConnection;
 
 const CLUBS: &str = env!("CARGO_BIN_EXE_startup_clubs");
 
-/// The fixture's body printed its line.
+/// `true` if the body of the fixture app ran and printed its line.
 fn body_ran(stdout: &str) -> bool {
     stdout.lines().any(|line| line == "started")
 }
 
-/// `--canyon-plan` shows the plan and writes nothing, with work to do and without.
+/// `--canyon-plan` shows the plan and writes nothing, both when there's work to do and
+/// when there isn't.
 async fn plan_flag_changes_nothing(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "flag_plan", async |db| {
         let dir = AppDir::new(
@@ -49,8 +50,8 @@ async fn plan_flag_changes_nothing(datasource: &str) -> CanyonResult<()> {
 }
 per_backend!(plan_flag_changes_nothing);
 
-/// `--canyon-run` applies with `at_startup = false` and exits without the body; the app
-/// started without a flag runs its body.
+/// `--canyon-run` applies the changes even with `at_startup = false`, and exits without
+/// running the body. Started without a flag, the app runs its body.
 async fn run_flag_applies_and_exits(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "flag_run", async |db| {
         let dir = AppDir::new(
@@ -83,10 +84,11 @@ async fn run_flag_applies_and_exits(datasource: &str) -> CanyonResult<()> {
 }
 per_backend!(run_flag_applies_and_exits);
 
-/// `startup_clubs` migrated with a row, then `startup_app`: `startup_clubs` lost its
-/// struct and `startup_leagues` shares `name` with it, so Canyon asks whether it's a
-/// rename. `--canyon-plan` shows the question, `--canyon-run` stops with code 1, a closed
-/// stdin stops `--canyon-interactive`, and answers on stdin apply it.
+/// First `startup_clubs` migrates and we add a row, then `startup_app` runs. The table
+/// `startup_clubs` has no struct anymore and `startup_leagues` has a `name` column like it,
+/// so Canyon asks if it's a rename. `--canyon-plan` shows the question, `--canyon-run`
+/// stops with code 1, `--canyon-interactive` stops when stdin is closed, and with the
+/// answers on stdin it applies the rename.
 async fn a_rename_question_on_demand(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "flag_ask", async |db| {
         let dir = AppDir::new(
@@ -116,7 +118,7 @@ async fn a_rename_question_on_demand(datasource: &str) -> CanyonResult<()> {
         let unchanged = |catalog| assert_eq!(tables(&catalog), ["startup_clubs"]);
         unchanged(read(db, &[]).await);
 
-        // `AppDir` gives the app a closed stdin (`Stdio::null`)
+        // `AppDir` runs the app with a closed stdin (`Stdio::null`)
         let app = dir.run_args(APP, &["--canyon-interactive"]).await;
         assert_eq!(app.code(), Some(1), "stdout: {}", app.stdout());
         assert!(
@@ -132,7 +134,7 @@ async fn a_rename_question_on_demand(datasource: &str) -> CanyonResult<()> {
         );
         unchanged(read(db, &[]).await);
 
-        // 1: the rename; then yes to dropping the columns `startup_leagues` doesn't have
+        // `1` picks the rename, then `y` to dropping the columns `startup_leagues` doesn't have
         let app = (dir.run_with_input(APP, &["--canyon-interactive"], "1\ny\ny\ny\ny\ny\n"))
             .await;
         assert_eq!(app.code(), Some(0), "stderr: {}", app.stderr());
@@ -160,7 +162,7 @@ async fn a_rename_question_on_demand(datasource: &str) -> CanyonResult<()> {
 }
 per_backend!(a_rename_question_on_demand);
 
-/// A typo in a flag exits 2 and touches nothing.
+/// A typo in a flag exits with code 2 and touches nothing.
 async fn an_unknown_flag_exits_2_and_changes_nothing(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "flag_typo", async |db| {
         let dir = AppDir::new(
@@ -182,7 +184,7 @@ async fn an_unknown_flag_exits_2_and_changes_nothing(datasource: &str) -> Canyon
 }
 per_backend!(an_unknown_flag_exits_2_and_changes_nothing);
 
-/// `--canyon-plan` with no entities exits 1, and the program's body doesn't run.
+/// `--canyon-plan` with no entities exits with code 1, and the body doesn't run.
 async fn plan_flag_with_no_entities_exits_1(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "flag_no_entities", async |db| {
         let dir = AppDir::new(

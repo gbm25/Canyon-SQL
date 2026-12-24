@@ -109,7 +109,7 @@ fn random_suffix_differs_between_calls() {
 }
 
 async fn create_use_and_drop(datasource: &str) -> CanyonResult<()> {
-    // `new` + `cleanup` on purpose: this test checks `cleanup` itself
+    // We use `new` and `cleanup` on purpose, because this test checks `cleanup` itself
     let db = TestDb::new(datasource, "harness_create").await?;
     let name = db.name().to_owned();
 
@@ -147,7 +147,7 @@ async fn test_db_is_isolated_from_the_datasource_db(datasource: &str) -> CanyonR
             Backend::Mssql => {
                 "SELECT table_name FROM information_schema.tables WHERE table_name = 'harness_isolation_probe'"
             }
-            // MySQL's information_schema covers every database of the server
+            // On MySQL information_schema shows every database of the server, so we filter by ours
             Backend::Mysql => {
                 "SELECT table_name FROM information_schema.tables \
                  WHERE table_name = 'harness_isolation_probe' AND table_schema = DATABASE()"
@@ -161,7 +161,7 @@ async fn test_db_is_isolated_from_the_datasource_db(datasource: &str) -> CanyonR
 }
 per_backend!(test_db_is_isolated_from_the_datasource_db);
 
-// Not through `TestDb`, whose `new` sweeps too and would hide a broken `sweep_stale`
+// We don't use `TestDb` here, because its `new` runs a sweep too and would hide a broken `sweep_stale`
 async fn sweep_drops_only_stale_databases(datasource: &str) -> CanyonResult<()> {
     let old = now_secs() - STALE_AFTER_SECS - 60;
     let stale = db_name("harness_stale", old, random_suffix());
@@ -210,8 +210,9 @@ async fn create_login(datasource: &str, name: &str) -> CanyonResult<()> {
     admin.execute(&sql, &[]).await.map(|_| ())
 }
 
-// A stale login (old time in its name) goes, a fresh one stays. MySQL users carry no time
-// in their name (the server's password time counts), so there only the fresh case
+// A stale login (an old time in its name) is dropped, a fresh one stays.
+// MySQL user names have no time in them, the sweep uses the time the password was set.
+// We can't fake an old one, so on MySQL we only check that a fresh login stays
 async fn sweep_drops_only_stale_logins(datasource: &str) -> CanyonResult<()> {
     let db_type = Canyon::instance()?
         .get_connection(datasource)?
@@ -257,7 +258,7 @@ async fn companion_schema_is_cleaned_up(datasource: &str) -> CanyonResult<()> {
     let s = db.schema("s1");
     let create = match db.backend() {
         Backend::Pg => format!("CREATE SCHEMA \"{s}\""),
-        // CREATE SCHEMA must be alone in its batch: through RPC it fails, through EXEC it works
+        // CREATE SCHEMA must be alone in its batch. Sent as RPC it fails, inside EXEC it works
         Backend::Mssql => format!("EXEC(N'CREATE SCHEMA [{s}]')"),
         Backend::Mysql => format!("CREATE DATABASE `{s}`"),
     };
@@ -305,11 +306,11 @@ async fn with_drops_the_database_when_the_body_panics(datasource: &str) -> Canyo
 }
 per_backend!(with_drops_the_database_when_the_body_panics);
 
-// CI runs one test at a time, so the SQL Server drop lock only gets raced here
+// CI runs one test at a time, so this is the only test where two drops race for the SQL Server lock
 async fn concurrent_drops_of_one_database_all_succeed(datasource: &str) -> CanyonResult<()> {
     let name = db_name("harness_race", now_secs(), random_suffix());
     create_database(datasource, &name).await?;
-    // Four at once: with two, a missing lock only fails some runs
+    // Four at once, because with two a missing lock only fails some of the runs
     let drops = join_all((0..4).map(|_| drop_database(datasource, &name))).await;
     drops.into_iter().collect::<CanyonResult<Vec<()>>>()?;
     assert!(!list_test_databases(datasource).await?.contains(&name));

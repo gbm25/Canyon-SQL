@@ -1,9 +1,10 @@
 //! Throwaway databases for tests that change schemas.
 //!
-//! A [`TestDb`] lives on the server behind one of the datasources of
-//! `tests/canyon.toml`. Use [`TestDb::with`]: it drops the database at the end,
-//! also when the test fails (not when the test is cancelled, see `with`). Names are `canyon_test_<unix-secs>_<random>_<tag>`,
-//! so [`sweep_stale`] can drop the ones a crashed run left behind.
+//! A [`TestDb`] lives on the server of one of the datasources in `tests/canyon.toml`.
+//! Use [`TestDb::with`]: it drops the database at the end, also when the test fails.
+//! It can't when the test is cancelled, see `with`.
+//! Names are `canyon_test_<unix-secs>_<random>_<tag>`, so [`sweep_stale`] can find and
+//! drop the ones a crashed run left behind.
 
 use super::Backend;
 use canyon_sql::connection::{DatabaseConnector, DatabaseType, DbConnection};
@@ -15,27 +16,29 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Every database made here starts with it.
+/// Every database we make here starts with it.
 pub const PREFIX: &str = "canyon_test_";
 
-/// Set (e.g. `Latin1_General_CS_AS`), every SQL Server test database gets that collation
-/// instead of the server's: the whole suite runs on a database that compares names
-/// exactly. The other backends ignore it.
+/// When it's set (for example `Latin1_General_CS_AS`), every SQL Server test database
+/// gets that collation instead of the server's default. Then the whole suite runs on a
+/// database that compares names exactly. The other backends ignore it.
 pub const MSSQL_COLLATION_VAR: &str = "CANYON_TEST_MSSQL_COLLATION";
-/// A test database older than this is a leftover of a crashed run.
+/// A test database older than this was left behind by a crashed run.
 pub const STALE_AFTER_SECS: u64 = 60 * 60;
 
-// PostgreSQL's identifier limit, the smallest of the three backends
+// PostgreSQL's limit for a name, the smallest of the three backends
 const MAX_NAME_LEN: usize = 63;
 const MAX_TAG_LEN: usize = 24;
-// Longest name `db_name` makes: prefix, secs (10), `_`, 8 hex, `_`, tag
+// The longest name `db_name` makes: prefix, secs (10), `_`, 8 hex, `_`, tag
 const MAX_DB_NAME_LEN: usize = PREFIX.len() + 10 + 1 + 8 + 1 + MAX_TAG_LEN;
-/// Longest suffix [`TestDb::schema`] takes (MySQL companions are `<name>_<suffix>`).
+/// The longest suffix [`TestDb::schema`] takes. On MySQL the schema is a database called
+/// `<name>_<suffix>`, and it must fit the name limit too.
 pub const MAX_SCHEMA_SUFFIX_LEN: usize = MAX_NAME_LEN - MAX_DB_NAME_LEN - 1;
 
-/// `canyon_test_<created_at as 10 digits>_<suffix as 8 hex>_<tag>`, tag reduced to
-/// `[a-z0-9_-]` (`db` if empty), so [`created_at`] always reads it back. The `-` is there
-/// for tests on database names with characters other than `[a-z0-9_]`.
+/// `canyon_test_<created_at as 10 digits>_<suffix as 8 hex>_<tag>`.
+/// The tag is lowercased, any character outside `[a-z0-9_-]` becomes `_`, it's cut to
+/// 24 characters, and it's `db` when empty. That way [`created_at`] can always read the
+/// name back. We allow `-` for the tests on database names with unusual characters.
 pub fn db_name(tag: &str, created_at: u64, suffix: u32) -> String {
     let mut tag: String = tag
         .chars()
@@ -54,7 +57,7 @@ pub fn db_name(tag: &str, created_at: u64, suffix: u32) -> String {
     name
 }
 
-/// The creation time of a name with the exact shape [`db_name`] makes, `None` for any other.
+/// The creation time in a name made by [`db_name`]. `None` if the name has any other shape.
 pub fn created_at(name: &str) -> Option<u64> {
     let mut parts = name.strip_prefix(PREFIX)?.splitn(3, '_');
     let secs = parts
@@ -67,19 +70,19 @@ pub fn created_at(name: &str) -> Option<u64> {
     secs.parse().ok()
 }
 
-/// `true` for a name made by [`db_name`] more than [`STALE_AFTER_SECS`] before `now`.
+/// `true` if [`db_name`] made `name` more than [`STALE_AFTER_SECS`] before `now`.
 pub fn is_stale(name: &str, now: u64) -> bool {
     created_at(name).is_some_and(|t| now.saturating_sub(t) > STALE_AFTER_SECS)
 }
 
 /// `true` if `name` starts with [`PREFIX`], is at most 63 bytes and only has `[a-z0-9_-]`.
-/// Only such names are ever written into SQL here.
+/// We only write names like this into SQL here.
 pub fn is_safe_name(name: &str) -> bool {
     name.starts_with(PREFIX) && name.len() <= MAX_NAME_LEN && name.bytes().all(is_name_byte)
 }
 
-/// `true` if `suffix` is 1 to [`MAX_SCHEMA_SUFFIX_LEN`] characters of `[a-z0-9_]`,
-/// the suffixes [`TestDb::schema`] takes.
+/// `true` if `suffix` is 1 to [`MAX_SCHEMA_SUFFIX_LEN`] characters of `[a-z0-9_]`.
+/// These are the suffixes [`TestDb::schema`] takes.
 pub fn is_valid_schema_suffix(suffix: &str) -> bool {
     !suffix.is_empty()
         && suffix.len() <= MAX_SCHEMA_SUFFIX_LEN
@@ -120,12 +123,13 @@ pub struct TestDb {
 }
 
 impl TestDb {
-    /// Runs `body` on a new database and drops it afterwards, also when `body`
-    /// returns an error or panics. `body`'s error wins over a cleanup error, which
-    /// is then only printed.
+    /// Runs `body` on a new database and drops the database afterwards, also when `body`
+    /// returns an error or panics. If both `body` and the cleanup fail, we return the error
+    /// of `body` and only print the cleanup one.
     ///
-    /// Dropping this future before it ends (a timeout or `select!` around it) skips
-    /// the cleanup and leaves the database to [`sweep_stale`]: put timeouts inside `body`.
+    /// If this future is dropped before it ends (a timeout or a `select!` around it), the
+    /// cleanup doesn't run and the database waits for [`sweep_stale`]. Put timeouts inside
+    /// `body` instead.
     pub async fn with<T>(
         datasource: &str,
         tag: &str,
@@ -134,9 +138,9 @@ impl TestDb {
         Self::run_in(TestDb::new(datasource, tag).await?, body).await
     }
 
-    /// [`TestDb::with`] on a database with `collation` (SQL Server only, e.g.
-    /// `Latin1_General_CS_AS`; the other backends ignore it), whatever
-    /// [`MSSQL_COLLATION_VAR`] says.
+    /// [`TestDb::with`] on a database with `collation`, for example `Latin1_General_CS_AS`.
+    /// Only SQL Server uses it, the other backends ignore it. It wins over
+    /// [`MSSQL_COLLATION_VAR`].
     #[cfg_attr(not(all(feature = "migrations", feature = "mssql")), allow(dead_code))]
     pub async fn with_collation<T>(
         datasource: &str,
@@ -171,10 +175,10 @@ impl TestDb {
         }
     }
 
-    /// Creates an empty database next to the datasource's one and connects to it.
-    /// Drops stale leftovers first. Prefer [`TestDb::with`]: after `new`, a failing
-    /// test leaves the database behind until [`sweep_stale`] finds it. On SQL Server it
-    /// takes the collation [`MSSQL_COLLATION_VAR`] names, if set.
+    /// Creates an empty database on the datasource's server and connects to it. First it
+    /// drops the stale leftovers. Prefer [`TestDb::with`]: after `new`, a failing test
+    /// leaves the database behind until [`sweep_stale`] finds it. On SQL Server it uses
+    /// the collation in [`MSSQL_COLLATION_VAR`], if it's set.
     pub async fn new(datasource: &str, tag: &str) -> CanyonResult<Self> {
         let collation = std::env::var(MSSQL_COLLATION_VAR).ok();
         Self::create(
@@ -186,7 +190,7 @@ impl TestDb {
     }
 
     async fn create(datasource: &str, tag: &str, collation: Option<&str>) -> CanyonResult<Self> {
-        // Housekeeping only: a failed sweep must not fail the test
+        // Only housekeeping, so a failed sweep doesn't fail the test
         if let Err(error) = sweep_stale(datasource).await {
             eprintln!("sweeping stale test databases on `{datasource}` failed: {error}");
         }
@@ -200,7 +204,7 @@ impl TestDb {
         config.properties.db_name = name.clone();
         create_database_with(datasource, &name, collation).await?;
 
-        // The pools connect lazily: `SELECT 1` makes sure the database is reachable
+        // The pools only connect when they're used, so `SELECT 1` checks we can reach the database
         let connected = async {
             let conn = DatabaseConnector::new(&config).await?;
             conn.query_rows("SELECT 1", &[]).await?;
@@ -210,7 +214,7 @@ impl TestDb {
         let conn = match connected {
             Ok(conn) => conn,
             Err(error) => {
-                // Keep the connection error, the drop is best effort here
+                // We return the connection error. The drop is only a try
                 if let Err(drop_error) = drop_database(datasource, &name).await {
                     eprintln!("dropping `{name}` on `{datasource}` failed: {drop_error}");
                 }
@@ -236,7 +240,7 @@ impl TestDb {
         &self.name
     }
 
-    /// A connection pool to this test's database as another login (made by the test).
+    /// A connection pool to this test's database as another login, one the test made.
     #[cfg_attr(not(feature = "migrations"), allow(dead_code))]
     pub async fn connect_as(&self, user: &str, password: &str) -> CanyonResult<DatabaseConnector> {
         use canyon_core::connection::datasources::*;
@@ -269,12 +273,13 @@ impl TestDb {
         Backend::of(self.db_type)
     }
 
-    /// A second schema for this test. On MySQL a schema is a database, so it gets
-    /// this database's name as prefix and `cleanup` drops it too.
+    /// The name of a second schema for this test. On MySQL a schema is a database, so the
+    /// name starts with this database's name, and `cleanup` drops it too.
     ///
     /// # Panics
     /// If `suffix` isn't 1 to [`MAX_SCHEMA_SUFFIX_LEN`] characters of `[a-z0-9_]`.
-    /// Checked on every backend, so a bad suffix fails before a MySQL run leaks it.
+    /// We check it on every backend, so a bad suffix fails everywhere, not only on MySQL
+    /// where it would leave a database behind.
     pub fn schema(&self, suffix: &str) -> String {
         assert!(
             is_valid_schema_suffix(suffix),
@@ -286,8 +291,9 @@ impl TestDb {
         }
     }
 
-    /// Closes the connection pool and drops the database (and its MySQL companions).
-    /// The database is dropped even when dropping a companion fails.
+    /// Closes the connection pool and drops the database. On MySQL it also drops the
+    /// databases [`TestDb::schema`] named. The test database is dropped even if one of
+    /// those fails.
     pub async fn cleanup(self) -> CanyonResult<()> {
         let Self {
             name,
@@ -302,10 +308,11 @@ impl TestDb {
     }
 }
 
-/// `body` on a new database ([`TestDb::with`]), for entities whose `schema` is fixed at
-/// compile time. On MySQL `schema` is a database of the server, outside the test
-/// database: it's dropped before and after, also when `body` panics; `body`'s error wins.
-/// Callers that share `schema` hold their own lock around the call.
+/// Runs `body` on a new database ([`TestDb::with`]), for entities whose `schema` is fixed
+/// at compile time. On MySQL `schema` is a database of its own on the server, outside the
+/// test database. We drop it before and after `body`, also when `body` panics. If both
+/// fail, we return the error of `body`.
+/// Tests that use the same `schema` must take their own lock around the call.
 ///
 /// # Panics
 /// If `schema` doesn't pass [`is_safe_name`] (MySQL only).
@@ -340,8 +347,8 @@ pub async fn with_fixed_schema<T>(
     .await
 }
 
-// On MySQL `schema` makes databases named `<name>_<suffix>`; elsewhere schemas live
-// inside the test database and go with it
+// On MySQL `TestDb::schema` names databases `<name>_<suffix>`. On the other backends the
+// schemas are inside the test database and go away with it
 #[cfg_attr(not(feature = "mysql"), allow(unused_variables))]
 async fn drop_companions(datasource: &str, name: &str, db_type: DatabaseType) -> CanyonResult<()> {
     #[cfg(feature = "mysql")]
@@ -361,7 +368,7 @@ async fn drop_companions(datasource: &str, name: &str, db_type: DatabaseType) ->
 /// Names of every `canyon_test_*` database on the datasource's server.
 pub async fn list_test_databases(datasource: &str) -> CanyonResult<Vec<String>> {
     let admin = Canyon::instance()?.get_connection(datasource)?;
-    // `_` is a LIKE wildcard, so the pattern matches a bit more: `is_safe_name` filters it
+    // `_` is a wildcard in LIKE, so the pattern can match other names. `is_safe_name` filters them out
     let pattern = format!("{PREFIX}%");
     let rows = admin
         .query_rows(list_sql(admin.get_db_type()), &[&pattern])
@@ -408,7 +415,7 @@ pub async fn drop_database(datasource: &str, name: &str) -> CanyonResult<()> {
         .map(|_| ())
 }
 
-// Database names can't be bound parameters: only names made by `db_name` get here
+// A database name can't be a bound parameter, so we only accept names made by `db_name`
 fn create_sql(db_type: DatabaseType, name: &str, collation: Option<&str>) -> String {
     assert!(is_safe_name(name), "not a test database name: {name}");
     match Backend::of(db_type) {
@@ -429,9 +436,10 @@ fn drop_sql(db_type: DatabaseType, name: &str) -> String {
     assert!(is_safe_name(name), "not a test database name: {name}");
     match Backend::of(db_type) {
         Backend::Pg => format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"),
-        // Two sessions dropping the same database kill each other (`ROLLBACK IMMEDIATE`),
-        // so the drop holds a lock named after it; the one that waited finds it gone.
-        // Applocks belong to the current database: this works because every drop runs
+        // Two sessions dropping the same database kill each other (`ROLLBACK IMMEDIATE`).
+        // So the drop takes a lock named after the database, and the session that waited
+        // finds it already gone.
+        // An applock belongs to the current database. This works because every drop runs
         // from the datasource's database (`master` in `tests/canyon.toml`)
         Backend::Mssql => format!(
             "DECLARE @locked INT; \
@@ -479,9 +487,9 @@ fn names_from(rows: CanyonRows) -> Vec<String> {
 }
 
 /// Drops the `canyon_test_*` databases older than [`STALE_AFTER_SECS`], then the test
-/// logins older than that (a cancelled test leaves its login behind, see
-/// [`list_test_logins`]), and returns how many it dropped. A drop that fails is printed
-/// and skipped: the next sweep tries again.
+/// logins older than that, and returns how many it dropped. A cancelled test leaves its
+/// login behind, see [`list_test_logins`]. A drop that fails is printed and skipped, the
+/// next sweep tries again.
 pub async fn sweep_stale(datasource: &str) -> CanyonResult<usize> {
     let now = now_secs();
     let mut dropped = 0;
@@ -495,7 +503,7 @@ pub async fn sweep_stale(datasource: &str) -> CanyonResult<usize> {
             }
         }
     }
-    // After the databases: a PostgreSQL role can't go while it owns objects in one
+    // Logins go after the databases, because PostgreSQL can't drop a role that still owns objects
     for (name, created) in list_test_logins(datasource).await? {
         if now.saturating_sub(created) > STALE_AFTER_SECS {
             match drop_login(datasource, &name).await {
@@ -509,8 +517,8 @@ pub async fn sweep_stale(datasource: &str) -> CanyonResult<usize> {
     Ok(dropped)
 }
 
-/// `true` for the MySQL user names tests make: `cna_` and 8 lowercase hex digits (MySQL
-/// user names take 32 characters at most, a test database's name doesn't fit).
+/// `true` for the MySQL user names the tests make: `cna_` and 8 lowercase hex digits.
+/// A MySQL user name takes 32 characters at most, so a test database's name doesn't fit.
 pub fn is_mysql_test_user(name: &str) -> bool {
     name.strip_prefix("cna_").is_some_and(|hex| {
         hex.len() == 8
@@ -520,10 +528,12 @@ pub fn is_mysql_test_user(name: &str) -> bool {
     })
 }
 
-/// The logins tests make on the datasource's server, with their creation time (unix
-/// seconds): PostgreSQL roles and SQL Server logins named like a test database (the time
-/// is in the name), MySQL users `'cna_<hex>'@'%'` (the time is when their password was
-/// set, by the server's clock).
+/// The logins the tests made on the datasource's server, with their creation time in unix
+/// seconds.
+/// - PostgreSQL roles and SQL Server logins are named like a test database, so the time
+///   comes from the name.
+/// - MySQL users are `'cna_<hex>'@'%'`. The time is when their password was set, by the
+///   server's clock.
 pub async fn list_test_logins(datasource: &str) -> CanyonResult<Vec<(String, u64)>> {
     let admin = Canyon::instance()?.get_connection(datasource)?;
     let db_type = admin.get_db_type();

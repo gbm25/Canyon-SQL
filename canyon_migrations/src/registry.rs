@@ -1,5 +1,5 @@
-//! Which entities migrate. Entities register at link time (`inventory`); a crate
-//! with entities can also export them as an [`Entities`](crate::registry::Entities) set.
+//! Which entities migrate. Entities register themselves at link time (`inventory`). A
+//! crate with entities can also export them as an [`Entities`](crate::registry::Entities) list.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,14 +13,14 @@ pub use inventory;
     note = "only `#[canyon_entity]` structs without `#[canyon_crud(maps_to = …)]` are tables"
 )]
 pub trait EntitySchema {
-    /// `"table"` or `"schema.table"`: what a foreign key to this entity points at.
+    /// `"table"` or `"schema.table"`: what a foreign key to this entity points to.
     const TABLE: &'static str;
-    /// `module_path!()` plus the struct name; the first segment is the crate. Migrations
-    /// follow a table's renames by this path; a struct that moves to another module keeps
+    /// `module_path!()` plus the struct name, and the first part is the crate. Migrations
+    /// follow a table's renames by this path. A struct that moves to another module keeps
     /// its table by the table name. Programs that share entities should get them from one
-    /// library crate, so the path is the same in each.
+    /// library crate, so the path is the same in all of them.
     const PATH: &'static str;
-    /// The desired table of the entity.
+    /// The table the entity asks for.
     fn table() -> Result<TableDef, ModelError>;
 }
 
@@ -30,7 +30,7 @@ pub struct EntityRegistration {
     pub(crate) path: &'static str,
     /// The entity's table, see [`EntitySchema::TABLE`].
     pub(crate) name: &'static str,
-    /// Builds the entity's desired table.
+    /// Builds the table the entity asks for.
     pub(crate) table: fn() -> Result<TableDef, ModelError>,
 }
 
@@ -58,17 +58,17 @@ impl Entities {
     }
 }
 
-/// The tables to migrate, and the registered entities nobody asked for.
+/// The tables to migrate, and the registered entities that nobody asked for.
 #[derive(Debug)]
 pub struct Resolved {
-    /// Desired tables, sorted by name.
+    /// The tables the entities ask for, sorted by name.
     pub tables: Vec<TableDef>,
-    /// Paths of registered entities that are neither of the own crate nor listed, sorted.
+    /// Paths of registered entities that aren't from the own crate and aren't listed, sorted.
     pub unlisted: Vec<&'static str>,
 }
 
-/// The set to migrate: the registrations of `own_crate` plus every list.
-/// Reports all the model errors at once. Pure: warnings are the caller's.
+/// The set to migrate: the registrations of `own_crate` plus every list. It reports all
+/// the model errors at once. It doesn't print anything, the caller shows the warnings.
 pub fn resolve(own_crate: Option<&str>, lists: &[Entities]) -> Result<Resolved, Vec<ModelError>> {
     resolve_from(inventory::iter::<EntityRegistration>, own_crate, lists)
 }
@@ -81,8 +81,8 @@ fn resolve_from<'a>(
     lists: &[Entities],
 ) -> Result<Resolved, Vec<ModelError>> {
     let prefix = own_crate.map(|c| format!("{c}::"));
-    // Every registration of a path: the same struct reached twice builds the same table,
-    // two structs of one name in one module (inside functions) don't
+    // Every registration of each path. The same struct found twice builds the same table,
+    // but two structs with the same name in one module (inside functions) don't
     let mut taken: BTreeMap<&'static str, Vec<(&'static str, Builder)>> = BTreeMap::new();
     let mut take = |r: &EntityRegistration| {
         taken.entry(r.path).or_default().push((r.name, r.table));
@@ -137,7 +137,7 @@ fn resolve_from<'a>(
         }
     }
     errors.extend(failed);
-    // Stable: the paths of one table stay sorted
+    // A stable sort, so the paths of one table stay sorted
     built.sort_by(|a, b| a.1.name.cmp(&b.1.name));
     let mut rest = built.as_slice();
     while let Some(((_, first), _)) = rest.split_first() {
@@ -293,7 +293,7 @@ mod tests {
 
     #[test]
     fn sorted_by_name_and_non_adjacent_duplicate() {
-        // path order: app::A < app::models::B < app::Z; names: a, b, a
+        // Sorted by path: app::A < app::models::B < app::Z. The tables are a, b, a
         entity!(Z, "a", "app::Z");
         let regs = [EntityRegistration::of::<Z>(), EntityRegistration::of::<B>()];
         let ok = resolve_from(&regs, Some("app"), &[]).unwrap();
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn one_path_two_tables_is_an_error() {
-        // what two `struct Row` in two functions of one module look like
+        // What two `struct Row` in two functions of one module look like
         entity!(R1, "rows_a", "app::Row");
         entity!(R2, "rows_b", "app::Row");
         static L: [EntityRegistration; 1] = [EntityRegistration::of::<R2>()];
@@ -332,7 +332,7 @@ mod tests {
             errors[0].to_string(),
             "two entities share the path `app::Row` (declared inside functions?): move them to modules. Tables: rows_a, rows_b"
         );
-        // the same entity reached twice is still fine
+        // The same entity found twice is still fine
         let regs = [
             EntityRegistration::of::<R1>(),
             EntityRegistration::of::<R1>(),
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn one_path_one_table_two_structs_is_an_error() {
-        // two `struct Row` in two functions of one module, both on table `rows`
+        // Two `struct Row` in two functions of one module, both on table `rows`
         entity!(R1, "rows", "app::Row");
         struct R2;
         impl EntitySchema for R2 {
@@ -367,7 +367,7 @@ mod tests {
                 tables: vec!["rows".into()],
             }]
         );
-        // reached twice, with a model error: reported once
+        // Found twice, with a model error, and the error is reported once
         let regs = [
             EntityRegistration::of::<Bad>(),
             EntityRegistration::of::<Bad>(),

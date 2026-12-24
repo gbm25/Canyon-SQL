@@ -5,19 +5,19 @@ use canyon_core::types::SqlType;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A column default read from the database. `constraint` is set only on SQL Server,
-/// which names its default constraints.
+/// A column default read from the database. `constraint` is only set on SQL Server,
+/// because it gives its default constraints a name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ColumnDefault {
     /// An expression the catalog gives as SQL (PostgreSQL `pg_get_expr`, SQL Server
-    /// `definition`, MySQL with `DEFAULT_GENERATED`). Written back as it is.
+    /// `definition`, MySQL with `DEFAULT_GENERATED`). We write it back as it is.
     Expr {
         constraint: Option<Ident>,
         sql: CatalogSql,
     },
     /// A plain value (MySQL `COLUMN_DEFAULT` without `DEFAULT_GENERATED`, which comes
-    /// unquoted). Data, not SQL: written back as an escaped literal.
+    /// without quotes). It's data, not SQL, so we write it back as an escaped literal.
     Literal {
         constraint: Option<Ident>,
         value: String,
@@ -34,27 +34,27 @@ impl ColumnDefault {
 }
 
 /// What a column has besides its type, nullability and default. Canyon doesn't manage
-/// any of it, but a statement that rewrites the column (MySQL `MODIFY`, SQL Server
-/// `ALTER COLUMN` and table rebuild, PostgreSQL `ALTER COLUMN TYPE`) has to write it
-/// again or the database drops it. Read from the database only.
+/// any of it, but a statement that writes the whole column again (MySQL `MODIFY`, SQL
+/// Server `ALTER COLUMN` and table rebuild, PostgreSQL `ALTER COLUMN TYPE`) has to write
+/// it too, or the database drops it. Only read from the database.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct ColumnExtra {
-    /// As the catalog names it. PostgreSQL only reports one that isn't the type's default.
+    /// As the catalog names it. PostgreSQL only shows one that isn't the type's default.
     pub collation: Option<CatalogSql>,
-    /// MySQL `COMMENT`. Data, not SQL: written back as an escaped literal.
+    /// MySQL `COMMENT`. It's data, not SQL, so we write it back as an escaped literal.
     pub comment: Option<String>,
     /// MySQL `ON UPDATE` expression.
     pub on_update: Option<CatalogSql>,
-    /// Computed from other columns (`GENERATED ALWAYS AS`, SQL Server computed column).
-    /// Canyon refuses to rewrite one: MySQL would turn it into a plain column.
+    /// Computed from other columns (`GENERATED ALWAYS AS`, a SQL Server computed column).
+    /// Canyon refuses to write one again, because MySQL would turn it into a plain column.
     pub generated: bool,
     /// MySQL `INVISIBLE`.
     pub(crate) invisible: bool,
     /// The column has an expression default the catalog doesn't show (MySQL 8.0.16 on
-    /// `longtext`: `EXTRA` says `DEFAULT_GENERATED`, `COLUMN_DEFAULT` is NULL). Restating
-    /// the column would drop it. Read from the database only, never stored.
+    /// `longtext`: `EXTRA` says `DEFAULT_GENERATED` but `COLUMN_DEFAULT` is NULL). Writing
+    /// the column again would drop it. Only read from the database, never stored.
     #[serde(skip)]
     pub(crate) default_hidden: bool,
 }
@@ -62,7 +62,7 @@ pub struct ColumnExtra {
 impl ColumnExtra {
     /// Nothing besides the type, nullability and default.
     pub fn is_empty(&self) -> bool {
-        // `default_hidden` is never stored: alone it doesn't make `extra` worth writing
+        // `default_hidden` is never stored, so alone it doesn't make `extra` worth writing
         Self {
             default_hidden: false,
             ..self.clone()
@@ -76,9 +76,9 @@ pub struct ColumnDef {
     pub name: Ident,
     pub ty: Logical,
     pub nullable: bool,
-    /// Read from the database only; Canyon doesn't manage defaults yet.
+    /// Only read from the database. Canyon doesn't manage defaults yet.
     pub default: Option<ColumnDefault>,
-    /// Read from the database only; left out of the JSON when empty.
+    /// Only read from the database. Left out of the JSON when empty.
     #[serde(default, skip_serializing_if = "ColumnExtra::is_empty")]
     pub extra: ColumnExtra,
 }
@@ -92,7 +92,8 @@ pub enum Generated {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PrimaryKey {
-    /// `None` in the desired model: the dialect names it. The real name in the actual model.
+    /// `None` in the desired model, where the dialect gives the name. The real name in the
+    /// model read from the database.
     pub name: Option<Ident>,
     pub columns: Vec<Ident>,
     pub generated: Option<Generated>,
@@ -105,15 +106,16 @@ pub struct ForeignKey {
     pub columns: Vec<Ident>,
     pub ref_table: QualifiedName,
     pub ref_columns: Vec<Ident>,
-    /// Read from the database only; left out of the JSON when empty.
+    /// Only read from the database. Left out of the JSON when empty.
     #[serde(default, skip_serializing_if = "ForeignKeyExtra::is_empty")]
     pub extra: ForeignKeyExtra,
 }
 
 impl ForeignKey {
-    /// The same key, whatever its name: same target, and each column pointing at the same
-    /// target column. The order of the pairs doesn't matter (`(a, b) → (x, y)` is
-    /// `(b, a) → (y, x)`); the pairing does (`(a, b) → (y, x)` is another key).
+    /// `true` if it's the same key, whatever its name: the same target, and each column
+    /// pointing to the same target column. The order of the pairs doesn't matter
+    /// (`(a, b) → (x, y)` is the same as `(b, a) → (y, x)`), but the pairing does
+    /// (`(a, b) → (y, x)` is a different key).
     pub(crate) fn same_structure(&self, other: &ForeignKey) -> bool {
         fn pairs(k: &ForeignKey) -> BTreeSet<(&Ident, &Ident)> {
             k.columns.iter().zip(&k.ref_columns).collect()
@@ -135,19 +137,19 @@ impl ForeignKey {
     }
 }
 
-/// What stops Canyon from dropping a foreign key and adding it back as it is. Canyon
-/// writes a key with none of these, so a plan that has to drop one for a while stops
-/// before it runs. Read from the database only.
+/// What stops Canyon from dropping a foreign key and adding it back the same. Canyon
+/// writes a key without any of these, so a plan that has to drop such a key for a while
+/// stops before it runs. Only read from the database.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct ForeignKeyExtra {
     /// The options Canyon doesn't write, as the catalog shows them (`ON DELETE CASCADE`,
-    /// `DEFERRABLE`, `NOT VALID`, …).
+    /// `DEFERRABLE`, `NOT VALID`, ...).
     pub options: Option<String>,
-    /// The connection has no right to alter the key's table. Read on every table on
-    /// PostgreSQL and SQL Server; on MySQL, where a right from a role reads as missing,
-    /// only on the tables of schemas the model doesn't name.
+    /// The connection has no right to alter the key's table. On PostgreSQL and SQL Server
+    /// we read it for every table. On MySQL a right that comes from a role looks missing,
+    /// so we only read it for tables in schemas the model doesn't use.
     pub(crate) no_alter: bool,
 }
 
@@ -157,34 +159,35 @@ impl ForeignKeyExtra {
     }
 }
 
-/// The same columns, in any order: how keys are compared.
+/// `true` for the same columns in any order. That's how we compare keys.
 pub(crate) fn same_columns(a: &[Ident], b: &[Ident]) -> bool {
     a.len() == b.len() && b.iter().all(|c| a.contains(c)) && a.iter().all(|c| b.contains(c))
 }
 
-/// Which keys of a table can hold a foreign key pointing at some of its columns. The
-/// one rule for the planner and the simulation; [`Backs::adding`] and
-/// [`Backs::dropping`] give a dialect's.
+/// Which keys of a table a foreign key can point to, for some of its columns. The planner
+/// and the simulation use this one rule. [`Backs::adding`] and [`Backs::dropping`] give
+/// the rule of a dialect.
 ///
-/// MySQL has two: a key may be added on a whole key, its columns in the same order (InnoDB
-/// matches index fields by position, 1822; 8.4+ refuses the left part of a key, 6125),
-/// while a key the database has may use the left part of an index (made on 8.0), so a
-/// drop of that index needs it gone first. MySQL's hidden keys (`planning/hidden.rs`)
-/// keep their own checks: `may_serve` is broader on purpose (any order), and `serves` is
-/// [`Backs::Ordered`].
+/// MySQL has two rules. A new foreign key can only go on a whole key, with its columns in
+/// the same order (InnoDB matches index fields by position, 1822, and 8.4+ refuses the
+/// left part of a key, 6125). But a foreign key the database already has may use the
+/// left part of an index (made on 8.0), so dropping that index needs the foreign key gone
+/// first. The checks for MySQL's hidden keys (`planning/hidden.rs`) are separate:
+/// `may_serve` is broader on purpose (any order), and `serves` is [`Backs::Ordered`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Backs {
     /// A primary key or a UNIQUE on exactly those columns, in any order (PostgreSQL, SQL
     /// Server).
     Exact,
-    /// One on exactly those columns, in the same order (MySQL, adding a key).
+    /// A key on exactly those columns, in the same order (MySQL, adding a foreign key).
     Ordered,
-    /// One whose first columns they are, in the same order (MySQL, a key it has).
+    /// A key that starts with those columns, in the same order (MySQL, a foreign key it
+    /// already has).
     OrderedPrefix,
 }
 
 impl Backs {
-    /// A key on `key` can hold a foreign key pointing at `columns`.
+    /// `true` if a foreign key can point to `columns` through a key on `key`.
     pub(crate) fn covers(self, key: &[Ident], columns: &[Ident]) -> bool {
         match self {
             Self::Exact => same_columns(key, columns),
@@ -194,12 +197,13 @@ impl Backs {
     }
 }
 
-/// A UNIQUE constraint. Canyon's own are single-column and named with `uq_name`; the
-/// database may have others, with any name and any number of columns.
+/// A UNIQUE constraint. Canyon's own ones have one column and get their name from
+/// `uq_name`. The database may have others, with any name and any number of columns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct UniqueKey {
-    /// `None` in the desired model: the dialect names it. The real name in the actual model.
+    /// `None` in the desired model, where the dialect gives the name. The real name in the
+    /// model read from the database.
     pub name: Option<Ident>,
     pub columns: Vec<Ident>,
 }
@@ -207,15 +211,15 @@ pub struct UniqueKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TableDef {
-    /// The struct's path ([`EntitySchema::PATH`](crate::registry::EntitySchema::PATH)), or a
-    /// bare struct name from `canyon_memory` or an older snapshot; `None` for a table that
-    /// exists only in the database.
+    /// The struct's path ([`EntitySchema::PATH`](crate::registry::EntitySchema::PATH)), or
+    /// only the struct name when it comes from `canyon_memory` or an older snapshot. `None`
+    /// for a table that only exists in the database.
     pub(crate) entity: Option<String>,
     pub name: QualifiedName,
     pub columns: Vec<ColumnDef>,
     pub primary_key: Option<PrimaryKey>,
     pub foreign_keys: Vec<ForeignKey>,
-    /// Left out of the JSON when empty, so older snapshots read the same.
+    /// Left out of the JSON when empty, so older snapshots still read the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unique_keys: Vec<UniqueKey>,
 }
@@ -238,8 +242,8 @@ impl TableDef {
         self.columns.iter().find(|c| c.name.as_str() == name)
     }
 
-    /// The primary key or a UNIQUE of the table can hold a foreign key pointing at
-    /// `columns`, by the rule `how`.
+    /// `true` if a foreign key can point to `columns` through the primary key or a UNIQUE
+    /// of the table, by the rule `how`.
     pub(crate) fn backs(&self, columns: &[Ident], how: Backs) -> bool {
         (self.primary_key.as_ref()).is_some_and(|pk| how.covers(&pk.columns, columns))
             || (self.unique_keys.iter()).any(|u| how.covers(&u.columns, columns))
@@ -289,7 +293,7 @@ impl TableDefBuilder {
         self
     }
 
-    /// The last declared column references `table` (`"t"` or `"s.t"`) `.column`.
+    /// The last declared column points to `column` of `table` (`"t"` or `"s.t"`).
     pub fn foreign_key(mut self, table: &str, column: &str) -> Self {
         match self.columns.last() {
             Some((name, ..)) => self
@@ -403,8 +407,9 @@ impl TableDefBuilder {
     }
 }
 
-/// Every table, by qualified name (sorted: plans come out in a stable order). Serialized
-/// as a list of tables, so reading one back goes through [`SchemaModel::from_tables`].
+/// Every table, by qualified name. They're sorted, so plans always come out in the same
+/// order. It's serialized as a list of tables, so reading it back goes through
+/// [`SchemaModel::from_tables`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "Vec<TableDef>", try_from = "Vec<TableDef>")]
 pub struct SchemaModel {

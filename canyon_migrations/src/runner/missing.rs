@@ -1,9 +1,10 @@
-//! After a failed run on MySQL, the foreign keys the run dropped to make a change and
-//! didn't get to add back. MySQL can't roll back DDL, and Canyon doesn't fix what a failed
-//! run left: the error lists these keys with the SQL that adds each back.
+//! After a failed run on MySQL: the foreign keys the run dropped to make a change and
+//! didn't add back. MySQL can't roll back DDL, and Canyon doesn't fix what a failed run
+//! left. The error lists these keys, each one with the SQL that adds it back.
 //!
-//! A key the plan drops for good isn't listed: the plan wanted it gone, and the next run
-//! drops it again. Neither is one whose table or column a statement that ran dropped.
+//! A key the plan drops for good isn't listed, because the plan wanted it gone and the
+//! next run drops it again. A key whose table or column was dropped by a statement that
+//! ran isn't listed either.
 
 use crate::dialect::fk_name;
 use crate::model::{ForeignKey, QualifiedName, SchemaModel};
@@ -11,19 +12,19 @@ use crate::op::{NameChange, Op};
 use crate::planning::PlannedOp;
 use crate::planning::simulate::{Rules, apply_op};
 
-/// A key the run dropped and the plan adds back after the failure.
+/// A key the run dropped, that the plan adds back later than where it failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Missing {
-    /// Its table, with the names the ops that ran left it.
+    /// Its table, with the names it has after the ops that ran.
     pub(super) table: QualifiedName,
-    /// The key, with the names the ops that ran left it.
+    /// The key, with the names it has after the ops that ran.
     pub(super) key: ForeignKey,
-    /// Its table once the whole plan ran (the name an entity has).
+    /// Its table once the whole plan ran, which is the name an entity has.
     pub(super) final_table: QualifiedName,
 }
 
-/// `fk` of `table` once `op` ran: renames followed, `None` once its table or one of its
-/// columns (or what it points at) is gone.
+/// `fk` of `table` after `op` ran, following renames. `None` once its table, one of its
+/// columns, or what it points to is gone.
 fn follow(table: &mut QualifiedName, fk: &mut ForeignKey, op: &Op) -> Option<()> {
     match op.name_change() {
         Some(NameChange::Table { from, to }) => {
@@ -73,8 +74,8 @@ fn follow(table: &mut QualifiedName, fk: &mut ForeignKey, op: &Op) -> Option<()>
     (!gone).then_some(())
 }
 
-/// `fk` of `table` through `ran`, the ops that ran after its drop: `None` when one of
-/// them added it back already, or dropped its table or a column.
+/// `fk` of `table` through `ran`, the ops that ran after its drop. `None` when one of them
+/// already added it back, or dropped its table or one of its columns.
 fn follow_ran(
     mut table: QualifiedName,
     mut fk: ForeignKey,
@@ -89,7 +90,7 @@ fn follow_ran(
     Some((table, fk))
 }
 
-/// `fk` of `table` through `ops`, in order.
+/// `fk` of `table` through all of `ops`, in order.
 fn follow_all<'a>(
     mut table: QualifiedName,
     mut fk: ForeignKey,
@@ -101,13 +102,15 @@ fn follow_all<'a>(
     Some((table, fk))
 }
 
-/// Every key that the first `done` ops of `ops` dropped and an op after them adds back
-/// (each as the database had it then, with the names the ops that ran left it), plus
-/// the database as the `done` ops left it (what to write them against). The op that
-/// failed counts as not run: when it's a key's add, that key is listed too.
+/// Every key that the first `done` ops of `ops` dropped and an op after them adds back.
+/// Each key is as the database had it then, with the names it has after the ops that
+/// ran. Also returns the database as the `done` ops left it, to write the keys' SQL
+/// against. The op that failed counts as not run, so when it's the add of a key, that
+/// key is listed too.
 ///
 /// # Errors
-/// An op can't be applied to the model (a bug: the plan was checked the same way).
+/// An op can't be applied to the model. That's a bug, because the plan was checked the
+/// same way.
 pub(super) fn missing_keys(
     rules: Rules,
     actual: &SchemaModel,
@@ -135,8 +138,9 @@ pub(super) fn missing_keys(
                 _ => None,
             })
         {
-            // Under the name the plan gives it (`None`: Canyon's for the table as it is
-            // now), but only when a rename that ran changed what its name comes from
+            // We use the name the plan gives the key. `None` means Canyon's name for the
+            // table as it is now. We only change it if a rename that already ran changed
+            // the table or the columns the name is built from
             let renamed = now_table != *table || now_key.columns != fk.columns;
             if renamed {
                 now_key.name =
@@ -153,7 +157,7 @@ pub(super) fn missing_keys(
     Ok((found, state))
 }
 
-/// `op` adds `key` of `table` back: same table, the same key whatever its name.
+/// `true` if `op` adds `key` of `table` back: the same table and the same key, whatever its name.
 fn adds(op: &Op, table: &QualifiedName, key: &ForeignKey) -> bool {
     matches!(op, Op::AddForeignKey { table: t, key: k } if t == table && k.same_structure(key))
 }
@@ -166,7 +170,7 @@ mod tests {
     use crate::test_support::{id, introspected, q};
     use canyon_core::types::SqlType::Int;
 
-    /// MySQL's, the backend that runs without a transaction.
+    /// The rules of MySQL, the backend that runs without a transaction.
     const MYSQL: Rules = Rules {
         follow: crate::dialect::Follow::NO_FOREIGN_KEYS,
         adds: crate::model::Backs::OrderedPrefix,
@@ -198,7 +202,7 @@ mod tests {
         }
     }
 
-    /// `t0 (id PK, n)` and `s1.t1 (id, r → t0 (id))`, the key named `t1_r_fkey`.
+    /// `t0 (id PK, n)` and `s1.t1 (id, r → t0 (id))`, with the key named `t1_r_fkey`.
     fn actual() -> SchemaModel {
         let t0 = TableDef::builder("E0", "t0")
             .column("id", Int, false)
@@ -253,10 +257,10 @@ mod tests {
             key: fk("r", "t0", "id"),
             final_table: q("s1.t1"),
         };
-        // Failed at the type change, or at the add itself
+        // It failed at the type change, or at the add itself
         assert_eq!(missing(&ops, 1), std::slice::from_ref(&want));
         assert_eq!(missing(&ops, 2), std::slice::from_ref(&want));
-        // Not dropped yet, or added back already
+        // Not dropped yet, or already added back
         assert_eq!(missing(&ops, 0), []);
         assert_eq!(missing(&ops, 3), []);
     }
@@ -270,7 +274,7 @@ mod tests {
 
     #[test]
     fn a_key_whose_target_a_later_op_drops_is_not_listed() {
-        // The plan never adds it back: dropped for good
+        // The plan never adds it back, so it's dropped for good
         let drop_id = planned(Op::DropColumn {
             table: q("t0"),
             column: id("id"),
@@ -301,9 +305,9 @@ mod tests {
             alter_n(),
             add_back("t9", "key"),
         ];
-        // Failed before the renames: the old names
+        // It failed before the renames, so the old names
         assert_eq!(missing(&ops, 1)[0].key, fk("r", "t0", "id"));
-        // After them: the new ones
+        // After them, the new names
         assert_eq!(missing(&ops, 3)[0].key, fk("r", "t9", "key"));
         assert_eq!(missing(&ops, 1)[0].final_table, q("s1.t1"));
         let (_, state) = missing_keys(MYSQL, &actual(), &ops, 3).unwrap();
@@ -312,7 +316,7 @@ mod tests {
 
     #[test]
     fn the_planned_name_only_counts_once_a_rename_ran() {
-        // `s1.t1` becomes `s1.t2`; the plan adds the key back as `t2_r_2_fkey`
+        // `s1.t1` becomes `s1.t2`, and the plan adds the key back as `t2_r_2_fkey`
         let rename = planned(Op::RenameTable {
             from: q("s1.t1"),
             to: id("t2"),
@@ -325,10 +329,10 @@ mod tests {
             key: back,
         });
         let ops = [drop_key(), rename, alter_n(), add];
-        // Failed before the rename: the name it had
+        // It failed before the rename, so the name it had
         assert_eq!(missing(&ops, 1)[0].key.name, Some(id("t1_r_fkey")));
         assert_eq!(missing(&ops, 1)[0].final_table, q("s1.t2"));
-        // After it: the name the plan gives it
+        // After it, the name the plan gives it
         assert_eq!(missing(&ops, 2)[0].key.name, Some(id("t2_r_2_fkey")));
         assert_eq!(missing(&ops, 2)[0].table, q("s1.t2"));
     }

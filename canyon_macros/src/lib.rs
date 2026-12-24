@@ -64,25 +64,24 @@ fn derive_operations_tokens(input: CompilerTokenStream, generator: DeriveGenerat
 
 /// Canyon's application entry point.
 ///
-/// Initializes Canyon inside its Tokio runtime before executing the user's
-/// `main` body. With the `migrations` feature, it then migrates the datasources
-/// with `at_startup` to the `#[canyon_entity]` structs of this crate. If either
-/// fails, it prints the error and exits with code 1. When that run applies something
-/// or has a warning, it prints the summary to stderr; an up to date start prints
-/// nothing.
+/// Starts Canyon inside its Tokio runtime, then runs the user's `main` body. With the
+/// `migrations` feature, it first migrates the datasources with `at_startup` to the
+/// `#[canyon_entity]` structs of this crate. If starting or migrating fails, it prints
+/// the error and exits with code 1. When the migrations apply something or have a
+/// warning, it prints the summary to stderr. An up to date start prints nothing.
 ///
-/// With `migrations`, a flag on the command line runs the migrations on demand instead
-/// of the body: Canyon does the step on every datasource with migrations enabled
-/// (`at_startup` or not), prints what it did and exits. The body never runs, so the
+/// With `migrations`, a flag on the command line runs the migrations on demand instead of
+/// the body. Canyon does the step on every datasource with migrations enabled (with
+/// `at_startup` or not), prints what it did and exits. The body never runs, so the
 /// program's own argument parsing never sees the flag.
 ///
-/// - `--canyon-plan`: prints the plan, changes nothing. Exit code 0, also with
-///   conflicts; 1 when Canyon can't start, the entities are wrong or a database can't
-///   be read.
+/// - `--canyon-plan`: prints the plan and changes nothing. Exit code 0, also with
+///   conflicts. Exit code 1 when Canyon can't start, the entities are wrong or a database
+///   can't be read.
 /// - `--canyon-run`: applies the changes. Exit code 0, or 1 when the migrations stop.
-/// - `--canyon-interactive`: asks the open questions (renames, changes that lose data)
-///   on the terminal, then applies. Exit code 0, or 1 when the migrations stop. Answers
-///   can come from a pipe; a closed input stops it.
+/// - `--canyon-interactive`: asks the open questions on the terminal (renames, changes
+///   that lose data), then applies. Exit code 0, or 1 when the migrations stop. The
+///   answers can come from a pipe, and a closed input stops it.
 ///
 /// Any other argument starting with `--canyon-`, or two different flags, exits with code
 /// 2 before Canyon starts. Arguments after `--` are left to the program.
@@ -121,7 +120,7 @@ pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerT
     let attributes = function.attrs;
     let body = function.block.stmts;
 
-    // A `--canyon-*` flag runs its step and exits: the body never sees the flag
+    // A `--canyon-*` flag runs its step and exits, so the body never sees the flag
     let (flag_tokens, migrations_tokens) = if cfg!(feature = "migrations") {
         let flag = quote_spanned! { Span::mixed_site() =>
             let __canyon_on_demand =
@@ -130,7 +129,7 @@ pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerT
                     ::core::result::Result::Err(__canyon_text) => ::canyon_sql::__bad_flag(&__canyon_text),
                 };
         };
-        // Same span as `flag`: it reads `__canyon_on_demand`
+        // The same span as `flag`, because it reads `__canyon_on_demand`
         let migrations = quote_spanned! { Span::mixed_site() =>
             match __canyon_on_demand {
                 ::core::option::Option::Some(__canyon_step) => ::canyon_sql::__on_demand_done(
@@ -153,9 +152,10 @@ pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerT
     };
 
     // `tests/fixtures/startup_traced.rs` copies these steps by hand (init, then the `None`
-    // arm of `migrations` above): keep it in line when they change.
-    // Mixed-site: the body can't see these locals. Binding names are prefixed, because
-    // hygiene doesn't stop a `const` of the same name from turning them into patterns
+    // arm of `migrations` above), so change it too when these change.
+    // Mixed-site, so the body can't see these locals. The binding names have a prefix,
+    // because hygiene doesn't stop a `const` with the same name from turning them into
+    // patterns
     let init_tokens = quote_spanned! { Span::mixed_site() =>
         if let ::core::result::Result::Err(__canyon_error) =
             ::canyon_sql::core::Canyon::init().await
@@ -164,7 +164,7 @@ pub fn main(_meta: CompilerTokenStream, input: CompilerTokenStream) -> CompilerT
         }
     };
 
-    // The flag is read before the runtime starts: a bad one exits 2 before Canyon does
+    // The flag is read before the runtime starts, so a bad one exits with 2 before Canyon starts
     quote! {
         #(#attributes)*
         #visibility #signature {
@@ -199,7 +199,7 @@ pub fn canyon_tokio_test(
 /// - `table_name = "..."`: the table. Default: the struct name in snake case
 ///   (`TeamPlayer` → `team_player`).
 /// - `schema = "..."`: the schema. Default: the database's default schema. On MySQL a
-///   schema is a database: the migrations create it with `CREATE DATABASE`.
+///   schema is a database, so the migrations create it with `CREATE DATABASE`.
 ///
 /// Field attributes:
 ///
@@ -211,14 +211,14 @@ pub fn canyon_tokio_test(
 ///   `Read` gives `player.find_team()` and `Player::find_all_by_team(&team)`.
 /// - `#[canyon_column(...)]`, for the migrations:
 ///   - `length = n`: the maximum length of a `String` column.
-///   - `precision = p`: fractional-second digits of a `NaiveTime` or `NaiveDateTime`
-///     column, 6 by default.
+///   - `precision = p`: the digits for the fractions of a second of a `NaiveTime` or
+///     `NaiveDateTime` column, 6 by default.
 ///   - `unique`: a UNIQUE constraint on this one column. Not on an `Option` field or
 ///     the primary key.
 ///
 /// A field can have a key attribute and `#[canyon_column]` together. Put the derives
-/// before `#[canyon_entity]`: the other order is an error when a field has one of these
-/// attributes.
+/// before `#[canyon_entity]`, because the other order is an error when a field has one of
+/// these attributes.
 ///
 /// With the `migrations` feature:
 ///
@@ -230,9 +230,9 @@ pub fn canyon_tokio_test(
 ///   `Option` of them.
 /// - An autoincrement primary key must be an integer, and a primary key can't be
 ///   `Option`.
-/// - A foreign key creates the constraint in the database. It must reference the
-///   other entity's primary key, a field with `unique`, or a column with a UNIQUE
-///   constraint in the database. The other struct must be a `#[canyon_entity]`.
+/// - A foreign key creates the constraint in the database. It must point to the other
+///   entity's primary key, a field with `unique`, or a column with a UNIQUE constraint in
+///   the database. The other struct must be a `#[canyon_entity]`.
 /// - With SQL Server or MySQL enabled, a `String` primary key, foreign key or `unique`
 ///   field needs `length`: at most 450 with SQL Server and 768 with MySQL.
 /// - `table_name` and `schema` must be valid identifiers, and a generic struct needs

@@ -1,15 +1,15 @@
-//! One connection held for a whole unit of work (locks, transactions).
+//! One connection we keep for a whole unit of work (locks, transactions).
 //!
-//! On PostgreSQL and SQL Server the connection is opened outside the pool: dropping
-//! the [`Session`] closes it, so the server ends the session and with it any open
-//! transaction or session lock, also when the future is cancelled or panics. On
-//! MySQL it comes from the pool, which resets it (rollback, locks released) when it
-//! comes back.
+//! On PostgreSQL and SQL Server the connection is opened outside the pool. Dropping the
+//! [`Session`] closes it, so the server ends the session, and with it any open
+//! transaction or session lock, also when the future is cancelled or panics. On MySQL it
+//! comes from the pool, which resets it (rollback, locks released) when it gets the
+//! connection back.
 //!
-//! A statement still running when the session is dropped isn't cancelled on
-//! PostgreSQL and MySQL: the server ends the session (or the pool resets it) only once
-//! that statement finishes, and its locks are held until then. On MySQL a schema
-//! change that finishes this way stays applied.
+//! On PostgreSQL and MySQL a statement that's still running when the session is dropped
+//! isn't cancelled. The server ends the session (or the pool resets it) only once that
+//! statement finishes, and its locks are held until then. On MySQL a schema change that
+//! finishes this way stays applied.
 
 use crate::connection::contracts::DbConnection;
 use crate::connection::database_type::DatabaseType;
@@ -32,8 +32,8 @@ use mysql_async::prelude::Queryable;
 #[cfg(any(feature = "mssql", feature = "mysql"))]
 use tokio::sync::Mutex;
 
-/// A connection of its own for statements that must run on the same server
-/// session, like a lock and the transaction it guards.
+/// A connection of its own, for statements that must run in the same server session,
+/// like a lock and the transaction it protects.
 #[doc(hidden)]
 pub enum Session {
     #[cfg(feature = "postgres")]
@@ -65,11 +65,11 @@ impl Session {
         match self {
             #[cfg(feature = "postgres")]
             Self::Postgres(c) => pg_batch(c, "BEGIN").await,
-            // An RPC `BEGIN TRANSACTION` fails and still leaves a transaction open:
-            // transaction control on SQL Server only goes as plain batches
+            // An RPC `BEGIN TRANSACTION` fails and still leaves a transaction open, so on
+            // SQL Server transaction control only goes as plain batches
             #[cfg(feature = "mssql")]
             Self::SqlServer(c) => ms_batch(c, "SET XACT_ABORT ON; BEGIN TRANSACTION").await,
-            // The prepared protocol rejects `START TRANSACTION` (error 1295)
+            // The prepared protocol refuses `START TRANSACTION` (error 1295)
             #[cfg(feature = "mysql")]
             Self::MySQL(c) => my_text(c, "START TRANSACTION").await,
         }
@@ -90,10 +90,10 @@ impl Session {
     /// Rolls back the open transaction, if there is one.
     pub async fn rollback(&self) -> CanyonResult<()> {
         match self {
-            // Outside a transaction PostgreSQL only warns
+            // Outside a transaction PostgreSQL only gives a warning
             #[cfg(feature = "postgres")]
             Self::Postgres(c) => pg_batch(c, "ROLLBACK").await,
-            // With XACT_ABORT ON a failed statement already rolled everything back
+            // With XACT_ABORT ON a failed statement already rolled back everything
             #[cfg(feature = "mssql")]
             Self::SqlServer(c) => ms_batch(c, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION").await,
             #[cfg(feature = "mysql")]
@@ -101,21 +101,21 @@ impl Session {
         }
     }
 
-    /// Rolls back whatever is still open and closes the connection (MySQL: gives it
-    /// back to the pool, without any user lock). The connection goes away even when
-    /// the rollback fails; that error is returned. On PostgreSQL closing is the
-    /// rollback: no statement is sent.
+    /// Rolls back whatever is still open and closes the connection (on MySQL it gives the
+    /// connection back to the pool, without any user lock). The connection goes away even
+    /// when the rollback fails, and then that error is returned. On PostgreSQL closing is
+    /// the rollback, so no statement is sent.
     pub async fn release(self) -> CanyonResult<()> {
         match self {
-            // Dropping the client ends the connection task and the server session, which
-            // rolls back an open transaction. A `ROLLBACK` outside one only adds a
-            // WARNING to the server log on every release
+            // Dropping the client ends the connection task and the server session, and that
+            // rolls back an open transaction. A `ROLLBACK` outside a transaction would only
+            // add a WARNING to the server log on every release
             #[cfg(feature = "postgres")]
             Self::Postgres(c) => {
                 drop(c);
                 Ok(())
             }
-            // `close` returns before the server ends the session: the rollback first, so
+            // `close` returns before the server ends the session, so we roll back first and
             // the transaction is gone when this returns
             #[cfg(feature = "mssql")]
             Self::SqlServer(c) => {
@@ -127,8 +127,8 @@ impl Session {
                     .map_err(|source| QueryError::sql_server(source).into());
                 rolled_back.and(closed)
             }
-            // The pool resets the connection on return, but asynchronously: unlock now
-            // so the next run doesn't wait for it
+            // The pool resets the connection when it gets it back, but in the background,
+            // so we unlock now and the next run doesn't wait for it
             #[cfg(feature = "mysql")]
             Self::MySQL(c) => {
                 let rolled_back = my_text(&c, "ROLLBACK").await;
@@ -138,8 +138,8 @@ impl Session {
         }
     }
 
-    /// `false` where schema changes commit on their own (MySQL), so a plan can't
-    /// run inside one transaction there.
+    /// `false` where schema changes commit on their own (MySQL), so there a plan can't run
+    /// inside one transaction.
     pub fn transactional_ddl(&self) -> bool {
         match self {
             #[cfg(feature = "mysql")]

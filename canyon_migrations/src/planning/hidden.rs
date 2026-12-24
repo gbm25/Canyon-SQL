@@ -1,8 +1,8 @@
-//! MySQL only shows a login the tables it has a right on, and their foreign keys with
-//! them. A key from such a table into one of the model's tables isn't in the catalog the
-//! plan starts from, and an op that breaks it fails halfway through the run.
-//! `INNODB_FOREIGN` still lists it when the login may read it: these checks say which
-//! tables to ask about, and which of the keys found the plan breaks.
+//! MySQL only shows a login the tables it has a right on, and the foreign keys of those
+//! tables. A key from another table into one of the model's tables isn't in the catalog
+//! the plan starts from, and an op that breaks it fails in the middle of the run.
+//! `INNODB_FOREIGN` still lists it when the login is allowed to read it. These checks say
+//! which tables to ask about, and which of the keys we found the plan breaks.
 
 use super::Conflict;
 use crate::dialect::uq_name;
@@ -11,7 +11,7 @@ use crate::model::{Ident, QualifiedName, SchemaModel, same_columns};
 use crate::op::{NameChange, Op};
 use std::collections::BTreeMap;
 
-/// The names in the database of what the ops name, as the renames before them leave it.
+/// The names in the database of what the ops name, after the renames before them.
 #[derive(Default)]
 struct InDatabase {
     /// Name now → name in the database.
@@ -34,7 +34,7 @@ impl InDatabase {
         self.tables.insert(to, was);
     }
 
-    /// Takes in the renames of `op`; run it after looking at `op`.
+    /// Takes in the renames of `op`. Call it after looking at `op`.
     fn follow(&mut self, op: &Op) {
         match op.name_change() {
             Some(NameChange::Table { from, to }) => self.moved(from, to),
@@ -49,18 +49,18 @@ impl InDatabase {
     }
 }
 
-/// What an op does to a table that MySQL refuses while a foreign key points at it.
+/// What an op does to a table that MySQL refuses while a foreign key points to it.
 enum Hit {
     Table,
     Column(Ident),
     PrimaryKey,
-    /// `None`: no UNIQUE of the table has that name in the database.
+    /// `None` means no UNIQUE of the table has that name in the database.
     Unique(Option<Vec<Ident>>),
 }
 
-/// `op`'s table (database name) and what it does to it, when that can break a key
-/// pointing at the table. Renames and column changes MySQL takes with such a key in
-/// place (nullability) are left out.
+/// The table of `op` (its name in the database) and what the op does to it, when that
+/// can break a key pointing to the table. Renames, and column changes MySQL accepts with
+/// such a key in place (nullability), are left out.
 fn hit(actual: &SchemaModel, names: &InDatabase, op: &Op) -> Option<(QualifiedName, Hit)> {
     let column = |table: &QualifiedName, column: &Ident| {
         let t = names.table(table);
@@ -76,7 +76,7 @@ fn hit(actual: &SchemaModel, names: &InDatabase, op: &Op) -> Option<(QualifiedNa
         Op::DropPrimaryKey { table, .. } => Some((names.table(table), Hit::PrimaryKey)),
         Op::DropUnique { table, name } => {
             let t = names.table(table);
-            // The name once the renames ran: a Canyon name followed its table
+            // The name after the renames, because a Canyon name follows its table
             let columns = actual.table(&t).and_then(|have| {
                 (have.unique_keys.iter())
                     .find(|u| u.name.as_ref() == Some(name) || uq_name(table, &u.columns) == *name)
@@ -101,7 +101,7 @@ fn hit(actual: &SchemaModel, names: &InDatabase, op: &Op) -> Option<(QualifiedNa
 }
 
 /// The tables of the database (as it is before the plan) that an op of `ops` changes in a
-/// way a foreign key into them could block: the ones to ask `INNODB_FOREIGN` about.
+/// way a foreign key into them could block. These are the ones to ask `INNODB_FOREIGN` about.
 pub(crate) fn at_risk<'a>(
     actual: &SchemaModel,
     ops: impl IntoIterator<Item = &'a Op>,
@@ -120,23 +120,23 @@ pub(crate) fn at_risk<'a>(
     found
 }
 
-/// A key on `key` may be the index a foreign key to `columns` uses: they are its first
-/// columns. Counted when such a key is dropped.
+/// `true` if a key on `key` may be the index a foreign key to `columns` uses, because
+/// they're its first columns. We count it when such a key is dropped.
 fn may_serve(key: &[Ident], columns: &[Ident]) -> bool {
     key.len() >= columns.len() && same_columns(&key[..columns.len()], columns)
 }
 
-/// A key on `key` keeps a foreign key to `columns` once the one it used is dropped: the
-/// same columns, in the same order (MySQL needs them as the index's leading columns). A
-/// key that only starts with them doesn't on MySQL 8.4+ (1553, probe BCK-02).
+/// `true` if a key on `key` can keep a foreign key to `columns` once the key it used is
+/// dropped: the same columns, in the same order (MySQL needs them as the first columns of
+/// the index). A key that only starts with them isn't enough on MySQL 8.4+ (1553).
 fn serves(key: &[Ident], columns: &[Ident]) -> bool {
     key == columns
 }
 
-/// The keys of `hidden` that `ops` (in the order they run) would break, each as a
-/// [`Conflict::HiddenForeignKey`]: its table is dropped, a column it points at is
-/// dropped or changed, or every key of the table that serves it is dropped. A unique
-/// index the model doesn't show could still serve it: Canyon stops anyway.
+/// The keys of `hidden` that `ops` (in the order they run) would break, each one as a
+/// [`Conflict::HiddenForeignKey`]. A key breaks when its table is dropped, a column it
+/// points to is dropped or changed, or every key of the table it can use is dropped. A
+/// unique index the model doesn't show could still work for it, but Canyon stops anyway.
 pub(crate) fn conflicts<'a>(
     actual: &SchemaModel,
     ops: impl IntoIterator<Item = &'a Op> + Clone,
@@ -193,7 +193,7 @@ mod tests {
     use crate::test_support::{id, introspected, q};
     use canyon_core::types::SqlType::{BigInt, Int};
 
-    /// `t0 (id_old INT PK, id INT)`, a UNIQUE `t0_id_old_hand` on `id_old` when `unique`.
+    /// `t0 (id_old INT PK, id INT)`, with a UNIQUE `t0_id_old_hand` on `id_old` if `unique`.
     fn actual(unique: bool) -> SchemaModel {
         let mut t0 = introspected(
             TableDef::builder("E0", "t0")
@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn a_dropped_primary_key_the_key_needs_is_a_conflict() {
         assert_eq!(check(false, &[drop_pk(), add_pk("id")]), [conflict()]);
-        // Dropped and added back on the same column: MySQL still refuses the drop
+        // Dropped and added back on the same column, but MySQL still refuses the drop
         assert_eq!(check(false, &[drop_pk(), add_pk("id_old")]), [conflict()]);
     }
 
@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(check(true, &[drop_pk(), drop_unique.clone()]), [conflict()]);
         // The primary key stays
         assert_eq!(check(true, &[drop_unique]), []);
-        // A UNIQUE name the database doesn't have: it may be the one
+        // A UNIQUE name the database doesn't have, so it may be the one the key uses
         let unknown = Op::DropUnique {
             table: q("t0"),
             name: id("t0_other_ukey"),
@@ -288,8 +288,8 @@ mod tests {
         assert_eq!(check(true, &[drop_pk(), unknown]), [conflict()]);
     }
 
-    /// MySQL 8.4+ refuses the drop when only a key that starts with the columns is left
-    /// (1553, probe BCK-02); a key that only starts with them may be the one in use.
+    /// MySQL 8.4+ refuses the drop when the only key left just starts with the columns
+    /// (1553). A key that starts with them may be the one in use.
     #[test]
     fn only_a_whole_key_left_serves_the_key() {
         let with_unique = |columns: &[&str]| {
@@ -304,7 +304,7 @@ mod tests {
         let ops = [drop_pk(), add_pk("id")];
         let prefix = with_unique(&["id_old", "id"]);
         assert_eq!(conflicts(&prefix, &ops, &[hidden()]), [conflict()]);
-        // The primary key starts with the columns: dropping it may drop the index in use
+        // The primary key starts with the columns, so dropping it may drop the index in use
         let mut model = actual(false);
         let t0 = model.tables.get_mut(&q("t0")).unwrap();
         t0.primary_key.as_mut().unwrap().columns = vec![id("id_old"), id("id")];
@@ -344,7 +344,7 @@ mod tests {
                 "{op:?}"
             );
         }
-        // Other columns, other tables
+        // Other columns and other tables
         assert_eq!(check(false, &[alter("t0", "id")]), []);
         let other_table = Op::DropColumn {
             table: q("t9"),
@@ -374,7 +374,7 @@ mod tests {
         let ops = [rename_table, rename_column, alter("t0_new", "key")];
         assert_eq!(check(false, &ops), [conflict()]);
         assert_eq!(at_risk(&actual(false), &ops), [q("t0")]);
-        // A column that takes the old name isn't the one the key points at
+        // A column that takes the old name isn't the one the key points to
         let ops = [
             Op::RenameColumn {
                 table: q("t0"),

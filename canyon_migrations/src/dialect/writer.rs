@@ -4,7 +4,7 @@ use crate::op::{Param, Statement};
 use canyon_core::query::querybuilder::syntax::dialect::PlaceholderSymbol;
 use std::marker::PhantomData;
 
-/// A column type as SQL text. Only dialects build it.
+/// A column type as SQL text. Only the dialects build it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeSql(String);
 
@@ -22,12 +22,13 @@ impl TypeSql {
     }
 }
 
-/// Most parameters Canyon binds in one statement: SQL Server takes 2100 at most (its
-/// `sp_executesql` uses 2 of them).
+/// The most parameters Canyon binds in one statement. SQL Server takes 2100 at most, and
+/// its `sp_executesql` uses 2 of them.
 pub(crate) const MAX_PARAMS: usize = 2000;
 
-/// Builds one statement. Text goes in only as `&'static str`, names only quoted,
-/// values only as parameters.
+/// Builds one statement. SQL text only goes in as `&'static str`, names only quoted, and
+/// values only as parameters. The exceptions have their own methods: SQL the catalog
+/// gave us, an escaped literal, and a number.
 pub struct DdlWriter<D: DdlDialect> {
     sql: String,
     params: Vec<Param>,
@@ -81,20 +82,20 @@ impl<D: DdlDialect> DdlWriter<D> {
         self
     }
 
-    /// SQL text the database itself reported (a type or a default expression).
+    /// SQL text the database itself gave us (a type or a default expression).
     pub(crate) fn catalog_sql(&mut self, sql: &CatalogSql) -> &mut Self {
         self.sql.push_str(sql.as_str());
         self
     }
 
-    /// `value` as an escaped string literal, for data that has to be in the DDL text
-    /// (a default value). Everything else goes in as a parameter.
+    /// `value` as an escaped string literal, for data that must be in the DDL text (a
+    /// default value). Everything else goes in as a parameter.
     pub(crate) fn literal(&mut self, value: &str) -> &mut Self {
         self.sql.push_str(&D::text_literal(value));
         self
     }
 
-    /// `n` as a number in the text (a place in a batch, never data).
+    /// `n` as a number in the text (a position in a batch, never data).
     pub(crate) fn number(&mut self, n: usize) -> &mut Self {
         use std::fmt::Write;
         let _ = write!(self.sql, "{n}");
@@ -114,7 +115,7 @@ impl<D: DdlDialect> DdlWriter<D> {
         self
     }
 
-    /// The statement, transactional when the backend's DDL is.
+    /// The statement, marked transactional when the backend's DDL is.
     pub(crate) fn finish(self) -> Statement {
         let transactional = D::TRANSACTIONAL_DDL;
         self.finish_with(transactional)
@@ -128,7 +129,7 @@ impl<D: DdlDialect> DdlWriter<D> {
         }
     }
 
-    /// Just the text, for a quoted name passed as a parameter value.
+    /// Only the text, for a quoted name that goes as a parameter value.
     #[cfg_attr(not(any(feature = "postgres", feature = "mssql")), allow(dead_code))]
     pub(crate) fn into_sql(self) -> String {
         self.sql
@@ -137,8 +138,8 @@ impl<D: DdlDialect> DdlWriter<D> {
 
 #[cfg(feature = "mysql")]
 impl DdlWriter<canyon_core::query::querybuilder::syntax::dialect::MySql> {
-    /// A MySQL `COMMENT` string: it takes no hex literal (error 1064), so quotes are
-    /// doubled, and backslashes too unless `NO_BACKSLASH_ESCAPES` makes them plain.
+    /// A MySQL `COMMENT` string. It doesn't accept a hex literal (error 1064), so we double
+    /// the quotes, and the backslashes too unless `NO_BACKSLASH_ESCAPES` makes them plain.
     pub(crate) fn comment(&mut self, value: &str, no_backslash_escapes: bool) -> &mut Self {
         self.sql.push('\'');
         for c in value.chars() {
@@ -155,7 +156,7 @@ impl DdlWriter<canyon_core::query::querybuilder::syntax::dialect::MySql> {
 
 #[cfg(test)]
 mod tests {
-    // Each test is gated by the backends it names: with fewer backends some helpers go unused
+    // Each test only builds with the backends it names, so with fewer backends some helpers aren't used
     #![cfg_attr(
         not(all(feature = "postgres", feature = "mssql", feature = "mysql")),
         allow(dead_code, unused_imports)

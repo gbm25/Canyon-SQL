@@ -1,7 +1,7 @@
 //! Canyon's own tables: the schema snapshot and the migration history, and the
-//! `canyon_memory` table of the old engine, which is only read.
+//! `canyon_memory` table of the old engine, which we only read.
 //!
-//! The snapshot holds the model the code asked for, never these tables.
+//! The snapshot has the model the code asked for, never these tables.
 
 use crate::dialect::{DdlDialect, DdlWriter, SNAPSHOT_TABLE};
 use crate::introspect::CANYON_TABLES;
@@ -23,25 +23,27 @@ use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The layout of [`SnapshotDoc`]. Bump it when the JSON changes in a way old readers
-/// can't take.
+/// The layout of [`SnapshotDoc`]. Raise it when the JSON changes in a way old readers
+/// can't read.
 pub(crate) const SNAPSHOT_FORMAT_VERSION: i32 = 1;
 
 pub(crate) const HISTORY_TABLE: &str = "canyon_migration_history";
-/// The old engine's table, only read.
+/// The old engine's table. We only read it.
 pub(crate) const LEGACY_TABLE: &str = "canyon_memory";
 const OP_MAX_LEN: usize = 200;
-/// The longest datasource name the history table takes.
+/// The longest datasource name the history table can store.
 pub(crate) const DATASOURCE_MAX_LEN: usize = 100;
 
-/// The tables Canyon creates for itself, to be created through the engine like any other.
+/// The tables Canyon creates for itself. They're created through the engine like any
+/// other table.
 ///
-/// `canyon_migration_history` has a row per statement a run executed. On a failure its
-/// `error` column keeps only Canyon's message and the database's error code (for example
-/// `PostgreSQL query failed (SQLSTATE 23505)`), never the database's text, which may quote
-/// row values. The full text is in the error the run returns.
+/// `canyon_migration_history` has a row for each statement a run executed. On a failure
+/// its `error` column only keeps Canyon's message and the database's error code (for
+/// example `PostgreSQL query failed (SQLSTATE 23505)`), never the database's text, which
+/// may have row values in it. The full text is in the error the run returns.
+///
 /// # Errors
-/// A definition the model refuses; the unit test builds them all.
+/// A definition the model refuses. The unit test builds them all.
 pub fn canyon_tables() -> Result<Vec<TableDef>, ModelError> {
     use SqlType::*;
     let id = |b: TableDefBuilder| {
@@ -71,7 +73,7 @@ pub fn canyon_tables() -> Result<Vec<TableDef>, ModelError> {
     ])
 }
 
-/// A column change the user said no to, so it isn't offered again.
+/// A column change the user said no to, so we don't offer it again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Declined {
     pub table: QualifiedName,
@@ -88,7 +90,7 @@ pub struct SnapshotDoc {
     pub declined_tighten: Vec<Declined>,
 }
 
-/// A snapshot that can't be used.
+/// A snapshot we can't use.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SnapshotError {
@@ -96,8 +98,8 @@ pub enum SnapshotError {
     UnknownVersion { found: i32 },
     /// Not a snapshot document.
     Invalid(serde_json::Error),
-    /// The model holds SQL text read from a database, which a snapshot never gives
-    /// back: storing it would make every later read fail.
+    /// The model has SQL text read from a database, which a snapshot never gives back.
+    /// Storing it would make every later read fail.
     Unreadable {
         table: String,
         column: String,
@@ -138,8 +140,8 @@ impl std::error::Error for SnapshotError {
 }
 
 impl SnapshotDoc {
-    /// Canyon's own tables are dropped from `tables`: the next run would see them as
-    /// tables the user's model doesn't have.
+    /// Canyon's own tables are taken out of `tables`, otherwise the next run would see
+    /// them as tables the user's model doesn't have.
     pub fn new(mut tables: SchemaModel, declined_tighten: Vec<Declined>) -> Self {
         tables.tables.retain(|name, _| {
             name.schema.is_some() || !CANYON_TABLES.contains(&name.name.as_str())
@@ -151,8 +153,8 @@ impl SnapshotDoc {
         }
     }
 
-    /// Refuses a model with a column type, default, collation or `ON UPDATE` that came
-    /// from a database: it serializes but never deserializes.
+    /// Refuses a model with a column type, default, collation or `ON UPDATE` that came from
+    /// a database, because it serializes but never deserializes.
     ///
     /// # Errors
     /// [`SnapshotError::Unreadable`], naming the column.
@@ -182,8 +184,8 @@ impl SnapshotDoc {
         Ok(())
     }
 
-    /// Reads the stored JSON. The version is checked first, so a newer layout reports
-    /// its version instead of a parse error.
+    /// Reads the stored JSON. We check the version first, so a newer layout shows its
+    /// version instead of a parse error.
     ///
     /// # Errors
     /// The text isn't a snapshot, or its version isn't `SNAPSHOT_FORMAT_VERSION`.
@@ -202,7 +204,7 @@ impl SnapshotDoc {
     }
 }
 
-/// One statement a run executed (or failed to).
+/// One statement a run executed (or tried to).
 pub struct HistoryRow<'a> {
     pub run_id: &'a str,
     pub datasource: &'a str,
@@ -226,16 +228,16 @@ fn truncate(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
-/// Most history rows in one INSERT: 8 parameters each (SQL Server also takes 1000 rows
-/// at most in one `VALUES`).
+/// The most history rows in one INSERT, with 8 parameters each (SQL Server also takes
+/// 1000 rows at most in one `VALUES`).
 const HISTORY_ROWS_PER_INSERT: usize = crate::dialect::MAX_PARAMS / 8;
 const _: () = assert!(
     HISTORY_ROWS_PER_INSERT <= 1000,
     "SQL Server: 1000 rows per VALUES"
 );
 
-/// Records one statement. The error column is left out when there is none, so it stays
-/// NULL.
+/// Writes the history row of one statement. The error column is left out when there's no
+/// error, so it stays NULL.
 pub fn insert_history<D: DdlDialect>(row: &HistoryRow<'_>) -> Statement {
     let mut w = DdlWriter::<D>::new();
     history_head(&mut w, row.error.is_some());
@@ -243,7 +245,8 @@ pub fn insert_history<D: DdlDialect>(row: &HistoryRow<'_>) -> Statement {
     w.finish_with(true)
 }
 
-/// Records statements that ran fine (no error), in as few INSERTs as fit.
+/// Writes the history rows of statements that ran fine (no error), in as few INSERTs as
+/// possible.
 pub(crate) fn insert_history_rows<D: DdlDialect>(rows: &[HistoryRow<'_>]) -> Vec<Statement> {
     (rows.chunks(HISTORY_ROWS_PER_INSERT))
         .map(|chunk| {
@@ -297,15 +300,15 @@ fn history_values<D: DdlDialect>(w: &mut DdlWriter<D>, row: &HistoryRow<'_>) {
 /// Stores `doc` as the newest snapshot.
 ///
 /// # Errors
-/// `doc` holds something a snapshot can't read back (a column type or default taken from
-/// a database), or can't be serialized.
+/// `doc` has something a snapshot can't read back (a column type or default taken from a
+/// database), or can't be serialized.
 pub fn insert_snapshot<D: DdlDialect>(
     run_id: &str,
     doc: &SnapshotDoc,
 ) -> Result<Statement, SnapshotError> {
     doc.check_readable()?;
     let json = serde_json::to_string(doc).map_err(SnapshotError::Invalid)?;
-    // What gets stored must come back
+    // What we store must read back
     SnapshotDoc::from_json(&json)?;
     let mut w = DdlWriter::<D>::new();
     w.raw("INSERT INTO ");
@@ -328,7 +331,7 @@ fn decode_error(detail: impl fmt::Display) -> CanyonError {
     MappingError::custom(format!("reading Canyon's tables failed: {detail}")).into()
 }
 
-/// One column of every row as text; NULL stays `None`.
+/// One column of every row as text. NULL stays `None`.
 fn text_column(rows: &CanyonRows, column: usize) -> CanyonResult<Vec<Option<String>>> {
     match rows {
         #[cfg(feature = "postgres")]
@@ -360,7 +363,7 @@ fn text_column(rows: &CanyonRows, column: usize) -> CanyonResult<Vec<Option<Stri
     }
 }
 
-/// The JSON of the newest snapshot, `None` when there is none.
+/// The JSON of the newest snapshot. `None` when there's no snapshot.
 ///
 /// # Errors
 /// The query fails.
@@ -376,8 +379,9 @@ pub async fn read_snapshot<D: DdlDialect>(
 
 /// The struct and table names the old engine kept in `canyon_memory`.
 ///
-/// Call it only when `Catalog::canyon_tables` lists `canyon_memory`: with no such table
-/// the query fails. MySQL's old engine never made the table, so there it answers empty.
+/// Only call it when `Catalog::canyon_tables` lists `canyon_memory`, because without that
+/// table the query fails. MySQL's old engine never made the table, so on MySQL it returns
+/// nothing.
 ///
 /// # Errors
 /// The query fails or a row can't be read.
@@ -406,8 +410,8 @@ pub async fn read_legacy(conn: &impl DbConnection) -> CanyonResult<Vec<LegacyRow
         .collect())
 }
 
-/// `<unix millis in hex>-<8 hex digits>`: sortable by time, and told apart from a run
-/// in the same millisecond.
+/// `<unix millis in hex>-<8 hex digits>`. It sorts by time, and two runs in the same
+/// millisecond still get different ids.
 pub fn new_run_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let millis = SystemTime::now()
@@ -471,7 +475,7 @@ mod tests {
         assert_eq!(SnapshotDoc::from_json(&json).expect("reads back"), doc);
     }
 
-    // The stored layout: a rename here would make old snapshots unreadable
+    // The stored layout. Renaming something here would make old snapshots unreadable
     #[test]
     fn snapshot_json_is_stable() {
         let json = serde_json::to_string(&small_doc()).expect("serializes");
@@ -488,7 +492,7 @@ mod tests {
         let err = SnapshotDoc::from_json(&json).expect_err("a newer layout");
         assert!(matches!(err, SnapshotError::UnknownVersion { found: 9 }));
         assert!(err.to_string().contains("version 9"), "{err}");
-        // even when the rest of it is of a layout this version can't read
+        // Also when the rest of it has a layout this version can't read
         let err = SnapshotDoc::from_json("{\"format_version\":2,\"other\":true}")
             .expect_err("a newer layout");
         assert!(matches!(err, SnapshotError::UnknownVersion { found: 2 }));

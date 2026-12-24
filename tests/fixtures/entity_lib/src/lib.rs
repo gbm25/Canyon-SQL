@@ -1,4 +1,4 @@
-//! Entities defined outside the crate that migrates them: the `migrator_app` fixture of
+//! Entities defined outside the crate that migrates them. The `migrator_app` fixture of
 //! `tests` lists them through `ENTITIES`.
 
 use canyon_sql::macros::*;

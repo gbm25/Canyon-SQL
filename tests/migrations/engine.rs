@@ -1,6 +1,6 @@
-//! Canyon's own tables on real databases (created through the engine, then written and
-//! read back), and whole runs in special cases: two at once, a statement the database
-//! refuses, an upgrade from what the old engine made, hostile values.
+//! Canyon's own tables on real databases: we create them through the engine, then write
+//! and read them back. Also whole runs in special cases: two runs at once, a statement
+//! the database refuses, an upgrade from what the old engine made, and hostile values.
 
 use crate::support::Backend;
 use crate::support::migrations::*;
@@ -131,7 +131,7 @@ async fn canyon_tables_hold_history_and_snapshots(datasource: &str) -> CanyonRes
             .await?;
         assert_eq!(nulls.len(), 1, "no error is NULL");
 
-        // No snapshot yet, then the newest one
+        // No snapshot at first, then we always read the newest one
         assert_eq!(read_latest(db).await?, None);
         let first = user_doc();
         run(db, &snapshot(db.db_type(), "run-1", &first)).await?;
@@ -141,7 +141,7 @@ async fn canyon_tables_hold_history_and_snapshots(datasource: &str) -> CanyonRes
         let json = read_latest(db).await?.expect("a snapshot");
         assert_eq!(SnapshotDoc::from_json(&json).expect("readable"), second);
 
-        // Writing them didn't change what introspection sees of the user's schema
+        // Writing them doesn't change the user's tables as introspection reads them
         assert!(read(db, &[]).await.model.tables.is_empty());
         Ok(())
     })
@@ -152,7 +152,7 @@ per_backend!(canyon_tables_hold_history_and_snapshots);
 db_test!(legacy_rows_are_read_when_the_table_exists, async |db| {
     let catalog = read(db, &[]).await;
     assert!(!catalog.canyon_tables.iter().any(|t| t == "canyon_memory"));
-    // MySQL answers without asking the database, so no table is needed there
+    // On MySQL it returns empty without a query, so it works with no table
     if db.backend() == Backend::Mysql {
         assert!(read_legacy(db.conn()).await?.is_empty());
     }
@@ -189,7 +189,7 @@ db_test!(legacy_rows_are_read_when_the_table_exists, async |db| {
     assert!(catalog.model.tables.is_empty(), "left out of the model");
     let legacy = read_legacy(db.conn()).await?;
     match db.backend() {
-        // The old engine never made this table there
+        // The old engine never made this table on MySQL
         Backend::Mysql => assert!(legacy.is_empty()),
         _ => {
             let pairs: Vec<_> = legacy
@@ -202,7 +202,7 @@ db_test!(legacy_rows_are_read_when_the_table_exists, async |db| {
     Ok(())
 });
 
-// ---- through the whole run: concurrency, failures, upgrade, hostile values
+// ---- Whole runs: two at once, failures, upgrade, hostile values
 
 const HOSTILE: &str = "it's ] -- ;";
 const HOSTILE_NAME: &str = "it's \"q\" `b` ]x /* c */ -- ;";
@@ -213,7 +213,7 @@ fn destructive() -> MigrationsConfig {
     all
 }
 
-/// What a plan has to be, as `planned` gives it.
+/// The plan we expect, in the shape `planned` returns.
 fn ops(described: &[&str]) -> Result<Vec<String>, Vec<Conflict>> {
     Ok(described.iter().map(|d| (*d).to_owned()).collect())
 }
@@ -238,7 +238,7 @@ db_test!(two_runs_at_once, async |db| {
     let (applied, idle) = if a.statements > 0 { (a, b) } else { (b, a) };
     assert!(applied.statements > 0, "{a:?} {b:?}");
     assert_eq!(idle.statements, 0, "the second found nothing to do");
-    // Refused at least once, the second waited a retry before it got the lock
+    // The second run found the lock taken at least once, so it waited one retry
     assert!(elapsed >= Duration::from_millis(450), "{elapsed:?}");
 
     let runs = texts(db, &format!("SELECT DISTINCT run_id FROM {HISTORY}")).await?;
@@ -252,7 +252,7 @@ db_test!(two_runs_at_once, async |db| {
     assert_eq!(num(db, "COUNT(*)", SNAPSHOT).await?, 1);
     let tables: Vec<_> = read(db, &[]).await.model.tables.into_keys().collect();
     assert_eq!(tables, [q("league"), q("player")]);
-    // Free at once, not a few ms later (MySQL unlocks before closing)
+    // The lock is free right away, not a few ms later (on MySQL we unlock before closing)
     assert!(lock_free_now(db).await?);
 
     // While another session holds the lock, a run gives up after its timeout
@@ -272,9 +272,9 @@ db_test!(two_runs_at_once, async |db| {
     Ok(())
 });
 
-/// A statement the database refuses (`'b'` isn't a number): the error says where the
-/// run stopped and what stayed, the history has the failure, and once the data is fixed
-/// the next run gets to the target.
+/// The database refuses a statement, because `'b'` isn't a number. The error says where
+/// the run stopped and what stayed, and the history has the failure. Once we fix the
+/// data, the next run gets to the target.
 async fn a_failing_alter_reports_where_it_stopped(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "failing_alter", async |db| {
         run_models(
@@ -360,7 +360,7 @@ async fn a_failing_alter_reports_where_it_stopped(datasource: &str) -> CanyonRes
         assert_eq!(rolled_back, transactional);
         assert!(lock_free_now(db).await?, "lock released after the failure");
 
-        // The failure is in the history, with the error code but not the server's text
+        // The failure is in the history, with the error code but without the server's text
         let failed_row =
             |column: &str| format!("SELECT {column} FROM {HISTORY} WHERE status = 'failed'");
         assert_eq!(
@@ -381,7 +381,7 @@ async fn a_failing_alter_reports_where_it_stopped(datasource: &str) -> CanyonRes
 
         let after = read(db, &[]).await;
         if *transactional {
-            // Rolled back: only the failure row is new
+            // Everything was rolled back, the only new row is the failure
             assert_eq!(after.model, before.model);
             assert_eq!(after.canyon_tables, before.canyon_tables);
             assert_eq!(num(db, "COUNT(*)", HISTORY).await?, history_before + 1);
@@ -390,7 +390,7 @@ async fn a_failing_alter_reports_where_it_stopped(datasource: &str) -> CanyonRes
                 ops(&[added, change])
             );
         } else {
-            // The added column stays, with its history row
+            // The column added before the failure stays, with its history row
             assert_eq!(num(db, "COUNT(*)", HISTORY).await?, history_before + 2);
             assert_eq!(
                 planned(db, &destructive(), &desired, None).await?.0,
@@ -403,7 +403,7 @@ async fn a_failing_alter_reports_where_it_stopped(datasource: &str) -> CanyonRes
             "no snapshot of a failed run"
         );
 
-        // Fixed by hand, the next run gets to the target
+        // After we fix the row by hand, the next run gets to the target
         db.conn()
             .execute("UPDATE player SET name = '2' WHERE id = 2", &[])
             .await?;
@@ -427,9 +427,9 @@ async fn a_failing_alter_reports_where_it_stopped(datasource: &str) -> CanyonRes
 per_backend!(a_failing_alter_reports_where_it_stopped);
 
 /// What the old engine made, statement by statement: `CreateTable` with
-/// `to_postgres_syntax` / `to_sqlserver_syntax`, then on PostgreSQL the primary key, the
-/// identity and the foreign key (on SQL Server those three were never written), and its
-/// `canyon_memory` table with a row per entity. It never migrated MySQL.
+/// `to_postgres_syntax` or `to_sqlserver_syntax`, then on PostgreSQL the primary key, the
+/// identity and the foreign key, and its `canyon_memory` table with a row per entity.
+/// On SQL Server it never wrote the keys or the identity. It never migrated MySQL.
 fn old_canyon_ddl(db: DatabaseType) -> &'static [&'static str] {
     match Backend::of(db) {
         Backend::Pg => &[
@@ -470,11 +470,11 @@ fn old_canyon_ddl(db: DatabaseType) -> &'static [&'static str] {
     }
 }
 
-/// The same entities today: `League` now maps to `leagues`, `short` is the `i16` it
-/// always was, and `nick` became an `Option<String>`.
+/// The same entities today: `League` now maps to `leagues`, `short` is still an `i16`,
+/// and `nick` is now an `Option<String>`.
 fn new_canyon_model() -> [TableDef; 2] {
     let text = SqlType::Text { max_len: None };
-    // paths, as the macro writes them: the old `canyon_memory` rows have bare names
+    // Struct paths, like the macro writes them. The old `canyon_memory` rows only have the struct name
     let leagues = TableDef::builder("app::models::League", "leagues")
         .column("id", SqlType::Int, false)
         .primary_key(Some(Generated::Identity))
@@ -539,7 +539,7 @@ db_test!(upgrade_from_old_canyon, async |db| {
     };
 
     if legacy.is_empty() {
-        // Nothing to upgrade: a first run like any other
+        // Nothing to upgrade, so it's a first run like any other
         assert_eq!(
             planned(db, &settings(5), &desired, None).await?.0,
             ops(&[
@@ -549,8 +549,8 @@ db_test!(upgrade_from_old_canyon, async |db| {
             ])
         );
     } else {
-        // The old `integer` for an `i16` holds a value `smallint` can't: refused, and
-        // nothing written
+        // The old engine made the `i16` an `integer`, and it has a value `smallint` can't
+        // hold. The run stops and writes nothing
         let before = read(db, &[]).await;
         let err = run_models(&target(db, settings(5)), &desired)
             .await
@@ -577,8 +577,9 @@ db_test!(upgrade_from_old_canyon, async |db| {
         db.conn()
             .execute("UPDATE league SET short = 7", &[])
             .await?;
-        // `canyon_memory` keeps the rename; on SQL Server the old engine left the
-        // keys out, so they come now (the identities by rebuilding the tables)
+        // The `canyon_memory` row says `League` was `league`, so it's a rename.
+        // On SQL Server the old engine never wrote the keys, so we add them now. The
+        // identities need a rebuild of the tables
         let mut want = vec![
             "rename table league to leagues",
             "change type of leagues.short to smallint",
@@ -619,7 +620,7 @@ db_test!(upgrade_from_old_canyon, async |db| {
             .is_some_and(|t| t.is_identity(&id("id")))
     );
 
-    // The identity carries on after the rows that were there; the key holds
+    // The identity goes on after the rows that were there, and the foreign key works
     db.conn()
         .execute(
             "INSERT INTO leagues (ext_id, name, short, created) \
@@ -644,14 +645,14 @@ db_test!(upgrade_from_old_canyon, async |db| {
             .await;
         assert!(orphan.is_err(), "the foreign key is there");
     }
-    // Read once, never written: the old table stays as it was
+    // We read the old table but never write it, so it stays as it was
     assert_eq!(canyon_memory().await?, (kept == 1).then_some(2));
     Ok(())
 });
 
-// Quotes, brackets, comment and statement markers in a fill value, in the value a
-// precheck filters on, and in a column name from the catalog: bound or quoted, they are
-// stored and read back as they are.
+// Quotes, brackets, comment markers and `;` in a fill value, in the value a precheck
+// looks for, and in a column name read from the catalog. Values are bound and names are
+// quoted, so they are stored and read back as they are.
 db_test!(hostile_values_are_kept_as_they_are, async |db| {
     let code = SqlType::Text { max_len: Some(50) };
     let team = TableDef::builder("Team", "team")
@@ -661,7 +662,7 @@ db_test!(hostile_values_are_kept_as_they_are, async |db| {
         .expect("a valid table");
     let start = [team.clone(), player_named(code)];
     run_models(&target(db, destructive()), &start).await?;
-    // Every backend's own quote character is in the name, doubled when quoted
+    // The name has the quote character of every backend. We double it when we quote it
     let quoted = match db.backend() {
         Backend::Pg => format!("\"{}\"", HOSTILE_NAME.replace('"', "\"\"")),
         Backend::Mssql => format!("[{}]", HOSTILE_NAME.replace(']', "]]")),
@@ -674,7 +675,7 @@ db_test!(hostile_values_are_kept_as_they_are, async |db| {
         .execute("INSERT INTO player (id, name) VALUES (1, 'a')", &[])
         .await?;
 
-    // Every player gets the hostile team code, which must exist in `team`
+    // Every player gets the hostile team code as a fill value, and it must exist in `team`
     let desired = [
         team,
         TableDef::builder("Player", "player")
@@ -702,7 +703,7 @@ db_test!(hostile_values_are_kept_as_they_are, async |db| {
         .await
     };
 
-    // Only a code one character short exists: the precheck compares the whole value
+    // Only a code one character shorter exists. The precheck must compare the whole value
     let near = &HOSTILE[..HOSTILE.len() - 1];
     db.conn().execute(&add_team, &[&near]).await?;
     let before = read(db, &[]).await;
@@ -741,7 +742,7 @@ db_test!(hostile_values_are_kept_as_they_are, async |db| {
         .collect();
     assert_eq!(columns, ["id", "name", "team"]);
 
-    // The history has the statements as they ran: the name quoted, the value bound
+    // The history has the statements as they ran: the name quoted and the value bound
     let run_id = &report.datasources[0].run_id;
     let statements = texts(
         db,

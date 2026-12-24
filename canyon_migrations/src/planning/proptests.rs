@@ -1,5 +1,5 @@
-//! Properties over the whole planner: random models, a database that drifted from them
-//! in random ways, and the plan has to bring it back.
+//! Properties of the whole planner: random models, and a database that changed away from
+//! them in random ways. The plan must bring the database back to the model.
 
 use super::plan::Plan;
 use super::simulate::{apply_in_memory_for, satisfies};
@@ -39,14 +39,14 @@ prop_compose! {
         if in_s1 {
             b = b.schema("s1");
         }
-        // A key column can't be nullable (`NullableKey`): only a keyless `id` may be
+        // A key column can't be nullable (`NullableKey`), only an `id` without key can be
         b = b.column("id", SqlType::Int, !with_pk);
         if with_pk {
             b = b.primary_key(identity.then_some(Generated::Identity));
         }
         for (i, (ty, nullable, unique)) in cols.into_iter().enumerate() {
             b = b.column(&format!("c{i}"), ty, nullable);
-            // A text key needs a length on SQL Server and MySQL (`TextKeyNeedsLength`)
+            // On SQL Server and MySQL a text key needs a length (`TextKeyNeedsLength`)
             if unique && ty != (SqlType::Text { max_len: None }) {
                 b = b.unique();
             }
@@ -58,7 +58,7 @@ prop_compose! {
 prop_compose! {
     fn model()(a in table_def(0), b in table_def(1), link in any::<bool>()) -> SchemaModel {
         let mut tables = vec![a, b];
-        // `t1.id` references `t0.id`, its key: both `Int`, so the model is valid
+        // `t1.id` points to `t0.id`, its key. Both are `Int`, so the model is valid
         if link && tables[0].primary_key.is_some() {
             let fk = ForeignKey {
                 name: None,
@@ -89,11 +89,11 @@ enum Mutation {
     RenameTable,
     /// The column as `<name>_old`.
     RenameColumn(usize),
-    /// Canyon's uniques gone.
+    /// Canyon's UNIQUEs are gone.
     DropUniques,
-    /// A UNIQUE made by hand on the column: Canyon leaves it alone.
+    /// A UNIQUE made by hand on the column, which Canyon leaves alone.
     HandUnique(usize),
-    /// A UNIQUE Canyon made on the column, no longer declared: Canyon drops it.
+    /// A UNIQUE Canyon made on the column, no longer declared, so Canyon drops it.
     OwnedUnique(usize),
 }
 
@@ -116,7 +116,7 @@ fn mutation() -> impl Strategy<Value = Mutation> {
     ]
 }
 
-/// `desired` after `muts`, each on the table `k % tables`.
+/// `desired` after `muts`, each one on the table `k % tables`.
 fn mutate(desired: &SchemaModel, muts: &[Mutation]) -> SchemaModel {
     let mut m = desired.clone();
     for (k, mutation) in muts.iter().enumerate() {
@@ -258,7 +258,7 @@ fn mutate(desired: &SchemaModel, muts: &[Mutation]) -> SchemaModel {
     m
 }
 
-/// `m` the way introspection reads it back: no structs, every constraint named.
+/// `m` the way introspection reads it back: no structs, and every constraint has a name.
 fn introspected(m: &SchemaModel) -> SchemaModel {
     let tables = m
         .tables
@@ -280,9 +280,9 @@ fn schemas_of(m: &SchemaModel) -> Vec<Ident> {
 enum Before {
     /// The last run wrote the model the database has now.
     SnapshotOfActual,
-    /// The last run wrote `desired`; the database drifted since.
+    /// The last run wrote `desired`, and the database changed since.
     SnapshotOfDesired,
-    /// No snapshot: the database, with old `canyon_memory` rows for every table.
+    /// No snapshot: the database, with an old `canyon_memory` row for every table.
     Database,
 }
 
@@ -293,7 +293,7 @@ struct Scenario {
     previous: Previous,
 }
 
-/// One line per table: `s1.t0 (id Int!, c0 Text?) pk[id]+ fk[id -> t0] uq[c0]`.
+/// One line for each table: `s1.t0 (id Int!, c0 Text?) pk[id]+ fk[id -> t0] uq[c0]`.
 fn show(m: &SchemaModel) -> String {
     let table = |t: &TableDef| {
         let cols: Vec<String> = (t.columns.iter())
@@ -397,7 +397,7 @@ fn everything_allowed() -> Decisions {
 }
 
 /// Answers "not a rename" to every ambiguous rename in `conflicts`. `false` when there
-/// was none.
+/// wasn't any.
 fn not_renames(conflicts: &[Conflict], decisions: &mut Decisions) -> bool {
     let mut answered = false;
     for c in conflicts {
@@ -417,8 +417,8 @@ fn not_renames(conflicts: &[Conflict], decisions: &mut Decisions) -> bool {
     answered
 }
 
-/// `prepare` then `finalize`, answering ambiguous renames with "not a rename". `results`
-/// gives each precheck's count.
+/// `prepare` then `finalize`, answering "not a rename" to the ambiguous renames.
+/// `results` gives the count of each precheck.
 fn run<D: DdlDialect>(
     s: &Scenario,
     mut decisions: Decisions,
@@ -454,9 +454,9 @@ fn ops(plan: &Plan) -> Vec<Op> {
     plan.ops.iter().map(|p| p.op.clone()).collect()
 }
 
-/// The table no entity has that a conflict blames: it keeps a foreign key to a key the
-/// plan drops (or that a rebuild loses), or one whose target column changes type while
-/// the key's column keeps the old one.
+/// The table without entity that a conflict blames. It keeps a foreign key to a key the
+/// plan drops (or that a rebuild loses), or a key whose target column changes type while
+/// the key's column keeps the old type.
 fn unmanaged_blocker(c: &Conflict) -> Option<&QualifiedName> {
     match c {
         Conflict::KeyReferenced { referenced_by, .. }
@@ -471,18 +471,18 @@ fn unmanaged_blocker(c: &Conflict) -> Option<&QualifiedName> {
     }
 }
 
-/// Every conflict is an `unmanaged_blocker` on a table `desired` doesn't have: no plan
-/// exists, and the conflict says so.
+/// `true` if every conflict is an `unmanaged_blocker` on a table `desired` doesn't have.
+/// Then no plan exists, and the conflict says so.
 fn blocked_by_unmanaged(s: &Scenario, conflicts: &[Conflict]) -> bool {
     !conflicts.is_empty()
         && (conflicts.iter())
             .all(|c| unmanaged_blocker(c).is_some_and(|t| s.desired.table(t).is_none()))
 }
 
-/// A `blocked_by_unmanaged` stop is real: without the foreign keys of the tables that
-/// block, there is a plan, and at least one of those keys (renamed the way the plan
-/// renames) can't be added back to its result: nothing holds what it points at, or a
-/// column of the key and the one it points at have different types.
+/// Checks a `blocked_by_unmanaged` stop is real: without the foreign keys of the tables
+/// that block, there's a plan, and at least one of those keys (renamed the way the plan
+/// renames) can't be added back to its result. Either nothing keeps what it points to
+/// unique, or a column of the key and the column it points to have different types.
 fn justified<D: DdlDialect>(s: &Scenario, conflicts: &[Conflict]) -> Result<(), TestCaseError> {
     let blockers: Vec<&QualifiedName> = conflicts.iter().filter_map(unmanaged_blocker).collect();
     let mut freed = s.actual.clone();
@@ -501,7 +501,7 @@ fn justified<D: DdlDialect>(s: &Scenario, conflicts: &[Conflict]) -> Result<(), 
     })?;
     let result =
         apply_in_memory_for::<D>(&without.actual, &ops(&plan)).map_err(TestCaseError::fail)?;
-    // The blocking keys as the plan's renames leave them
+    // The blocking keys, after the plan's renames
     let renames: Vec<Op> = (plan.ops.iter())
         .filter(|p| p.phase == 2)
         .map(|p| p.op.clone())
@@ -528,9 +528,10 @@ fn justified<D: DdlDialect>(s: &Scenario, conflicts: &[Conflict]) -> Result<(), 
     Ok(())
 }
 
-/// The plan changes the type of a column `table`'s `key` points at (from `before` to
-/// `after`), and the key's own column isn't the new type: the key can't come back. A
-/// mismatch already in `before` doesn't count: the plan didn't make it.
+/// `true` if the plan changes the type of a column that `key` of `table` points to (from
+/// `before` to `after`), and the key's own column doesn't have the new type, so the key
+/// can't come back. A difference already in `before` doesn't count, because the plan
+/// didn't cause it.
 fn type_left_behind(
     before: &SchemaModel,
     after: &SchemaModel,
@@ -546,9 +547,9 @@ fn type_left_behind(
     })
 }
 
-/// Canyon owns what ends in `_ukey`: in the result, no table of `desired` keeps one the
-/// model doesn't declare. Every hand-made UNIQUE of `actual` whose columns are all still
-/// there (after the plan's renames) is still there, with its name.
+/// Canyon owns the UNIQUEs whose name ends in `_ukey`. In the result, no table of
+/// `desired` keeps one the model doesn't declare. Every hand-made UNIQUE of `actual` whose
+/// columns are all still there (after the plan's renames) is still there, with its name.
 fn ownership_kept<D: DdlDialect>(
     s: &Scenario,
     plan: &Plan,
@@ -591,7 +592,7 @@ fn ownership_kept<D: DdlDialect>(
     Ok(())
 }
 
-/// `None`: no plan can exist (`blocked_by_unmanaged`).
+/// `None` means no plan can exist (`blocked_by_unmanaged`).
 fn reaches<D: DdlDialect>(s: &Scenario) -> Result<Option<Plan>, TestCaseError> {
     let plan = match run::<D>(s, everything_allowed(), |_| 0) {
         Ok(plan) => plan,
@@ -609,7 +610,7 @@ fn reaches<D: DdlDialect>(s: &Scenario) -> Result<Option<Plan>, TestCaseError> {
     Ok(Some(plan))
 }
 
-/// Planning again against the database the plan left finds nothing to do.
+/// Planning again on the database the plan left finds nothing to do.
 fn idempotent<D: DdlDialect>(s: &Scenario) -> Result<(), TestCaseError> {
     let Some(plan) = reaches::<D>(s)? else {
         return Ok(());
@@ -640,15 +641,15 @@ fn idempotent<D: DdlDialect>(s: &Scenario) -> Result<(), TestCaseError> {
     Ok(())
 }
 
-/// With any precheck results and either flag value, `finalize` gives conflicts or a
-/// whole plan, never a part of one.
+/// With any precheck results and either flag value, `finalize` returns conflicts or a
+/// whole plan, never part of one.
 fn whole_or_nothing<D: DdlDialect>(
     s: &Scenario,
     allow: bool,
     counts: &[u64],
 ) -> Result<(), TestCaseError> {
     let decisions = Decisions::from_config(allow, Decisions::DEFAULT_REBUILD_CONFIRM_ROWS);
-    // The same precheck gets the same count; the counts repeat over the prechecks
+    // The same precheck gets the same count, and the counts repeat over the prechecks
     let count = |p: &Precheck| {
         let key = format!("{p:?}");
         let h = key
@@ -682,8 +683,8 @@ fn whole_or_nothing<D: DdlDialect>(
     Ok(())
 }
 
-/// Every precheck a change needs is in `Prepared.prechecks`, the list the runner asks
-/// the database: a missing one would count as 0 rows and let the change through.
+/// Every precheck a change needs is in `Prepared.prechecks`, the list the runner sends to
+/// the database. A missing one would count as 0 rows and let the change through.
 fn every_precheck_is_asked<D: DdlDialect>(s: &Scenario) -> Result<(), TestCaseError> {
     let prepared = prepare::<D>(
         &s.desired,
@@ -728,7 +729,7 @@ fn no_changes_for_an_identical_model<D: DdlDialect>(m: &SchemaModel) -> Result<(
     Ok(())
 }
 
-/// 256 cases per property; `PROPTEST_CASES` sets another number (an explicit
+/// 256 cases for each property. `PROPTEST_CASES` sets another number (an explicit
 /// `with_cases` would win over it).
 fn cases() -> u32 {
     std::env::var("PROPTEST_CASES")
@@ -788,7 +789,7 @@ mod sql_server {
         #[test]
         fn plan_reaches_the_desired_model(s in scenario()) {
             if let Some(plan) = reaches::<D>(&s)? {
-                // SQL Server can't add or drop an identity: the table is rebuilt instead
+                // SQL Server can't add or drop an identity, so the table is rebuilt instead
                 let identity = |p: &PlannedOp| matches!(p.op, Op::AddIdentity { .. } | Op::DropIdentity { .. });
                 prop_assert!(!plan.ops.iter().any(identity), "{:?}", plan.ops);
             }
@@ -846,7 +847,7 @@ mod mysql {
     }
 }
 
-// Shrunk cases the properties found, kept as plain tests.
+// Cases the properties found (after shrinking), kept as plain tests.
 
 fn table(name: &str, cols: &[(&str, SqlType, bool)], pk: Option<Option<Generated>>) -> TableDef {
     let mut b = TableDef::builder(&name.replace('t', "E"), name);
@@ -861,8 +862,8 @@ fn table(name: &str, cols: &[(&str, SqlType, bool)], pk: Option<Option<Generated
     b.build().unwrap()
 }
 
-/// SQL Server: a key held back by duplicates left its identity to the rebuild, which
-/// then reported a planner bug on top of the real conflict.
+/// SQL Server: a key held back by duplicates left its identity to the rebuild, and the
+/// rebuild then reported a planner bug on top of the real conflict.
 #[cfg(feature = "mssql")]
 #[test]
 fn a_held_back_key_is_not_a_planner_bug() {
@@ -884,9 +885,9 @@ fn a_held_back_key_is_not_a_planner_bug() {
     );
 }
 
-/// A table no entity has keeps a `BigInt` foreign key to a key the model turns into
-/// `Int`: the plan stops with `ForeignKeyNotRestorable { TypeChange }`, and that stop is
-/// real. The oracle used to call it a planner bug (the shrunk case is also in
+/// A table without entity keeps a `BigInt` foreign key to a key the model turns into
+/// `Int`. The plan stops with `ForeignKeyNotRestorable { TypeChange }`, and that stop is
+/// real. The check used to call it a planner bug (the shrunk case is also in
 /// `proptest-regressions/planning/proptests.txt`).
 #[test]
 fn an_unmanaged_key_left_on_the_old_type_stops_the_plan() {
@@ -926,8 +927,8 @@ fn an_unmanaged_key_left_on_the_old_type_stops_the_plan() {
     stops_on_the_old_type::<canyon_core::query::querybuilder::syntax::dialect::MySql>(&s);
 }
 
-/// The plan stops with `ForeignKeyNotRestorable { TypeChange }`, and the oracle takes
-/// the stop as real.
+/// The plan stops with `ForeignKeyNotRestorable { TypeChange }`, and the check takes the
+/// stop as real.
 fn stops_on_the_old_type<D: DdlDialect>(s: &Scenario) {
     let found = run::<D>(s, everything_allowed(), |_| 0).expect_err("the plan stops");
     let type_change = |c: &Conflict| {

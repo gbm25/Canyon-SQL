@@ -1,7 +1,6 @@
-//! An app with `#[canyon_sql::main]` and one entity, `Club`, whose table shares only
-//! `id` and `name` with `startup_app`'s `startup_leagues`. The `migrations::on_demand`
-//! tests migrate it first, so that `startup_app` then asks whether `startup_clubs` was
-//! renamed.
+//! An app with `#[canyon_sql::main]` and one entity, `Club`. Its table only has `id` and
+//! `name` in common with `startup_leagues` of `startup_app`. The `migrations::on_demand`
+//! tests migrate it first, so that `startup_app` then asks if `startup_clubs` was renamed.
 
 #![allow(dead_code)]
 

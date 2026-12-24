@@ -1,5 +1,5 @@
-//! An app with `#[canyon_sql::main]` and two entities of its own, run by the
-//! `migrations::startup` tests from a directory with their `canyon.toml`.
+//! An app with `#[canyon_sql::main]` and two entities of its own. The `migrations::startup`
+//! tests run it from a directory with their `canyon.toml`.
 //!
 //! `STARTUP_APP_MODE` picks what the body does after the startup migrations:
 //! - unset: prints `started`;

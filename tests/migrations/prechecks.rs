@@ -1,4 +1,4 @@
-//! The SQL the runner asks the database: prechecks and the migration lock.
+//! The SQL the runner sends to ask the database things: the prechecks and the migration lock.
 
 use crate::support::migrations::*;
 use crate::support::test_db::TestDb;
@@ -26,7 +26,7 @@ async fn number(conn: &impl DbConnection, st: &Statement) -> CanyonResult<i64> {
     conn.query_one_for::<i64>(&st.sql, &params).await
 }
 
-// `unlock` answers with a bool, an int or nothing, by backend: only that it runs matters
+// `unlock` returns a bool, an int or nothing, depending on the backend. We only care that it runs
 async fn run_unlock(conn: &impl DbConnection, st: &Statement) -> CanyonResult<()> {
     let params: Vec<&dyn QueryParameter> = st.params.iter().map(|p| p.as_query_param()).collect();
     conn.query_rows(&st.sql, &params).await?;
@@ -51,7 +51,7 @@ fn first_text(rows: CanyonRows) -> Vec<String> {
     }
 }
 
-// DDL that runs on all three
+// SQL that works on all three backends
 async fn setup(db: &TestDb) -> CanyonResult<()> {
     for ddl in [
         "CREATE TABLE p (id INT, age INT, name VARCHAR(20), lg SMALLINT)",
@@ -100,7 +100,7 @@ db_test!(prechecks_find_the_data, async |db| {
     let cases = [
         ("rows", Precheck::TableHasRows(q("p")), 1),
         ("no rows", Precheck::TableHasRows(q("empty_t")), 0),
-        // counted up to 2
+        // We only count up to 2
         ("count of three rows", Precheck::RowCount(q("p")), 2),
         ("count of one row", Precheck::RowCount(q("l")), 1),
         ("count of no rows", Precheck::RowCount(q("empty_t")), 0),
@@ -138,7 +138,7 @@ db_test!(prechecks_find_the_data, async |db| {
         ),
         ("out of range int", range("age", 0, 15), 1),
         ("in range int", range("age", 0, 100), 0),
-        // smallint column, bounds beyond i32
+        // A smallint column, with bounds that don't fit an i32
         ("out of range smallint", range("lg", 6, 100), 1),
         (
             "in range smallint",
@@ -159,11 +159,11 @@ db_test!(prechecks_find_the_data, async |db| {
     for (what, p, expected) in cases {
         assert_eq!(ask(p).await?, expected, "{what}");
     }
-    // every orphan has its parent
+    // Now every orphan has its parent
     db.conn().execute("INSERT INTO l VALUES (7)", &[]).await?;
     assert_eq!(ask(orphans("l")).await?, 0, "no orphans");
 
-    // an estimate: exact on SQL Server, from statistics elsewhere
+    // An estimate. On SQL Server it's exact, the others read it from the statistics
     match db.backend() {
         Backend::Pg => {
             db.conn().execute("ANALYZE p", &[]).await?;
@@ -173,7 +173,7 @@ db_test!(prechecks_find_the_data, async |db| {
             assert_eq!(ask(Precheck::RowEstimate(q("p"))).await?, 3);
         }
         Backend::Mysql => {
-            // statistics are cached for a day by default: read them fresh
+            // MySQL keeps the statistics for a day by default, so we ask for fresh ones
             let session = db.conn().acquire().await?;
             session
                 .execute("SET SESSION information_schema_stats_expiry = 0", &[])
@@ -189,7 +189,7 @@ db_test!(prechecks_find_the_data, async |db| {
 });
 
 db_test!(snapshot_read_has_no_row_when_empty, async |db| {
-    // The statement is valid against the table the runner keeps
+    // The statement works on the snapshot table as the runner creates it
     let ddl = match db.backend() {
         Backend::Pg => {
             "CREATE TABLE canyon_schema_snapshot (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, model TEXT NOT NULL)"
@@ -270,19 +270,19 @@ db_test!(prechecks_edge_cases, async |db| {
         max_len,
     };
 
-    // the bounds themselves are allowed
+    // The bounds themselves are allowed
     assert_eq!(ask(range(0, 10)).await?, 0, "values at the bounds");
     assert_eq!(ask(range(1, 10)).await?, 1, "below the min");
     assert_eq!(ask(range(0, 9)).await?, 1, "above the max");
 
-    // the columns are ANDed: a row with only one of them set doesn't count
+    // Every column must have a value: a row with only one of them set doesn't count
     assert_eq!(ask(non_null.clone()).await?, 0, "one of two columns set");
     db.conn()
         .execute("INSERT INTO two VALUES (3, 3)", &[])
         .await?;
     assert_eq!(ask(non_null).await?, 1, "both columns set");
 
-    // a row with a NULL in the key is exempt (MATCH SIMPLE); (1, 1) has its parent
+    // A row with a NULL in the key doesn't count (MATCH SIMPLE), and (1, 1) has its parent
     assert_eq!(
         ask(orphans.clone()).await?,
         0,
@@ -293,7 +293,7 @@ db_test!(prechecks_edge_cases, async |db| {
         .await?;
     assert_eq!(ask(orphans).await?, 1, "a real composite orphan");
 
-    // GROUP BY puts NULLs together: a single row is no duplicate, two equal ones are
+    // GROUP BY puts the NULLs together: one row alone isn't a duplicate, two equal rows are
     assert_eq!(ask(dup.clone()).await?, 0, "one row with a NULL");
     db.conn()
         .execute("INSERT INTO d VALUES (NULL, 1)", &[])
@@ -304,8 +304,8 @@ db_test!(prechecks_edge_cases, async |db| {
         "rows equal but for NULLs are duplicates"
     );
 
-    // trailing spaces: PostgreSQL and SQL Server trim them when a column shrinks,
-    // MySQL refuses the change
+    // Trailing spaces: PostgreSQL and SQL Server cut them when a column gets shorter,
+    // MySQL refuses the change, so there they count
     let trimmed = match db.backend() {
         Backend::Mysql => 1,
         _ => 0,
@@ -315,9 +315,9 @@ db_test!(prechecks_edge_cases, async |db| {
     Ok(())
 });
 
-// UNIQUE: rows equal but for a NULL collide only where NULLs aren't distinct (SQL
-// Server). A filled key: each row gets the fill value where it has none; a NULL in a
-// plain column exempts the row.
+// UNIQUE: two rows that are equal except for a NULL only collide where NULLs count as
+// equal (SQL Server). For a key with fill values, each row without a value gets the fill
+// value, and a NULL in a column without fill value means the row doesn't count.
 db_test!(new_key_prechecks_find_the_rows_that_break_it, async |db| {
     use canyon_migrations::op::Param;
     use canyon_migrations::planning::KeyValue;
@@ -384,7 +384,7 @@ db_test!(new_key_prechecks_find_the_rows_that_break_it, async |db| {
         1,
         "every row gets 9"
     );
-    // (lg, 10): (1, 10) is there, and the row with lg NULL doesn't count
+    // (lg, 10): (1, 10) exists, and the row where `lg` is NULL doesn't count
     let lg = || KeyValue::Column(id("lg"));
     let pair = |code| filled(vec![(lg(), "id"), (fill(code), "code")]);
     assert_eq!(ask(pair(10)).await?, 0, "(1, 10) and a NULL");
@@ -392,8 +392,8 @@ db_test!(new_key_prechecks_find_the_rows_that_break_it, async |db| {
     Ok(())
 });
 
-// Gives the server a moment to notice a closed connection (it frees the lock a few ms
-// later); `false` if it's still held after 2 s.
+// Gives the server some time to notice a closed connection, because it frees the lock a
+// few ms later. `false` if the lock is still held after 2 s.
 async fn free_soon(db: &TestDb) -> CanyonResult<bool> {
     let (lock, unlock) = lock_for(db.db_type());
     let other = db.conn().acquire().await?;
@@ -419,12 +419,12 @@ db_test!(lock_is_exclusive_and_freed, async |db| {
         0,
         "refused from a second session"
     );
-    // unlock frees it at once, no waiting
+    // `unlock` frees it right away, no waiting
     run_unlock(&first, &unlock).await?;
     assert_eq!(number(&second, &lock).await?, 1, "free right after unlock");
     run_unlock(&second, &unlock).await?;
 
-    // the lock goes with the session
+    // When the session goes, the lock goes with it
     assert_eq!(number(&first, &lock).await?, 1);
     first.release().await?;
     assert!(free_soon(db).await?, "lock still held after release");
@@ -441,7 +441,7 @@ db_test!(dropped_session_frees_the_lock, async |db| {
     Ok(())
 });
 
-// GET_LOCK names are server-wide: the lock has to be per database
+// GET_LOCK names are for the whole server, so we need a different lock name per database
 #[cfg(feature = "mysql")]
 async fn mysql_locks_are_per_database(datasource: &str) -> CanyonResult<()> {
     let ds = datasource;
@@ -475,8 +475,8 @@ async fn mysql_locks_are_per_database(datasource: &str) -> CanyonResult<()> {
 }
 on_backend!(mysql_locks_are_per_database, mysql);
 
-// A 0 that AUTO_INCREMENT would renumber; not with NO_AUTO_VALUE_ON_ZERO, where MySQL
-// keeps it
+// A 0 in the key would get a new number from AUTO_INCREMENT. With NO_AUTO_VALUE_ON_ZERO
+// MySQL keeps the 0, so then it's fine
 db_test_on!(mysql_zero_in_key_reads_the_sql_mode, mysql, async |db| {
     for ddl in ["CREATE TABLE z (id INT)", "INSERT INTO z VALUES (5)"] {
         db.conn().execute(ddl, &[]).await?;
@@ -487,7 +487,7 @@ db_test_on!(mysql_zero_in_key_reads_the_sql_mode, mysql, async |db| {
         column: id("id"),
     };
     let st = precheck_for(db.db_type(), &zero, &schema);
-    // One session: the sql_mode is the session's
+    // One session for everything, because the sql_mode belongs to the session
     let session = db.conn().acquire().await?;
     assert_eq!(number(&session, &st).await?, 0, "no 0");
     session.execute("INSERT INTO z VALUES (0)", &[]).await?;
@@ -498,9 +498,10 @@ db_test_on!(mysql_zero_in_key_reads_the_sql_mode, mysql, async |db| {
     session.release().await
 });
 
-/// The runner asks every precheck in batches: the same answers as one by one, also past
-/// a batch's size (counts and names), the names each name check found (an index's and a
-/// foreign key's in one batch: on MySQL two catalog views), and the scans one by one.
+/// The runner sends the prechecks in batches. We check it gets the same answers as one by
+/// one, also with more checks than fit in one batch (counts and names). Each name check
+/// gets the names it found, also with an index name and a foreign key name in the same
+/// batch (on MySQL they come from two catalog views). Checks that scan a table go one by one.
 async fn prechecks_in_batches(datasource: &str) -> CanyonResult<()> {
     use canyon_migrations::planning::Precheck::NameTaken;
     use canyon_migrations::planning::PrecheckResults;
@@ -516,9 +517,9 @@ async fn prechecks_in_batches(datasource: &str) -> CanyonResult<()> {
             db.conn().execute(ddl, &[]).await?;
         }
         let schema = read(db, &[]).await.default_schema;
-        // A missing table estimates 0 rows
+        // A table that doesn't exist has an estimate of 0 rows
         let estimate = |i: usize| Precheck::RowEstimate(q(&format!("no_t{i}")));
-        // `age` holds 10, NULL and 20: out of [0, max] for max < 20
+        // `age` has 10, NULL and 20, so a value is out of [0, max] when max < 20
         let range = |max| Precheck::OutOfRange {
             table: q("p"),
             column: id("age"),
@@ -549,7 +550,7 @@ async fn prechecks_in_batches(datasource: &str) -> CanyonResult<()> {
             Precheck::TableHasRows(q("empty_t")),
             Precheck::RowCount(q("p")),
             Precheck::RowEstimate(q("no_such_table")),
-            // The test login holds every right
+            // The test login has every right
             Precheck::NoReferencesGrant(q("p")),
             name("p_idx"),
             name("nope"),
@@ -568,7 +569,7 @@ async fn prechecks_in_batches(datasource: &str) -> CanyonResult<()> {
         for i in 0..210 {
             assert_eq!(found.names(&name(&format!("n_{i}"))), Some(&[][..]));
         }
-        // Past the first names batch
+        // These are after the first batch of names
         assert_eq!(
             found.names(&fk_name("fk_c_t")),
             Some(&["fk_c_t".to_owned()][..])

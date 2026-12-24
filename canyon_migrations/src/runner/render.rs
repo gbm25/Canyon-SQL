@@ -1,4 +1,5 @@
-//! The plan to SQL, one op at a time on the database as the ops before it leave it.
+//! Turns the plan into SQL, one op at a time, each one on the database as the ops before
+//! it leave it.
 
 use super::Staged;
 use crate::dialect::{DdlDialect, LowerError};
@@ -26,12 +27,13 @@ impl Staged {
     }
 }
 
-/// Each op is lowered on the database as it is when the op runs: the read one with the
-/// ops before it applied. A rename only renames the constraints still there, and a
-/// backend that restates a column (SQL Server, MySQL) restates the type it has then.
-/// Where every foreign key add copies the table (MySQL), the adds of one table that come
-/// in a row are one statement, on the first of them; the others have none. A failure
-/// there leaves them all not run, as one statement does.
+/// Each op becomes SQL for the database as it is when the op runs: the one we read, with
+/// the ops before it applied. That way a rename only renames the constraints that are
+/// still there, and a backend that writes a whole column again (SQL Server, MySQL) uses
+/// the type the column has at that point.
+/// Where every ADD FOREIGN KEY copies the table (MySQL), the adds of one table that come
+/// one after the other become one statement, on the first of them, and the others have
+/// none. If that statement fails, none of them ran, like with any single statement.
 pub(super) fn render_ops<D: DdlDialect>(
     ops: &[PlannedOp],
     catalog: &Catalog,
@@ -43,7 +45,7 @@ pub(super) fn render_ops<D: DdlDialect>(
     };
     let mut state = catalog.model.clone();
     let mut out = Vec::with_capacity(ops.len());
-    // Ops left in the open group, and the index of its first op
+    // How many ops are left in the current group, and the index of its first op
     let (mut grouped, mut head) = (0, 0);
     for (i, planned) in ops.iter().enumerate() {
         let ctx = Ctx {
@@ -75,8 +77,8 @@ pub(super) fn render_ops<D: DdlDialect>(
     Ok(out)
 }
 
-/// The foreign keys `ops` starts adding to one table, in a row, where each add copies
-/// the table (`DdlDialect::ADDING_FOREIGN_KEY_COPIES`).
+/// The foreign keys that `ops` adds to one table one after the other, from its first op,
+/// on a backend where each add copies the table (`DdlDialect::ADDING_FOREIGN_KEY_COPIES`).
 fn same_table_adds<D: DdlDialect>(ops: &[PlannedOp]) -> Option<(&QualifiedName, Vec<&ForeignKey>)> {
     let Some(Op::AddForeignKey { table, .. }) = ops.first().map(|p| &p.op) else {
         return None;
@@ -131,7 +133,7 @@ mod tests {
         }
     }
 
-    // The key is dropped in phase 1: the rename in phase 2 must not rename it again
+    // The key is dropped in phase 1, so the rename in phase 2 must not rename it again
     #[cfg(feature = "postgres")]
     #[test]
     fn a_dropped_key_is_not_renamed_with_its_table() {
@@ -173,7 +175,7 @@ mod tests {
             rename.iter().all(|sql| !sql.contains(fk.as_str())),
             "{rename:?}"
         );
-        // Lowered on the database as read, the rename would rename the dropped key too
+        // On the database as we read it, the rename would rename the dropped key too
         let alone = render_ops::<PgDialect>(&ops[1..], &catalog(model), "ds").unwrap();
         assert!(
             (alone[0].statements.iter()).any(|s| s.sql.contains(fk.as_str())),
@@ -206,7 +208,7 @@ mod tests {
         b.build().unwrap()
     }
 
-    // Each add copies the table on MySQL: the adds of one table in a row are one ALTER
+    // On MySQL every ADD FOREIGN KEY copies the table, so we add all the keys of a table in one ALTER
     #[cfg(feature = "mysql")]
     #[test]
     fn mysql_adds_the_keys_of_a_table_in_one_statement() {
@@ -244,7 +246,7 @@ mod tests {
                 ],
             ]
         );
-        // Every op keeps its own line
+        // Every op still has its own line
         assert_eq!(rendered[1].description, ops[1].op.describe());
     }
 

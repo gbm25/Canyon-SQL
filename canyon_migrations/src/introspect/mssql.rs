@@ -1,4 +1,4 @@
-//! SQL Server catalog: `sys.tables` / `sys.columns` / key and foreign key views.
+//! The SQL Server catalog: `sys.tables`, `sys.columns` and the key and foreign key views.
 
 use super::{IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
 use super::{bind_list, key, schema_filter, version};
@@ -14,8 +14,8 @@ const VERSION: &str = "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(
     CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128)) AS c, \
     CAST(ISNULL((SELECT containment FROM sys.databases WHERE database_id = DB_ID()), 0) AS int) AS k";
 
-/// The collation a contained database compares names with, whatever its own collation:
-/// SQL Server fixes it for every contained database.
+/// The collation a contained database uses to compare names, whatever its own collation
+/// is. SQL Server uses this one for every contained database.
 const CONTAINED_CATALOG_COLLATION: &str = "Latin1_General_100_CI_AS_KS_WS_SC";
 
 const COLUMNS: &str = "SELECT SCHEMA_NAME(t.schema_id) AS schema_name, t.name AS table_name, \
@@ -29,8 +29,8 @@ const COLUMNS: &str = "SELECT SCHEMA_NAME(t.schema_id) AS schema_name, t.name AS
     JOIN sys.types ty ON ty.user_type_id = c.user_type_id \
     LEFT JOIN sys.default_constraints dc \
       ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id";
-// Tables SQL Server ships (`sysdiagrams`) and system-versioned history tables aren't the
-// user's
+// Tables that come with SQL Server (`sysdiagrams`) and the history tables of system
+// versioning don't belong to the user
 const OWN_TABLES: &str = " AND t.is_ms_shipped = 0 AND t.temporal_type <> 1";
 const COLUMNS_ORDER: &str = " ORDER BY 1, 2, c.column_id";
 
@@ -43,13 +43,13 @@ const KEY_CONSTRAINTS: &str = "SELECT SCHEMA_NAME(t.schema_id) AS schema_name, t
     JOIN sys.tables t ON t.object_id = kc.parent_object_id \
     JOIN sys.index_columns ic ON ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id \
     JOIN sys.columns col ON col.object_id = ic.object_id AND col.column_id = ic.column_id";
-// A unique index that isn't a constraint isn't in `sys.key_constraints`. A disabled
-// UNIQUE is left out: it enforces nothing and no foreign key can use it
+// A unique index that isn't a constraint isn't in `sys.key_constraints`. We leave out a
+// disabled UNIQUE, because it enforces nothing and no foreign key can use it
 const KEY_CONSTRAINTS_TAIL: &str = " AND kc.type IN ('PK', 'UQ') \
     AND (kc.type = 'PK' OR EXISTS (SELECT 1 FROM sys.indexes i \
     WHERE i.object_id = kc.parent_object_id AND i.index_id = kc.unique_index_id \
     AND i.is_disabled = 0))";
-// NOT FOR REPLICATION and WITH NOCHECK also read as not trusted
+// SQL Server marks NOT FOR REPLICATION keys as not trusted too, so we check that before WITH NOCHECK
 const FOREIGN_KEYS: &str = "SELECT SCHEMA_NAME(t.schema_id) AS schema_name, t.name AS table_name, \
     fk.name AS name, 'f' AS kind, pc.name AS column_name, \
     CAST(fkc.constraint_column_id AS int) AS ord, SCHEMA_NAME(rt.schema_id) AS ref_schema, \
@@ -74,7 +74,7 @@ const KEYS_ORDER: &str = " ORDER BY 1, 2, 3, 6";
 
 const SCHEMA_COLUMN: &str = "SCHEMA_NAME(t.schema_id)";
 
-/// ` WHERE <schema> NOT IN (…)`: the tables outside the wanted schemas.
+/// ` WHERE <schema> NOT IN (…)`: the tables outside the schemas we want.
 fn outside(w: &mut DdlWriter<MsSql>, schemas: &[String]) {
     w.raw(" WHERE ").raw(SCHEMA_COLUMN).raw(" NOT IN ");
     bind_list(w, schemas);
@@ -101,7 +101,7 @@ fn int(row: &Row, stage: &'static str, column: &str) -> Result<i32, IntrospectEr
         .ok_or_else(|| IntrospectError::missing(stage, column))
 }
 
-/// `sys.columns` sizes to a native type; `raw` is valid DDL.
+/// Turns the sizes in `sys.columns` into a native type. `raw` is valid DDL.
 pub(super) fn native(type_name: &str, max_length: i32, precision: i32, scale: i32) -> NativeType {
     let name = type_name.to_ascii_lowercase();
     let length = |bytes_per_char: i32| match u32::try_from(max_length / bytes_per_char) {
@@ -221,7 +221,7 @@ impl Reader for MssqlReader {
         w.raw(")").raw(OWN_TABLES).raw(COLUMNS_ORDER);
     }
 
-    // One database's catalog, already filtered by schema: no need to name the tables
+    // The catalog of one database, already filtered by schema, so we don't need to name the tables
     fn incoming_keys_query(w: &mut DdlWriter<MsSql>, schemas: &[String], _: &[(&str, &str)]) {
         w.raw(FOREIGN_KEYS).raw(ALTERABLE).raw(FOREIGN_KEYS_FROM);
         outside(w, schemas);
@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(st.sql.matches("SCHEMA_NAME(t.schema_id) IN (@P").count(), 2);
         assert!(st.sql.contains("IN (@P1, @P2)") && st.sql.contains("IN (@P3, @P4)"));
         assert_eq!(st.sql.matches(OWN_TABLES).count(), 2);
-        // A table without an entity may be one Canyon's login can't alter
+        // A table without an entity may be one that Canyon's login can't alter
         assert!(st.sql.contains(ALTERABLE));
         assert!(st.sql.ends_with(KEYS_ORDER));
         assert_eq!(st.params.len(), 4);

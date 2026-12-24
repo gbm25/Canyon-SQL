@@ -1,4 +1,5 @@
-//! Ops applied to a model in memory: the property tests' oracle, and the SQL Server rebuild's source.
+//! Applies ops to a model in memory. The property tests use it to check the planner, and
+//! the SQL Server rebuild uses it to build the new table.
 
 use super::diff::{rename_column_in_model, rename_table_in, retarget_references};
 use crate::dialect::DdlDialect;
@@ -11,20 +12,20 @@ use crate::model::{
 use crate::model::{Compat, compat, same_columns};
 use crate::op::Op;
 
-/// What a backend does that the simulation follows: what a table or column rename does
-/// to the names of the keys Canyon named after them, and which keys can hold a foreign
-/// key.
+/// What a backend does that the simulation has to follow: what a table or column rename
+/// does to the names of the keys Canyon named after them, and which keys a foreign key can
+/// point to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Rules {
     pub(crate) follow: Follow,
-    /// The keys a new foreign key can be added on.
+    /// The keys a new foreign key can point to.
     pub(crate) adds: Backs,
-    /// The keys a foreign key may be using: no database drops one while it does.
+    /// The keys a foreign key may be using. No database drops one while a key uses it.
     pub(crate) drops: Backs,
 }
 
 impl Rules {
-    /// PostgreSQL's and SQL Server's, with names per schema (the stricter scope).
+    /// The rules of PostgreSQL and SQL Server, with names per schema (the stricter of the two).
     pub(crate) const STRICTEST: Self = Self {
         follow: Follow::STRICTEST,
         adds: Backs::Exact,
@@ -40,8 +41,8 @@ impl Rules {
         }
     }
 
-    /// The rules of `D` for ops that already ran: the database took every add, so one on
-    /// the left part of a key (MySQL 8.0) counts.
+    /// The rules of `D` for ops that already ran. The database accepted every add, so an
+    /// add on the left part of a key (MySQL 8.0) counts too.
     pub(crate) fn ran<D: DdlDialect>() -> Self {
         let rules = Self::of::<D>();
         Self {
@@ -51,8 +52,8 @@ impl Rules {
     }
 }
 
-/// [`apply_in_memory_with`] the way PostgreSQL and SQL Server would (foreign keys follow
-/// renames; their names per schema, the stricter of the two).
+/// [`apply_in_memory_with`] the way PostgreSQL and SQL Server would do it: foreign keys
+/// follow renames, with names per schema (the stricter of the two).
 #[cfg(test)]
 pub(crate) fn apply_in_memory<'a>(
     model: &SchemaModel,
@@ -69,9 +70,9 @@ pub(crate) fn apply_in_memory_for<'a, D: DdlDialect>(
     apply_in_memory_with(model, ops, Rules::of::<D>())
 }
 
-/// Applies `ops` in order with the backend's `rules` (MySQL can't rename a foreign key:
-/// the plan drops the ones it renames before the renames, and any other keeps its name).
-/// `Err` names the op that failed.
+/// Applies `ops` in order with the backend's `rules`. MySQL can't rename a foreign key, so
+/// the plan drops the ones it renames before the renames, and every other one keeps its
+/// name. `Err` names the op that failed.
 pub(crate) fn apply_in_memory_with<'a>(
     model: &SchemaModel,
     ops: impl IntoIterator<Item = &'a Op>,
@@ -84,13 +85,13 @@ pub(crate) fn apply_in_memory_with<'a>(
     Ok(m)
 }
 
-/// Applies `op` to `m` in place. `Err` names the op; `m` is then as it was.
+/// Applies `op` to `m` in place. `Err` names the op, and then `m` is as it was.
 pub(crate) fn apply_op(m: &mut SchemaModel, op: &Op, rules: Rules) -> Result<(), String> {
     apply_one(m, op, rules).map_err(|e| format!("{}: {e}", op.describe()))
 }
 
-/// Gives the keys of `t` the names a rename gave them (`followed_keys`), and the
-/// primary key named after `from` the one for `to`.
+/// Gives the keys of `t` the names a rename gave them (`followed_keys`), and gives the
+/// primary key named after `from` the name for `to`.
 fn rename_keys(t: &mut TableDef, renamed: &[FollowedKey], from: Option<&QualifiedName>) {
     if let Some(from) = from
         && let Some(pk) = t.primary_key.as_mut()
@@ -115,8 +116,8 @@ fn rename_keys(t: &mut TableDef, renamed: &[FollowedKey], from: Option<&Qualifie
     }
 }
 
-/// The target of `fk` has a key that can hold it (`backs`). A target the model doesn't
-/// have (another schema) isn't checked.
+/// Checks the target of `fk` has a key it can point to (`backs`). A target the model
+/// doesn't have (another schema) isn't checked.
 fn check_target(m: &SchemaModel, fk: &ForeignKey, backs: Backs) -> Result<(), String> {
     match m.table(&fk.ref_table) {
         Some(target) if !target.backs(&fk.ref_columns, backs) => {
@@ -126,8 +127,8 @@ fn check_target(m: &SchemaModel, fk: &ForeignKey, backs: Backs) -> Result<(), St
     }
 }
 
-/// Every `Err` comes before the first change to `m`: callers of [`apply_op`]
-/// (`follow_renames`) go on with `m` after an error.
+/// Every `Err` comes before the first change to `m`, because callers of [`apply_op`]
+/// (`follow_renames`) go on using `m` after an error.
 fn apply_one(m: &mut SchemaModel, op: &Op, rules: Rules) -> Result<(), String> {
     match op {
         Op::CreateSchema { .. } | Op::FillColumn { .. } => {}
@@ -172,7 +173,7 @@ fn apply_one(m: &mut SchemaModel, op: &Op, rules: Rules) -> Result<(), String> {
             }
             m.tables.insert(to.name.clone(), to.clone());
         }
-        // A Canyon name follows the column, as the dialects rename it (not a MySQL
+        // A Canyon name follows the column, like the dialects rename it (except a MySQL
         // foreign key)
         Op::RenameColumn {
             table, from, to, ..
@@ -185,7 +186,7 @@ fn apply_one(m: &mut SchemaModel, op: &Op, rules: Rules) -> Result<(), String> {
                 rename_keys(t, &renamed, None);
             }
         }
-        // A foreign key needs a key on its target; no database drops one it uses
+        // A foreign key needs a key on its target, and no database drops a key in use
         Op::AddForeignKey { table, key } => {
             check_target(m, key, rules.adds)?;
             let t = m.tables.get_mut(table).ok_or("no such table")?;
@@ -228,8 +229,8 @@ fn apply_to_table(t: &mut TableDef, op: &Op) -> Result<(), String> {
             }
             t.columns.push(column.clone());
         }
-        // SQL Server refuses it, PostgreSQL drops the constraint silently: the plan
-        // drops the uniques first
+        // SQL Server refuses it, and PostgreSQL drops the constraint without saying
+        // anything. So the plan drops the UNIQUEs first
         Op::DropColumn { column, .. } => {
             if let Some(u) = t.unique_keys.iter().find(|u| u.columns.contains(column)) {
                 return Err(format!(
@@ -243,8 +244,8 @@ fn apply_to_table(t: &mut TableDef, op: &Op) -> Result<(), String> {
                 return Err("no such column".into());
             }
         }
-        // The type only, never the nullability. Restated like the dialects do: no
-        // collation on a non-text type, `ON UPDATE` only on a timestamp
+        // Only the type, never the nullability. Written again like the dialects do it: no
+        // collation on a type that isn't text, `ON UPDATE` only on a timestamp
         Op::AlterColumnType { column, .. } => {
             let c = t
                 .columns
@@ -274,7 +275,8 @@ fn apply_to_table(t: &mut TableDef, op: &Op) -> Result<(), String> {
         Op::DropForeignKey { name, .. } => {
             let before = t.foreign_keys.len();
             let table_name = t.name.clone();
-            // A key with a name goes by it only: MySQL leaves Canyon's names behind
+            // A key with a name is only found by that name, because on MySQL a key can
+            // keep an old Canyon name after a rename
             t.foreign_keys
                 .retain(|fk| fk_name_of(&table_name, fk) != *name);
             if t.foreign_keys.len() == before {
@@ -308,9 +310,10 @@ fn apply_to_table(t: &mut TableDef, op: &Op) -> Result<(), String> {
     Ok(())
 }
 
-/// `result` meets `desired`: same tables (desired in result), same column names, types
-/// compatible (not `Incompatible`), same nullability, same PK columns and identity, same
-/// FKs by structure, every desired UNIQUE by columns (others may stay: hand-made ones).
+/// Checks `result` meets `desired`: the same tables (every desired one is in `result`),
+/// the same column names, compatible types (not `Incompatible`), the same nullability,
+/// the same primary key columns and identity, the same foreign keys by structure, and
+/// every desired UNIQUE by its columns (others may stay, like hand-made ones).
 #[cfg(test)]
 pub(crate) fn satisfies(result: &SchemaModel, desired: &SchemaModel) -> Result<(), String> {
     for want in desired.tables.values() {
@@ -453,7 +456,7 @@ mod tests {
         let m = apply(&base(), add.clone()).unwrap();
         assert_eq!(child(&m).unique_keys, [key]);
         assert!(apply(&m, add).is_err(), "the same name twice");
-        // A unique the dialect named goes by that name
+        // A UNIQUE the dialect named is found by that name
         let drop = |name: &str| Op::DropUnique {
             table: q("child"),
             name: Ident::from_catalog(name),
@@ -576,13 +579,13 @@ mod tests {
             apply_in_memory_with(&m, [&add], mysql).is_err(),
             "MySQL 8.4+"
         );
-        // A key MySQL 8.0 made (a run that already added it)
+        // A key MySQL 8.0 made (a run already added it)
         let ran = Rules {
             adds: Backs::OrderedPrefix,
             ..mysql
         };
         let m = apply_in_memory_with(&m, [&add], ran).unwrap();
-        // The UNIQUE now holds a key: MySQL refuses to drop it
+        // A foreign key now uses the UNIQUE, so MySQL refuses to drop it
         let drop = Op::DropUnique {
             table: q("child"),
             name: id("pair"),

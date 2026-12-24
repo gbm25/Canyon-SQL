@@ -1,4 +1,4 @@
-//! Names of the constraints Canyon creates: the same on every backend.
+//! The names of the constraints Canyon creates. They're the same on every backend.
 
 use crate::model::{
     ForeignKey, Ident, MAX_IDENT_LEN, PrimaryKey, QualifiedName, SchemaModel, TableDef, UniqueKey,
@@ -17,14 +17,14 @@ pub(crate) fn uq_name(table: &QualifiedName, columns: &[Ident]) -> Ident {
     uq_names(table, columns).first()
 }
 
-/// The name of `pk`, the primary key of `table`: its own, or the one Canyon gives it.
+/// The name of `pk`, the primary key of `table`: its own name, or the one Canyon gives it.
 pub(crate) fn pk_name_of(table: &QualifiedName, pk: &PrimaryKey) -> Ident {
     pk.name.clone().unwrap_or_else(|| pk_name(table))
 }
 
-/// The name a primary key called `name` has once its table `from` is called `to`: a
-/// Canyon name follows the table (PostgreSQL and SQL Server rename it with it), any
-/// other stays.
+/// The name a primary key called `name` has once its table `from` is called `to`. A
+/// Canyon name follows the table (PostgreSQL and SQL Server rename it with the table),
+/// any other name stays.
 pub(crate) fn pk_name_after(name: &Ident, from: &QualifiedName, to: &QualifiedName) -> Ident {
     if *name == pk_name(from) {
         pk_name(to)
@@ -33,20 +33,20 @@ pub(crate) fn pk_name_after(name: &Ident, from: &QualifiedName, to: &QualifiedNa
     }
 }
 
-/// The name of `fk`, a foreign key of `table`: its own, or the one Canyon gives it.
+/// The name of `fk`, a foreign key of `table`: its own name, or the one Canyon gives it.
 pub(crate) fn fk_name_of(table: &QualifiedName, fk: &ForeignKey) -> Ident {
     fk.name
         .clone()
         .unwrap_or_else(|| fk_name(table, &fk.columns))
 }
 
-/// The name of `u`, a UNIQUE of `table`: its own, or the one Canyon gives it.
+/// The name of `u`, a UNIQUE of `table`: its own name, or the one Canyon gives it.
 pub(crate) fn uq_name_of(table: &QualifiedName, u: &UniqueKey) -> Ident {
     u.name.clone().unwrap_or_else(|| uq_name(table, &u.columns))
 }
 
-/// How many names Canyon tries for a new key whose numbered names don't fit the
-/// identifier limit (they're cut with a hash): its name, then `_2` up to `_9`.
+/// How many names Canyon tries for a new key whose numbered names don't fit the name
+/// length limit (they're cut with a hash): its name, then `_2` up to `_9`.
 pub(crate) const NAME_TRIES: u8 = 9;
 
 /// A key Canyon names: a foreign key (`_fkey`) or a UNIQUE (`_ukey`).
@@ -57,8 +57,8 @@ pub enum KeyKind {
 }
 
 /// The names Canyon gives a key of `table` on `columns`, in the order it tries them:
-/// `<table>_<columns>_fkey`, then `<table>_<columns>_2_fkey`, `_3_`, … with no upper
-/// limit while the name fits the identifier limit. When the second name doesn't fit
+/// `<table>_<columns>_fkey`, then `<table>_<columns>_2_fkey`, `_3_`, ... with no upper
+/// limit while the name fits the name length limit. When the second name doesn't fit
 /// (the names are cut with a hash), only the first [`NAME_TRIES`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NameSeries {
@@ -68,8 +68,8 @@ pub struct NameSeries {
 }
 
 impl NameSeries {
-    /// The names Canyon gives a key of `kind` of `table` on `columns`: a foreign key of
-    /// `player` on `league` gets `player_league_fkey`, then `player_league_2_fkey`, …
+    /// The names Canyon gives a key of `kind` of `table` on `columns`. A foreign key of
+    /// `player` on `league` gets `player_league_fkey`, then `player_league_2_fkey`, ...
     pub fn new(kind: KeyKind, table: &QualifiedName, columns: &[Ident]) -> Self {
         Self {
             kind,
@@ -78,17 +78,17 @@ impl NameSeries {
         }
     }
 
-    /// A foreign key's names or a UNIQUE's.
+    /// The names of a foreign key, or of a UNIQUE.
     pub(crate) fn kind(&self) -> KeyKind {
         self.kind
     }
 
-    /// The name Canyon gives first ([`fk_name`] / [`uq_name`]).
+    /// The name Canyon gives first ([`fk_name`] or [`uq_name`]).
     pub(crate) fn first(&self) -> Ident {
         self.cut(1)
     }
 
-    /// The `n`th name (1 = the first), or `None` past the last one.
+    /// The `n`th name (1 is the first), or `None` after the last one.
     pub(crate) fn nth(&self, n: u32) -> Option<Ident> {
         match n {
             0 => None,
@@ -102,16 +102,16 @@ impl NameSeries {
         }
     }
 
-    /// Every name, in order. A numbered series is practically endless: it ends at the
-    /// identifier limit, which a short stem only reaches at `u32::MAX`. Bound it (`take`,
-    /// `find`, [`Self::first_free`]).
+    /// Every name, in order. A numbered series almost never ends: it stops at the name
+    /// length limit, which a short stem only reaches at `u32::MAX`. So put a limit on it
+    /// (`take`, `find`, [`Self::first_free`]).
     pub(crate) fn names(&self) -> impl Iterator<Item = Ident> + '_ {
         (1..=u32::MAX).map_while(|n| self.nth(n))
     }
 
-    /// The first name `free` accepts, with its number. `taken`: how many names can be
-    /// taken at most; one of the first `taken + 1` is free whenever the series is that
-    /// long, so the search ends there.
+    /// The first name `free` accepts, with its number. `taken` is how many names can be
+    /// taken at most. One of the first `taken + 1` names is free whenever the series is
+    /// that long, so the search ends there.
     pub(crate) fn first_free(
         &self,
         taken: usize,
@@ -123,7 +123,7 @@ impl NameSeries {
             .find(|(n, name)| free(*n, name))
     }
 
-    /// Which name of the series `name` is (1 = the first).
+    /// Which name of the series `name` is (1 is the first).
     pub(crate) fn number_of(&self, name: &Ident) -> Option<u32> {
         if *name == self.first() {
             return Some(1);
@@ -144,7 +144,7 @@ impl NameSeries {
     }
 
     /// A `LIKE` pattern (escape character `!`) for every numbered name of the series,
-    /// `<table>_<columns>_%_fkey`; `None` when they're cut with a hash.
+    /// `<table>_<columns>_%_fkey`. `None` when they're cut with a hash.
     pub(crate) fn like_pattern(&self) -> Option<String> {
         self.numbered().then(|| {
             format!(
@@ -155,7 +155,7 @@ impl NameSeries {
         })
     }
 
-    /// Numbered without a hash: the second name fits.
+    /// `true` when the names are numbered without a hash, because the second name fits.
     fn numbered(&self) -> bool {
         self.plain(2).len() <= MAX_IDENT_LEN
     }
@@ -185,7 +185,7 @@ impl NameSeries {
     }
 }
 
-/// `text` with the `LIKE` wildcards escaped by `!`: `%`, `_`, `!` and SQL Server's `[`.
+/// `text` with the `LIKE` wildcards escaped with `!`: `%`, `_`, `!` and SQL Server's `[`.
 fn like_escaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -207,7 +207,7 @@ pub(crate) fn uq_names(table: &QualifiedName, columns: &[Ident]) -> NameSeries {
     NameSeries::new(KeyKind::Unique, table, columns)
 }
 
-/// `<table>_<columns>`, then `_<n>` from the second try on.
+/// `<table>_<columns>`, plus `_<n>` from the second try on.
 fn stem(table: &QualifiedName, columns: &[Ident], n: u32) -> String {
     let cols: Vec<&str> = columns.iter().map(Ident::as_str).collect();
     match n {
@@ -219,20 +219,20 @@ fn stem(table: &QualifiedName, columns: &[Ident], n: u32) -> String {
 /// What a table or column rename does to the names of the table's keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Follow {
-    /// Foreign keys follow too (MySQL can't rename one).
+    /// Foreign keys follow too. False on MySQL, which can't rename one.
     pub(crate) foreign_keys: bool,
     /// A foreign key's name is per table (PostgreSQL), not per schema.
     pub(crate) fk_names_per_table: bool,
 }
 
 impl Follow {
-    /// PostgreSQL's and SQL Server's rules with the stricter scope (names per schema):
-    /// a UNIQUE gets the same name with it on every backend.
+    /// The rules of PostgreSQL and SQL Server, with the stricter scope (names per schema).
+    /// With it a UNIQUE gets the same name on every backend.
     pub(crate) const STRICTEST: Self = Self {
         foreign_keys: true,
         fk_names_per_table: false,
     };
-    /// MySQL: foreign keys keep their names. Tests only: the code asks `of::<D>()`.
+    /// MySQL: foreign keys keep their names. Only for tests, the code uses `of::<D>()`.
     #[cfg(test)]
     pub(crate) const NO_FOREIGN_KEYS: Self = Self {
         foreign_keys: false,
@@ -283,13 +283,13 @@ impl Renamed<'_> {
 /// A key a rename gives a new name: (kind, name now, new name).
 pub(crate) type FollowedKey = (KeyKind, Ident, Ident);
 
-/// The keys of `table` (in `m`, before the rename) named by Canyon (any name of their
-/// series, numbered too) whose series the rename changes, each with the first free name
-/// of its new series. Free: no other key of the scope has it (the table for a foreign
-/// key on PostgreSQL, the schema otherwise), and it isn't one of `taken` (names the
-/// database has that the model doesn't: an index, a CHECK, …; compared ignoring case).
-/// The first names go first, so the keys keep their order; one with no free name
-/// keeps its own. Names given by hand never follow.
+/// The keys of `table` (in `m`, before the rename) that Canyon named (any name of their
+/// series, numbered ones too) and whose series the rename changes, each one with the
+/// first free name of its new series. Free means no other key in the same scope has it
+/// (the table for a foreign key on PostgreSQL, the schema otherwise), and it isn't one of
+/// `taken` (names the database has that the model doesn't, like an index or a CHECK,
+/// compared ignoring case). The first names go first, so the keys keep their order. A
+/// key with no free name keeps its own. Names given by hand never follow.
 pub(crate) fn followed_keys(
     m: &SchemaModel,
     table: &QualifiedName,
@@ -318,7 +318,7 @@ pub(crate) fn followed_keys(
             true => &in_table,
             false => &in_schema,
         };
-        // Ignoring case, the safe side on servers that ignore it
+        // Ignoring case, the safe choice on servers that ignore it
         let free = |_: u32, name: &Ident| {
             let held = held.iter().any(|x| same_ignoring_case(x, name));
             !held && !taken.iter().any(|x| same_ignoring_case(x, name))
@@ -336,7 +336,7 @@ pub(crate) fn followed_keys(
 }
 
 /// The new series of each key of `table` (in `m`, before the rename) that follows the
-/// rename (see [`followed_keys`]): what a rename-time name check asks about.
+/// rename (see [`followed_keys`]). This is what the name check for a rename asks about.
 pub(crate) fn follow_series(
     m: &SchemaModel,
     table: &QualifiedName,
@@ -352,8 +352,8 @@ pub(crate) fn follow_series(
         .collect()
 }
 
-/// The keys of `t` a rename may give a new name: named by Canyon after what it renames,
-/// first names first. (kind, name now, columns now)
+/// The keys of `t` a rename may give a new name: the ones Canyon named after what it
+/// renames, first names first. (kind, name now, columns now)
 fn following(
     t: &TableDef,
     renamed: Renamed<'_>,
@@ -378,7 +378,7 @@ fn following(
         .collect()
 }
 
-/// Every key name of `t`: its own, or the one Canyon gives a key without one.
+/// Every key name of `t`: its own name, or the one Canyon gives a key without a name.
 pub(crate) fn key_names(t: &TableDef) -> impl Iterator<Item = Ident> + '_ {
     let pk = (t.primary_key.iter()).map(|pk| pk_name_of(&t.name, pk));
     let fks = (t.foreign_keys.iter()).map(|fk| fk_name_of(&t.name, fk));
@@ -391,29 +391,29 @@ pub(crate) fn same_ignoring_case(a: &Ident, b: &Ident) -> bool {
     crate::model::same(crate::model::Case::Ignored, a.as_str(), b.as_str())
 }
 
-/// The suffix of the UNIQUE constraints Canyon names: no backend gives it by default.
+/// The suffix of the UNIQUE constraints Canyon names. No backend uses it by default.
 const UNIQUE_SUFFIX: &str = "_ukey";
 
-/// A UNIQUE constraint Canyon made (and may drop): its name ends in `_ukey`. One named
-/// like its only column is hand-made whatever the suffix: MySQL names an unnamed UNIQUE
-/// after its column.
+/// `true` for a UNIQUE constraint Canyon made (and may drop): its name ends in `_ukey`.
+/// One named like its only column is hand-made whatever the suffix, because MySQL names a
+/// UNIQUE without a name after its column.
 pub(crate) fn is_canyon_unique(name: &Ident, columns: &[Ident]) -> bool {
     name.as_str().ends_with(UNIQUE_SUFFIX) && !matches!(columns, [only] if only == name)
 }
 
-// Over 63 bytes: keep 54, then `_` and 8 hex of the full name's hash
+// Over 63 bytes we keep 54, then `_` and 8 hex digits of the full name's hash
 fn fit(name: String) -> Ident {
     fit_keeping(name, "")
 }
 
-/// `fit` for `base` + `suffix`, cutting `base` only: the suffix always stays.
+/// `fit` for `base` + `suffix`, cutting only `base`, so the suffix always stays.
 fn fit_keeping(base: String, suffix: &str) -> Ident {
     let name = format!("{base}{suffix}");
     if name.len() <= MAX_IDENT_LEN {
         return Ident::from_catalog(&name);
     }
     let hash = fnv1a32(&name);
-    // Catalog names may be non-ASCII: cut on a char boundary
+    // Catalog names may not be ASCII, so we cut on a char boundary
     let mut cut = MAX_IDENT_LEN - 9 - suffix.len();
     while !base.is_char_boundary(cut) {
         cut -= 1;
@@ -421,7 +421,7 @@ fn fit_keeping(base: String, suffix: &str) -> Ident {
     Ident::from_catalog(&format!("{}_{hash:08x}{suffix}", &base[..cut]))
 }
 
-/// FNV-1a 32: stable across Rust versions, unlike the std hashers.
+/// FNV-1a 32: it gives the same result in every Rust version, unlike the std hashers.
 fn fnv1a32(text: &str) -> u32 {
     text.bytes().fold(0x811c_9dc5, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
@@ -436,7 +436,7 @@ mod tests {
     fn short_names() {
         let t = QualifiedName::parse("player").unwrap();
         assert_eq!(pk_name(&t).as_str(), "player_pkey");
-        // Canyon's name follows a table rename, any other stays
+        // Canyon's name follows a table rename, any other name stays
         let to = QualifiedName::parse("players").unwrap();
         assert_eq!(pk_name_after(&pk_name(&t), &t, &to), pk_name(&to));
         let own = Ident::new("pk_mine").unwrap();
@@ -535,7 +535,7 @@ mod tests {
         assert_eq!(uqs.first(), uq_name(&t, &league));
         assert_eq!(uqs.nth(2).unwrap().as_str(), "player_league_2_ukey");
         assert!(is_canyon_unique(&uqs.nth(2).unwrap(), &league));
-        // Cut ones stay apart, the suffix kept, and stop at 9
+        // Cut names stay different, keep the suffix, and stop at 9
         let long = QualifiedName::parse(&"t".repeat(60)).unwrap();
         let cut: Vec<Ident> = uq_names(&long, &league).names().collect();
         assert_eq!(cut.len(), usize::from(NAME_TRIES));
@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn numbered_names_end_at_the_identifier_limit() {
-        // `<56 bytes>_9_fkey` is 63 bytes: numbered, but `_10_` doesn't fit
+        // `<56 bytes>_9_fkey` is 63 bytes, so the names are numbered, but `_10_` doesn't fit
         let t = QualifiedName::parse(&"t".repeat(52)).unwrap();
         let c = [Ident::new("abc").unwrap()];
         let series = fk_names(&t, &c);
@@ -564,7 +564,7 @@ mod tests {
         assert_eq!(series.nth(9).unwrap().as_str().len(), 63);
         assert_eq!(series.nth(10), None);
         assert_eq!(series.names().count(), 9);
-        // One byte more: the second name would be cut, so the list of 9 cut names
+        // One byte more and the second name would be cut, so we use the list of 9 cut names
         let t = QualifiedName::parse(&"t".repeat(53)).unwrap();
         let series = fk_names(&t, &c);
         assert_eq!(series.like_pattern(), None);
@@ -616,7 +616,7 @@ mod tests {
         );
     }
 
-    /// `entry (id, details, league)`: keys on `details` named as given, `league` UNIQUE.
+    /// `entry (id, details, league)`, with keys on `details` named as given and a UNIQUE on `league`.
     fn entry(fks: &[&str], uniques: &[(&str, &str)]) -> SchemaModel {
         use crate::model::{ColumnDef, ColumnExtra, ForeignKey, Logical, UniqueKey};
         use canyon_core::types::SqlType;
@@ -673,7 +673,7 @@ mod tests {
     #[test]
     fn numbered_names_follow_a_table_rename() {
         let lines = QualifiedName::parse("entry_lines").unwrap();
-        // The numbered name becomes the new table's first name
+        // The numbered name becomes the first name for the new table
         let m = entry(
             &["entry_details_2_fkey"],
             &[("entry_league_3_ukey", "league")],
@@ -685,7 +685,7 @@ mod tests {
                 ("entry_league_3_ukey", "entry_lines_league_ukey"),
             ])
         );
-        // Two keys of one series keep their order
+        // Two keys of the same series keep their order
         let m = entry(&["entry_details_2_fkey", "entry_details_fkey"], &[]);
         assert_eq!(
             renamed_names(&m, Renamed::Table(&lines), &[]),
@@ -764,7 +764,7 @@ mod tests {
                 .2
                 .to_string()
         };
-        // SQL Server: names per schema
+        // SQL Server: names are per schema
         assert_eq!(new(Follow::STRICTEST), "entry_lines_details_2_fkey");
         // PostgreSQL: a foreign key's name is per table
         let per_table = Follow {
@@ -796,7 +796,7 @@ mod tests {
 
     #[test]
     fn a_key_with_no_free_name_keeps_its_own() {
-        // The new table's names are cut with a hash: nine names, all taken
+        // The names for the new table are cut with a hash: nine names, all taken
         let long = QualifiedName::parse(&"l".repeat(60)).unwrap();
         let details = [Ident::from_catalog("details")];
         let taken: Vec<String> = fk_names(&long, &details)

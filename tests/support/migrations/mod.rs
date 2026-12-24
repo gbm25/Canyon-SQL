@@ -1,5 +1,5 @@
 //! Helpers the migrations tests share: names, settings, reading the database back,
-//! running an op, the lock, small queries, and a plan's outcome.
+//! running one op, the lock, small queries and the outcome of a plan.
 
 pub(crate) mod apps;
 pub(crate) mod plans;
@@ -18,8 +18,8 @@ use canyon_sql::core::{CanyonRows, SqlType};
 use canyon_sql::migrations::{DbIdentity, Target, plan_models_with};
 use canyon_sql::query::QueryParameter;
 
-/// One `Conflict` variant, as a matcher with its name (`kind!(KeyTooLong)`): the
-/// compiler checks the name, and a failed check shows it.
+/// A matcher for one `Conflict` variant, with its name: `kind!(KeyTooLong)`. The compiler
+/// checks that the variant exists, and a failed assert prints its name.
 macro_rules! kind {
     ($variant:ident) => {
         crate::support::migrations::IsConflict(stringify!($variant), |c| {
@@ -39,7 +39,8 @@ impl std::fmt::Debug for IsConflict {
     }
 }
 
-/// `found` are exactly the conflicts `want` matches, in order. `what` says whose they are.
+/// Checks that `found` has exactly the conflicts `want` matches, in the same order.
+/// `what` says where they come from, for the failure message.
 #[track_caller]
 pub(crate) fn assert_conflicts(what: &str, found: &[Conflict], want: &[IsConflict]) {
     let ok = found.len() == want.len() && found.iter().zip(want).all(|(c, w)| (w.1)(c));
@@ -99,7 +100,7 @@ pub(crate) async fn rows(db: &TestDb, sql: &str) -> CanyonResult<usize> {
     Ok(db.conn().query_rows(sql, &[]).await?.len())
 }
 
-/// Another session takes the migration lock at once: no waiting for it.
+/// `true` if another session can take the migration lock right now, without waiting.
 pub(crate) async fn lock_free_now(db: &TestDb) -> CanyonResult<bool> {
     let (try_lock, unlock) = lock_for(db.db_type());
     let session = db.conn().acquire().await?;
@@ -113,7 +114,7 @@ pub(crate) async fn lock_free_now(db: &TestDb) -> CanyonResult<bool> {
     Ok(taken == 1)
 }
 
-/// The first column of every row, as text (`NULL` read as `None`).
+/// The first column of every row as text. `NULL` is `None`.
 pub(crate) async fn texts(db: &TestDb, sql: &str) -> CanyonResult<Vec<Option<String>>> {
     Ok(match db.conn().query_rows(sql, &[]).await? {
         #[cfg(feature = "postgres")]
@@ -148,7 +149,7 @@ pub(crate) fn lower_for(db: DatabaseType, op: &Op, ctx: &Ctx<'_>) -> Vec<Stateme
     canyon_migrations::with_dialect!(db, D => D::lower(op, ctx)).expect("lowering works")
 }
 
-/// Lowers `op` against what the database has now and runs it.
+/// Turns `op` into SQL for what the database has now, and runs it.
 pub(crate) async fn apply(db: &TestDb, op: &Op) -> CanyonResult<()> {
     let catalog = read(db, &[]).await;
     for st in lower_for(db.db_type(), op, &ctx(&catalog)) {
@@ -165,7 +166,7 @@ pub(crate) fn ctx(catalog: &Catalog) -> Ctx<'_> {
     }
 }
 
-/// One number: `SELECT CAST(<expr> AS bigint) FROM <from>`.
+/// Reads one number with `SELECT CAST(<expr> AS bigint) FROM <from>`.
 pub(crate) async fn num(db: &TestDb, expr: &str, from: &str) -> CanyonResult<i64> {
     let ty = match db.backend() {
         Backend::Mysql => "SIGNED",
@@ -180,7 +181,7 @@ pub(crate) async fn count(db: &TestDb, from: &str) -> CanyonResult<i64> {
     num(db, "COUNT(*)", from).await
 }
 
-/// `conn` as the datasource `name`.
+/// A migration target for `conn`, called like the datasource `name`.
 pub(crate) fn target_of<'a>(
     name: &'a str,
     conn: &'a DatabaseConnector,
@@ -194,13 +195,14 @@ pub(crate) fn target_of<'a>(
     }
 }
 
-/// The test database as the only datasource, `scenario`.
+/// The test database as the only target, called `scenario`.
 pub(crate) fn target(db: &TestDb, settings: MigrationsConfig) -> [Target<'_>; 1] {
     [target_of("scenario", db.conn(), settings)]
 }
 
-/// The descriptions of the ops `plan_models` plans (Canyon's own tables left out), or
-/// its conflicts. `decisions` replaces the ones the settings give.
+/// The descriptions of the ops `plan_models` plans, or its conflicts. We leave out the
+/// creation of Canyon's own tables. If `decisions` is given, it's used instead of the
+/// ones from `settings`.
 pub(crate) async fn planned(
     db: &TestDb,
     settings: &MigrationsConfig,
@@ -220,15 +222,16 @@ pub(crate) async fn planned(
     Ok((outcome, one.infos.clone()))
 }
 
-/// An op's description is the `CREATE TABLE` of Canyon's history or snapshot table (a
-/// schema named `canyon_…` doesn't match).
+/// `true` if the description is the `CREATE TABLE` of Canyon's history or snapshot table.
+/// It must be exactly that, so a table in a schema called `canyon_…` doesn't count.
 pub(crate) fn makes_a_canyon_table(description: &str) -> bool {
     [HISTORY, SNAPSHOT]
         .iter()
         .any(|t| description == format!("create table {t}"))
 }
 
-/// The names of the foreign keys of `table`, as the test's own login reads them (none when there is no such table).
+/// The names of the foreign keys of `table`, as the test's own login sees them. Empty if
+/// the table doesn't exist.
 pub(crate) async fn fk_names(db: &TestDb, table: &str) -> Vec<String> {
     let model = read(db, &[]).await.model;
     let Some(t) = model.table(&q(table)) else {
@@ -239,8 +242,8 @@ pub(crate) async fn fk_names(db: &TestDb, table: &str) -> Vec<String> {
         .collect()
 }
 
-/// `(table, COUNT(*), MAX(id))` of each of Canyon's tables the database has: a run
-/// that wrote history or a snapshot changes them.
+/// `(table, COUNT(*), MAX(id))` for each of Canyon's tables in the database. If a run
+/// wrote history or a snapshot, these change.
 pub(crate) async fn canyon_rows(
     db: &TestDb,
     catalog: &Catalog,
@@ -254,8 +257,9 @@ pub(crate) async fn canyon_rows(
     Ok(found)
 }
 
-/// What a failed run without a transaction (MySQL) kept: the ops that ran and the foreign
-/// keys it left dropped. Panics on another error, or on one from a run in a transaction.
+/// What a failed run without a transaction (MySQL) left behind: the ops that ran and the
+/// foreign keys that are still dropped. Panics on any other error, and on the error of a
+/// run inside a transaction.
 pub(crate) fn kept(
     err: &canyon_sql::migrations::MigrationError,
 ) -> (&[String], &[canyon_migrations::error::MissingKey]) {
@@ -273,7 +277,7 @@ pub(crate) fn kept(
     (ran, missing_keys)
 }
 
-/// `table.name` of the keys a failed run left dropped.
+/// `table.name` of each foreign key a failed run left dropped.
 pub(crate) fn missing(keys: &[canyon_migrations::error::MissingKey]) -> Vec<String> {
     (keys.iter())
         .map(|k| format!("{}.{}", k.table, k.name))

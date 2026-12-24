@@ -1,4 +1,4 @@
-//! Conflicts turned into questions for `--canyon-interactive`, and the answers into decisions.
+//! Turns conflicts into questions for `--canyon-interactive`, and the answers into decisions.
 
 use crate::memory::Declined;
 use crate::model::{ColumnDef, Ident, Logical, QualifiedName};
@@ -44,7 +44,7 @@ pub enum Answer {
     Abort,
 }
 
-/// Asks one question. It blocks, so the runner calls it from `spawn_blocking` with an
+/// Asks one question. It blocks, so the runner calls it from `spawn_blocking`, with an
 /// owned `Box<dyn Prompt + Send>`.
 pub trait Prompt: Send {
     fn ask(&mut self, question: &Question) -> Answer;
@@ -62,13 +62,13 @@ pub(crate) enum Flow {
 
 /// The questions for the conflicts and the tighten offers.
 ///
-/// `declined` are the offers answered "no" before: they are not asked again while the
+/// `declined` are the offers answered "no" before. We don't ask them again while the
 /// column stays as it was.
 ///
-/// `Err` has the conflicts no answer can fix, and nothing is asked then. Canyon never
-/// asks for a value to put in existing rows: a NOT NULL column over rows with no value
-/// is one of them, unless a rename is still open: its answer may remove the column, so
-/// the conflict waits for the plan made with it.
+/// `Err` has the conflicts no answer can fix, and then nothing is asked. Canyon never asks
+/// for a value to put in existing rows, so a NOT NULL column on rows without a value is
+/// one of those conflicts. Except while a rename question is still open: its answer may
+/// remove the column, so the conflict waits for the plan made with that answer.
 pub(crate) fn questions(
     datasource: &str,
     conflicts: &[Conflict],
@@ -76,7 +76,7 @@ pub(crate) fn questions(
     declined: &[Declined],
 ) -> Result<Vec<Question>, Vec<Conflict>> {
     let ds = || datasource.to_owned();
-    // A rename answer may take a NOT NULL column out of the plan: those conflicts wait
+    // A rename answer may take a NOT NULL column out of the plan, so those conflicts wait
     // for the plan made with the answers
     let renames_open = conflicts.iter().any(|c| {
         matches!(
@@ -134,7 +134,7 @@ pub(crate) fn questions(
             }),
             Conflict::NotNullOnTableWithRows { .. } | Conflict::NullsBlockNotNull { .. }
                 if renames_open => {}
-            // Nothing the user can answer: the model, the plan or the rows have to change
+            // Nothing the user can answer here: the model, the plan or the rows must change
             Conflict::InvalidModel(_)
             | Conflict::RenameCycle { .. }
             | Conflict::RenameTargetTaken { .. }
@@ -196,10 +196,10 @@ pub(crate) fn questions(
     Ok(out)
 }
 
-/// The question as it stands after the earlier answers, or `None` when they settled it.
+/// The question as it is after the earlier answers, or `None` when they already settled it.
 ///
-/// A new name chosen for one removed column or table isn't offered for another;
-/// when nothing is left, the answer is "not a rename" and it is recorded here.
+/// A new name chosen for one removed column or table isn't offered for another one. When
+/// nothing is left, the answer is "not a rename", and we save it here.
 pub(crate) fn still_open(question: &Question, d: &mut Decisions) -> Option<Question> {
     match question {
         Question::TableRename {
@@ -250,7 +250,7 @@ pub(crate) fn still_open(question: &Question, d: &mut Decisions) -> Option<Quest
     }
 }
 
-/// Records the answer. `Err` has the reason when it can't be used: ask again.
+/// Saves the answer. `Err` has the reason when it can't be used, and then we ask again.
 /// A "no" to a tighten offer is added to `declined`, for the snapshot.
 pub(crate) fn apply_answer(
     question: &Question,
@@ -317,7 +317,7 @@ pub(crate) fn apply_answer(
     Ok(Flow::Continue)
 }
 
-/// How a question reads on the terminal, without the line for the answer.
+/// How a question looks on the terminal, without the line for the answer.
 pub fn render(question: &Question) -> String {
     let mut out = String::new();
     match question {
@@ -395,7 +395,7 @@ fn option_count(question: &Question) -> usize {
     }
 }
 
-/// Asks on `input` and `output`; a closed input aborts, and says so.
+/// Asks on `input` and `output`. A closed input aborts, and says so.
 pub(crate) fn ask_on(
     input: &mut impl BufRead,
     output: &mut impl Write,
@@ -407,7 +407,7 @@ pub(crate) fn ask_on(
         let mut line = String::new();
         match input.read_line(&mut line) {
             Ok(0) => {
-                // `/dev/null`, a closed pipe: never wait for an answer that can't come
+                // `/dev/null` or a closed pipe: never wait for an answer that can't come
                 let _ = writeln!(output, "\n  no answer: the input is closed, stopping.");
                 return Answer::Abort;
             }
@@ -475,7 +475,7 @@ mod tests {
     use crate::test_support::{id, q};
     use std::io::Cursor;
 
-    /// Answers in order; remembers what it was asked.
+    /// Gives the answers in order, and keeps what it was asked.
     struct Scripted {
         answers: std::vec::IntoIter<Answer>,
         asked: Vec<Question>,
@@ -495,7 +495,7 @@ mod tests {
         }
     }
 
-    /// The loop a runner does: ask, apply, ask again on a bad answer.
+    /// The loop a runner does: ask, apply, and ask again after a bad answer.
     fn run(
         qs: &[Question],
         prompt: &mut Scripted,
@@ -750,7 +750,7 @@ mod tests {
                 std::slice::from_ref(c)
             );
         }
-        // Mixed: only the unfixable ones come back
+        // Mixed, so only the ones no answer can fix come back
         let mut mixed = vec![Conflict::Destructive { op: drop_column() }];
         mixed.extend(unfixable.clone());
         assert_eq!(ask_all(&mixed).unwrap_err(), unfixable);
@@ -780,7 +780,7 @@ mod tests {
         let qs = questions("pg", &[], &infos, &declined).unwrap();
         assert!(matches!(&qs[..], [Question::Tighten { column, to, .. }]
             if *column == id("nick") && *to == SqlType::Text { max_len: Some(50) }));
-        // A decline of another canonical type doesn't count
+        // A "no" for another canonical type doesn't count
         let other = [Declined {
             column_type: SqlType::Text { max_len: Some(10) },
             ..declined[0].clone()
@@ -883,7 +883,7 @@ mod tests {
         assert!(d.confirmed.contains(&ConfirmKey::rebuild(&q("player"))));
     }
 
-    // MySQL's copy of a big table to add its keys back: its own key, not the op's
+    // MySQL's copy of a big table to add its keys back has its own key, not the op's
     #[test]
     fn a_key_copy_is_confirmed_by_its_table() {
         let conflicts = [Conflict::LargeKeyCopy {
@@ -935,7 +935,7 @@ mod tests {
                 column_type: SqlType::Text { max_len: Some(50) },
             }]
         );
-        // Declining twice keeps one
+        // Saying no twice keeps one
         let mut d = Decisions::default();
         let mut declined = declined;
         apply_answer(&qs[4], &Answer::No, &mut d, &mut declined).unwrap();
@@ -976,7 +976,7 @@ mod tests {
         assert_eq!(d.column_renames[&(q("player"), id("x"))], Some(id("a")));
         assert_eq!(d.column_renames[&(q("player"), id("y"))], Some(id("b")));
 
-        // Nothing left: not asked, recorded as not a rename
+        // Nothing left, so it's not asked and saved as "not a rename"
         let mut p = scripted(vec![Answer::Choose(0), Answer::Choose(0)]);
         let ask3 = |n: &str| Question::ColumnRename {
             datasource: "pg".into(),

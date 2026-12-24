@@ -1,4 +1,4 @@
-//! Checks on the desired model before anything is compared.
+//! Checks on the desired model, before anything is compared.
 
 use super::conflict::{Conflict, Limit, ModelIssue, ShownType};
 use crate::dialect::{DdlDialect, is_canyon_unique};
@@ -10,10 +10,10 @@ use crate::model::{
 use canyon_core::types::SqlType;
 use std::collections::{BTreeMap, btree_map::Entry};
 
-/// Checks on the desired model before anything is compared, with `D`'s limits: table
-/// names that differ only in case, nullable key columns, lengths and precisions,
-/// foreign keys (target, types, a key as the target, unique names), UNIQUE names and
-/// the row size.
+/// Checks on the desired model before anything is compared, with the limits of `D`:
+/// table names that only differ in case, nullable key columns, lengths and precisions,
+/// foreign keys (target, types, a key as the target, unique names), UNIQUE names, and the
+/// row size.
 pub fn validate<D: DdlDialect>(desired: &SchemaModel, actual: &SchemaModel) -> Vec<Conflict> {
     let tables: Vec<&TableDef> = desired.tables.values().collect();
     let mut issues = case_collisions(&tables);
@@ -33,7 +33,7 @@ fn only_case_differs(a: &str, b: &str) -> bool {
     same(Case::Ignored, a, b)
 }
 
-/// Two tables whose `schema.table` differ only in case.
+/// Two tables whose `schema.table` only differ in case.
 fn case_collisions(tables: &[&TableDef]) -> Vec<ModelIssue> {
     let mut issues = Vec::new();
     for (i, a) in tables.iter().enumerate() {
@@ -49,8 +49,8 @@ fn case_collisions(tables: &[&TableDef]) -> Vec<ModelIssue> {
     issues
 }
 
-/// Two columns of `table` whose names differ only in case: one column on MySQL, and on
-/// SQL Server with the usual collations.
+/// Two columns of `table` whose names only differ in case. On MySQL they're one column,
+/// and on SQL Server too with the usual collations.
 fn column_case_collisions(table: &TableDef, issues: &mut Vec<ModelIssue>) {
     for (i, a) in table.columns.iter().enumerate() {
         for b in &table.columns[i + 1..] {
@@ -65,8 +65,8 @@ fn column_case_collisions(table: &TableDef, issues: &mut Vec<ModelIssue>) {
     }
 }
 
-/// Nullable primary key columns. PostgreSQL and MySQL make a key column NOT NULL on their
-/// own, SQL Server refuses.
+/// Nullable primary key columns. PostgreSQL and MySQL make a key column NOT NULL by
+/// themselves, SQL Server refuses it.
 fn nullable_keys(table: &TableDef, issues: &mut Vec<ModelIssue>) {
     for c in &table.columns {
         if c.nullable
@@ -83,7 +83,7 @@ fn nullable_keys(table: &TableDef, issues: &mut Vec<ModelIssue>) {
     }
 }
 
-/// Lengths and precisions over `D`'s limits; a text in a key may need a length.
+/// Lengths and precisions over the limits of `D`. A text column in a key may need a length.
 fn column_limits<D: DdlDialect>(table: &TableDef, issues: &mut Vec<ModelIssue>) {
     let key_columns: Vec<_> = table
         .primary_key
@@ -124,8 +124,8 @@ fn column_limits<D: DdlDialect>(table: &TableDef, issues: &mut Vec<ModelIssue>) 
     }
 }
 
-/// Each foreign key's target: the columns exist (in the model or the database), have the
-/// same types, and are a key there.
+/// The target of each foreign key: the columns exist (in the model or the database), have
+/// the same types, and are a key there.
 fn foreign_key_targets<D: DdlDialect>(
     table: &TableDef,
     desired: &SchemaModel,
@@ -157,10 +157,11 @@ fn foreign_key_targets<D: DdlDialect>(
                 _ => {}
             }
         }
-        // A foreign key points at the primary key, a declared UNIQUE, or a UNIQUE
-        // the database has and keeps: Canyon drops its own once no longer declared,
-        // on a table it manages (decided here, before the diff). Same columns in
-        // any order (the pairs fix the mapping); a missing column is reported above.
+        // A foreign key must point to the primary key, a declared UNIQUE, or a UNIQUE the
+        // database has and keeps. On a table it manages, Canyon drops its own UNIQUE once
+        // it's not declared anymore, and we decide that here, before the diff. The same
+        // columns in any order count (the pairs decide which goes with which). A missing
+        // column is already reported above.
         if let Some(t) = target
             && fk
                 .ref_columns
@@ -189,8 +190,8 @@ fn foreign_key_targets<D: DdlDialect>(
     }
 }
 
-/// Keys of several columns longer than `D` allows. A one-column key is held to the
-/// `length` limit ([`column_limits`]).
+/// Keys of several columns that are longer than `D` allows. A key of one column is
+/// checked against the `length` limit instead ([`column_limits`]).
 fn key_sizes<D: DdlDialect>(table: &TableDef, issues: &mut Vec<ModelIssue>) {
     let keys = (table.primary_key.iter())
         .map(|pk| (&pk.columns, D::MAX_PRIMARY_KEY_BYTES))
@@ -228,9 +229,9 @@ fn row_size<D: DdlDialect>(table: &TableDef, issues: &mut Vec<ModelIssue>) {
     }
 }
 
-/// Two foreign keys or two UNIQUEs with the same name in one schema. Constraint names are
-/// unique per schema on SQL Server and per database on MySQL; UNIQUE names are index names
-/// on PostgreSQL and object names on SQL Server: one per schema.
+/// Two foreign keys or two UNIQUEs with the same name in one schema. Constraint names
+/// must be unique per schema on SQL Server, and per database on MySQL. UNIQUE names are
+/// index names on PostgreSQL and object names on SQL Server, so one per schema.
 fn duplicate_names(tables: &[&TableDef], issues: &mut Vec<ModelIssue>) {
     let mut fk_names: BTreeMap<(Option<Ident>, Ident), QualifiedName> = BTreeMap::new();
     for table in tables {
@@ -266,7 +267,7 @@ fn duplicate_names(tables: &[&TableDef], issues: &mut Vec<ModelIssue>) {
     }
 }
 
-/// `column`'s type as this backend writes it, with Canyon's type.
+/// The type of `column` as this backend writes it, with Canyon's type.
 fn shown<D: DdlDialect>(column: &ColumnDef) -> ShownType {
     let sql = match &column.ty {
         Logical::Known(ty) => D::type_sql(*ty)
@@ -281,7 +282,7 @@ fn shown<D: DdlDialect>(column: &ColumnDef) -> ShownType {
     ShownType::new(sql, ty, column.nullable)
 }
 
-/// The longest index entry of a key on `columns` of `table`, as `D` counts it.
+/// The longest index entry of a key on `columns` of `table`, the way `D` counts it.
 fn key_bytes<D: DdlDialect>(table: &TableDef, columns: &[Ident]) -> u64 {
     (columns.iter())
         .filter_map(|name| table.columns.iter().find(|c| &c.name == name))
@@ -292,7 +293,7 @@ fn key_bytes<D: DdlDialect>(table: &TableDef, columns: &[Ident]) -> u64 {
         .sum()
 }
 
-/// Worst-case row size MySQL checks at CREATE (utf8mb4: 4 bytes per character).
+/// The biggest row size MySQL checks at CREATE (utf8mb4: 4 bytes per character).
 pub fn mysql_row_bytes(table: &TableDef) -> u64 {
     table
         .columns
@@ -398,7 +399,7 @@ mod tests {
         assert!(issues::<MsSql>(&m).is_empty());
         assert!(is_limit(&issues::<MsSql>(&text_column(4001))));
         assert!(issues::<MySql>(&text_column(16_383)).is_empty());
-        // A column that long also overflows the MySQL row
+        // A column that long is also too big for a MySQL row
         assert!(matches!(
             issues::<MySql>(&text_column(16_384))[..],
             [
@@ -541,10 +542,10 @@ mod tests {
             issues::<PgDialect>(&m)[..],
             [Conflict::InvalidModel(ModelIssue::ForeignKeyTarget { .. })]
         ));
-        // A table only the database has is a valid target
+        // A table that only the database has is a valid target
         let actual = models(vec![league()]);
         assert!(validate::<PgDialect>(&m, &actual).is_empty());
-        // A missing column on an existing table is not
+        // A missing column on a table that exists isn't
         let m = models(vec![
             league(),
             TableDef::builder("Player", "player")
@@ -581,7 +582,7 @@ mod tests {
             [Conflict::InvalidModel(ModelIssue::ForeignKeyNotKey { .. })]
         ));
         assert!(issues::<PgDialect>(&models(vec![keyed.clone(), player("id")])).is_empty());
-        // No primary key at all; the target may come from the database
+        // No primary key at all, and the target may come from the database
         let keyless = TableDef::builder("League", "league")
             .column("id", SqlType::Int, false)
             .build()
@@ -634,13 +635,13 @@ mod tests {
     #[test]
     #[cfg(feature = "postgres")]
     fn fk_may_reference_a_unique_constraint_in_the_database() {
-        // The target only in the database, with a UNIQUE on `code`
+        // The target is only in the database, with a UNIQUE on `code`
         let desired = models(vec![entry("code")]);
         let with_unique = models(vec![details(Some(("details_code_key", &["code"])))]);
         assert!(validate::<PgDialect>(&desired, &with_unique).is_empty());
         let without = models(vec![details(None)]);
         assert!(not_key(&validate::<PgDialect>(&desired, &without)));
-        // The target managed too: the database's UNIQUE still counts
+        // The target is managed too, and the database's UNIQUE still counts
         let desired = models(vec![details(None), entry("code")]);
         assert!(validate::<PgDialect>(&desired, &with_unique).is_empty());
         assert!(not_key(&validate::<PgDialect>(&desired, &without)));
@@ -664,14 +665,14 @@ mod tests {
     #[test]
     #[cfg(feature = "postgres")]
     fn fk_may_reference_a_declared_unique() {
-        // The target is created in this run, with the unique declared
+        // The target is created in this run, with the UNIQUE declared
         let mut declared = details(None);
         declared.unique_keys.push(UniqueKey {
             name: None,
             columns: vec![Ident::new("code").unwrap()],
         });
         assert!(issues::<PgDialect>(&models(vec![declared.clone(), entry("code")])).is_empty());
-        // Declared, and the database has it under another name: adopted
+        // Declared, and the database has it with another name, so Canyon takes it as its own
         let actual = models(vec![details(Some(("details_code_key", &["code"])))]);
         assert!(validate::<PgDialect>(&models(vec![declared, entry("code")]), &actual).is_empty());
     }
@@ -679,11 +680,11 @@ mod tests {
     #[test]
     #[cfg(feature = "postgres")]
     fn a_canyon_unique_this_plan_drops_is_no_target() {
-        // Canyon's own, no longer declared: the plan drops it
+        // Canyon's own UNIQUE, no longer declared, so the plan drops it
         let desired = models(vec![details(None), entry("code")]);
         let canyon = models(vec![details(Some(("details_code_ukey", &["code"])))]);
         assert!(not_key(&validate::<PgDialect>(&desired, &canyon)));
-        // A table no entity has keeps all its uniques
+        // A table without entity keeps all its UNIQUEs
         assert!(validate::<PgDialect>(&models(vec![entry("code")]), &canyon).is_empty());
     }
 
@@ -797,7 +798,7 @@ mod tests {
             ),
             "Use the same `precision` on both fields."
         );
-        // A target type Canyon doesn't map: no Rust type to name
+        // A target type Canyon doesn't map, so there's no Rust type to name
         assert_eq!(
             fk_hint(
                 ShownType::new("integer", Some(SqlType::Int), false),
@@ -870,7 +871,7 @@ mod tests {
         );
     }
 
-    /// `t` with a primary key on `a` and `b`, texts of those lengths.
+    /// `t` with a primary key on `a` and `b`, text columns of those lengths.
     #[cfg(any(feature = "mssql", feature = "mysql"))]
     fn wide_key(a: u32, b: SqlType) -> SchemaModel {
         models(vec![
@@ -895,8 +896,9 @@ mod tests {
         })]
     }
 
-    /// The limits the servers gave (latest and oldest supported): 3072 bytes on MySQL,
-    /// 4 per character; 900 on SQL Server for the (clustered) primary key, 2 per character.
+    /// The limits the servers gave (latest and oldest supported): 3072 bytes on MySQL, with
+    /// 4 per character, and 900 on SQL Server for the (clustered) primary key, with 2 per
+    /// character.
     #[test]
     #[cfg(feature = "mysql")]
     fn mysql_key_bytes() {
@@ -934,7 +936,7 @@ mod tests {
             key_too_long(1000, 900, "SQL Server")
         );
         assert!(issues::<MsSql>(&wide_key(441, SqlType::Timestamp { precision: 7 })).is_empty());
-        // a composite UNIQUE is a nonclustered index: 1700 bytes
+        // A UNIQUE of several columns is a nonclustered index: 1700 bytes
         let unique = |b: u32| {
             let mut t = TableDef::builder("T", "t")
                 .column("id", SqlType::Int, false)
@@ -1041,7 +1043,7 @@ mod tests {
         ));
     }
 
-    /// Case collisions first, then each table's checks, then the duplicate names.
+    /// Case collisions first, then the checks of each table, then the duplicate names.
     #[test]
     #[cfg(feature = "postgres")]
     fn issues_come_in_check_order() {

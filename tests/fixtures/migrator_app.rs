@@ -1,6 +1,7 @@
-//! A standalone migrator: no `#[canyon_sql::main]`, its entities come from `entity_lib`
-//! through `run_with`. Two entities of its own, `AppOnly` and `AppClash`, migrated only when listed. Run
-//! by the `migrations::entity_set` tests from a directory with their `canyon.toml`.
+//! A program that only migrates. It has no `#[canyon_sql::main]`, and its entities come
+//! from `entity_lib` through `run_with`. It has two entities of its own, `AppOnly` and
+//! `AppClash`, which only migrate when listed. The `migrations::entity_set` tests run it
+//! from a directory with their `canyon.toml`.
 //!
 //! The mode is the first argument:
 //! - `run_with`: `run_with(&[entity_lib::ENTITIES])`;
@@ -32,7 +33,7 @@ struct AppOnly {
 
 const APP: canyon_sql::Entities = canyon_sql::entities![AppOnly];
 
-/// On `entity_lib`'s table: listed next to `ENTITIES`, a duplicate table.
+/// On the table of `entity_lib`, so listed next to `ENTITIES` it's a duplicate table.
 #[derive(CanyonMapper)]
 #[canyon_entity(table_name = "lib_entity")]
 struct AppClash {

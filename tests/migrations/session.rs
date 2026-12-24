@@ -1,4 +1,4 @@
-//! `Session`: one connection held across statements, with its own transaction.
+//! `Session`: one connection we keep for several statements, with its own transaction.
 
 use crate::support::test_db::TestDb;
 use crate::support::{Backend, db_test};
@@ -7,7 +7,7 @@ use canyon_sql::connection::{DatabaseType, DbConnection};
 use canyon_sql::runtime::tokio::time::sleep;
 use std::time::Duration;
 
-// COUNT(*) is BIGINT on PostgreSQL and MySQL, int on SQL Server
+// COUNT(*) is a BIGINT on PostgreSQL and MySQL, and an int on SQL Server
 fn count_sql(db: DatabaseType) -> &'static str {
     match Backend::of(db) {
         Backend::Mssql => "SELECT CAST(COUNT(*) AS BIGINT) FROM s",
@@ -24,9 +24,9 @@ fn session_id_sql(db: DatabaseType) -> &'static str {
     }
 }
 
-// PostgreSQL / SQL Server: is the server session still there (it holds the
-// transaction and its locks). MySQL keeps the pooled connection, so: does it
-// still have an open InnoDB transaction
+// PostgreSQL and SQL Server: is the server session still there? It's what holds the
+// transaction and its locks. On MySQL the pool keeps the connection, so we ask if it
+// still has an open InnoDB transaction
 fn session_alive_sql(db: DatabaseType) -> &'static str {
     match Backend::of(db) {
         Backend::Pg => "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE pid::bigint = $1",
@@ -39,7 +39,7 @@ fn session_alive_sql(db: DatabaseType) -> &'static str {
     }
 }
 
-// Closing a connection ends the server session a few ms later: poll for it.
+// The server ends the session a few ms after the connection closes, so we keep asking.
 // `false` if it's still there after 2 s
 async fn wait_until_gone(db: &TestDb, id: i64) -> CanyonResult<bool> {
     let sql = session_alive_sql(db.db_type());
@@ -73,7 +73,7 @@ db_test!(rollback_undoes_writes, async |db| {
     session.rollback().await?;
     assert_eq!(session.query_one_for::<i64>(count, &[]).await?, 0);
     session.release().await?;
-    // DML rolls back on MySQL too, only DDL commits on its own there
+    // Inserts roll back on MySQL too, only DDL commits on its own there
     assert_eq!(db.conn().query_one_for::<i64>(count, &[]).await?, 0);
     Ok(())
 });
@@ -119,7 +119,7 @@ db_test!(dropped_session_leaves_nothing, async |db| {
         .await?;
     session.begin().await?;
     session.execute("INSERT INTO s (c) VALUES (1)", &[]).await?;
-    // A cancelled or panicking run drops the session without `release`
+    // A run that is cancelled or panics drops the session without calling `release`
     drop(session);
     assert!(wait_until_gone(db, id).await?, "session {id} still open");
     let after = db

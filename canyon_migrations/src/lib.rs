@@ -5,12 +5,12 @@
 //! `canyon_sql::migrations` and in the book:
 //! [The migrations](https://github.com/gbm25/canyon-book/blob/main/src/the_migrations.md).
 //!
-//! The modules of this crate are hidden, they have no stable API.
+//! The modules of this crate are hidden, because they don't have a stable API yet.
 
-// Only what the facade, the generated code and tests/ reach is `pub`; the lint flags the rest
+// Only what the facade, the generated code and tests/ use is `pub`. The lint flags the rest
 #![warn(unreachable_pub)]
 
-// No public API promise yet: everything is hidden until the API settles
+// No promise of a public API yet, so everything is hidden until the API is decided
 /// Plan and apply the migrations over every datasource with migrations enabled.
 #[doc(hidden)]
 pub mod api;
@@ -41,7 +41,7 @@ pub mod runner;
 #[cfg(test)]
 mod test_support;
 
-/// What the exported macros name, so the crate that calls them needs no `canyon_core`.
+/// What the exported macros use, so the crate that calls them doesn't need `canyon_core`.
 #[doc(hidden)]
 pub mod __private {
     pub use canyon_core::connection::database_type::DatabaseType;

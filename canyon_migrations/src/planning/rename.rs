@@ -1,26 +1,32 @@
 //! Which tables and columns were renamed since the last run.
 //!
-//! Tables, first match wins: same entity (the struct's path,
-//! [`EntitySchema::PATH`](crate::registry::EntitySchema::PATH)), one each way; same name;
-//! a guess from shared columns. The struct goes first: two entities that swap their
-//! `table_name` are two renames (a swap conflict), not one table each with the other's
-//! rows. When a struct with no history takes the name a known struct gives up, the model
-//! can't tell a renamed table from a new struct on the old name: `AmbiguousTableRename`.
+//! For tables, the first rule that matches wins:
+//! 1. The same entity (the struct's path,
+//!    [`EntitySchema::PATH`](crate::registry::EntitySchema::PATH)), one on each side.
+//! 2. The same table name.
+//! 3. A guess from shared columns.
 //!
-//! The guess only counts columns besides the key (no primary key: `id` is the key), and
-//! only pairs an old table still in the database with a new one not there yet (or what an
-//! earlier run left when it stopped partway through that rename). A new
-//! table is a candidate when it has at least `inferred_rename_threshold` percent of the old
-//! table's counted columns (rounded up, at least one), same name and a compatible type; a
-//! table with no counted column is never guessed. One candidate each way is the guess:
-//! applied with `allow_inferred_renames`, else asked (`AmbiguousTableRename`). More than
-//! one is always asked.
+//! The struct goes first: two entities that swap their `table_name` are two renames (a
+//! swap conflict), not two tables that each keep the other's rows. When a struct with no
+//! history takes the name a known struct leaves, the model can't tell a renamed table
+//! from a new struct on the old name, so we ask (`AmbiguousTableRename`).
 //!
-//! An old table with no match is left alone, not dropped. If it's still in the database and
-//! a new entity table not there yet shares a counted column with it, the user says
-//! whether it's that table renamed: `AmbiguousTableRename`.
-//! Columns of a matched pair: same name; else one compatible candidate each way, else
-//! `AmbiguousColumnRename`.
+//! The guess only counts columns besides the key (with no primary key, `id` is the key).
+//! It only pairs an old table that's still in the database with a new one that isn't
+//! there yet, or with what an earlier run left when it stopped in the middle of that
+//! rename. A new table is a candidate when it has at least `inferred_rename_threshold`
+//! percent of the old table's counted columns (rounded up, at least one), with the same
+//! name and a compatible type. A table with no counted column is never guessed. When
+//! there's exactly one candidate on each side, that's the guess: it's applied with
+//! `allow_inferred_renames`, and asked otherwise (`AmbiguousTableRename`). More than one
+//! candidate is always asked.
+//!
+//! An old table with no match is left alone, never dropped. If it's still in the
+//! database, and a new entity table that isn't there yet shares a counted column with it,
+//! the user says if it's that table renamed (`AmbiguousTableRename`).
+//!
+//! For the columns of a matched pair: the same name, or else exactly one compatible
+//! candidate on each side, or else we ask (`AmbiguousColumnRename`).
 
 use super::conflict::Conflict;
 use super::decisions::Decisions;
@@ -31,13 +37,13 @@ use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Renames {
-    /// Name to new name, same schema. For a moved table the name is the one after the move.
+    /// Name to new name, in the same schema. For a moved table, the name after the move.
     pub(crate) tables: Vec<(QualifiedName, QualifiedName)>,
-    /// Old name to the same name in another schema. They run before `tables`.
+    /// Old name to the same name in another schema. These run before `tables`.
     pub(crate) moves: Vec<(QualifiedName, QualifiedName)>,
     /// (new table name, old column, new column).
     pub(crate) columns: Vec<(QualifiedName, Ident, Ident)>,
-    /// Old tables with no match: no longer managed, not dropped.
+    /// Old tables with no match. They're not managed anymore, but not dropped.
     pub(crate) unmanaged: Vec<QualifiedName>,
     /// Renames guessed from shared columns and applied without asking
     /// (`allow_inferred_renames`).
@@ -78,7 +84,8 @@ pub struct LegacyRow {
     pub table: String,
 }
 
-/// First run: the database is the previous model; old `canyon_memory` rows give the struct names.
+/// The first run: the database is the previous model, and old `canyon_memory` rows give
+/// the struct names.
 pub(crate) fn previous_from_database(actual: &SchemaModel, legacy: &[LegacyRow]) -> Previous {
     let mut model = actual.clone();
     for table in model.tables.values_mut() {
@@ -90,9 +97,9 @@ pub(crate) fn previous_from_database(actual: &SchemaModel, legacy: &[LegacyRow])
     Previous::Synthesized(model)
 }
 
-/// `old` (previous model) and `new` (an entity's path, `module_path!()` + name) are the
-/// same struct. A bare name (`Player`, from an old `canyon_memory` row or a snapshot
-/// written before paths) matches a path ending in it.
+/// `true` if `old` (previous model) and `new` (an entity's path, `module_path!()` + name)
+/// are the same struct. A name without path (`Player`, from an old `canyon_memory` row or
+/// a snapshot from before paths) matches a path that ends with it.
 fn same_entity(old: &str, new: &str) -> bool {
     old == new || (!old.contains("::") && new.rsplit("::").next() == Some(old))
 }
@@ -109,7 +116,7 @@ fn compatible(old: &Logical, new: &Logical) -> bool {
     }
 }
 
-/// `column` is `table`'s key: in its primary key, or named `id` when it has none.
+/// `true` if `column` is the key of `table`: in its primary key, or named `id` when it has none.
 fn is_key(table: &TableDef, column: &Ident) -> bool {
     match &table.primary_key {
         Some(pk) => pk.columns.contains(column),
@@ -117,22 +124,23 @@ fn is_key(table: &TableDef, column: &Ident) -> bool {
     }
 }
 
-/// The columns of `table` a guess counts: all but the key.
+/// The columns of `table` a guess counts: all of them except the key.
 fn counted(table: &TableDef) -> impl Iterator<Item = &ColumnDef> {
     (table.columns.iter()).filter(|c| !is_key(table, &c.name))
 }
 
-/// How many counted columns of `old` are counted columns of `new` too (same name, a type
-/// that fits). Two unrelated tables that both have an `id` share nothing.
+/// How many of the counted columns of `old` are also in `new`, with the same name and a
+/// type the values fit in. Two unrelated tables that only have `id` in common share
+/// nothing here.
 fn shared(old: &TableDef, new: &TableDef) -> usize {
     counted(old)
         .filter(|o| counted(new).any(|n| n.name == o.name && compatible(&o.ty, &n.ty)))
         .count()
 }
 
-/// The shared columns a new table needs to be a guessed rename of `old`: `threshold`
-/// percent of `old`'s counted columns, rounded up, at least one. `None` when `old` has no
-/// counted column: it's never guessed.
+/// How many shared columns a new table needs to be a guessed rename of `old`: `threshold`
+/// percent of the counted columns of `old`, rounded up, and at least one. `None` when
+/// `old` has no counted column, because then it's never guessed.
 fn needed(old: &TableDef, threshold: u8) -> Option<usize> {
     match counted(old).count() {
         0 => None,
@@ -140,18 +148,18 @@ fn needed(old: &TableDef, threshold: u8) -> Option<usize> {
     }
 }
 
-/// `new` has enough of `old`'s counted columns to be its guessed rename.
+/// `true` if `new` has enough of the counted columns of `old` to be a guessed rename of it.
 fn fits(old: &TableDef, new: &TableDef, threshold: u8) -> bool {
     needed(old, threshold).is_some_and(|n| shared(old, new) >= n)
 }
 
-/// Renames since the previous model. Only old tables with an `entity` can be renamed or
-/// end up in `unmanaged`: a snapshot has one for every table, and a model built from the
-/// database has one only for tables an old `canyon_memory` row named. Tables someone made
-/// by hand are never diffed or dropped, apart from a same-name match.
+/// The renames since the previous model. Only old tables with an `entity` can be renamed
+/// or end up in `unmanaged`. A snapshot has one for every table, and a model built from
+/// the database only has one for the tables an old `canyon_memory` row named. Tables made
+/// by hand are never compared or dropped, except when an entity has the same name.
 ///
-/// The rules run in the module doc's order, with the user's answers between "same name"
-/// and the guess; each takes the tables the earlier ones left.
+/// The rules run in the order of the module doc, with the user's answers between "same
+/// name" and the guess. Each rule takes the tables the earlier ones left.
 pub(crate) fn resolve(
     previous: &SchemaModel,
     desired: &SchemaModel,
@@ -201,19 +209,19 @@ impl<'a> Matching<'a> {
         }
     }
 
-    /// An entity the previous model has: a struct with history.
+    /// `true` for an entity the previous model has: a struct with history.
     fn known(&self, e: &str) -> bool {
         (self.previous.tables.values())
             .any(|o| o.entity.as_deref().is_some_and(|oe| same_entity(oe, e)))
     }
 
-    /// The user's answer for `old`: `Some(new name)`, or `None` ("not a rename").
+    /// The user's answer for `old`: `Some(new name)`, or `None` for "not a rename".
     fn answer(&self, old: &QualifiedName) -> Option<&'a Option<QualifiedName>> {
         self.decisions.table_renames.get(old)
     }
 
     /// Leaves the choice to the user: `AmbiguousTableRename` for `old` with these
-    /// candidates ("not a rename" keeps the table on its name).
+    /// candidates ("not a rename" keeps the table with its name).
     fn ask(&mut self, old: &QualifiedName, candidates: &[&QualifiedName]) {
         self.conflicts.push(Conflict::AmbiguousTableRename {
             old: old.clone(),
@@ -221,7 +229,7 @@ impl<'a> Matching<'a> {
         });
     }
 
-    /// `old` is `new` now: its columns get compared, and the rename (or move) is planned.
+    /// `old` is `new` now. Its columns get compared, and the rename (or move) is planned.
     fn matched(&mut self, old: &'a QualifiedName, new: &'a QualifiedName) {
         self.new_left.remove(new);
         self.pairs
@@ -229,8 +237,8 @@ impl<'a> Matching<'a> {
         pair(old, new, &mut self.renames);
     }
 
-    /// Rule 1: same struct, one each way. A bare old name matching two paths decides
-    /// nothing.
+    /// Rule 1: the same struct, one on each side. An old name without path that matches
+    /// two paths decides nothing.
     fn same_struct(&mut self) {
         let (previous, desired) = (self.previous, self.desired);
         for old in self.old_left.clone() {
@@ -275,8 +283,9 @@ impl<'a> Matching<'a> {
         }
     }
 
-    /// Rule 2: same name, unless the old struct is still wanted elsewhere (moved to
-    /// another module, so rule 1 missed it) and a struct with no history takes its name.
+    /// Rule 2: the same name. Except when the old struct is still wanted with another
+    /// table (it moved to another module, so rule 1 missed it) and a struct with no history
+    /// takes its name.
     fn same_name(&mut self) {
         let (previous, desired) = (self.previous, self.desired);
         for name in self.new_left.clone() {
@@ -290,7 +299,7 @@ impl<'a> Matching<'a> {
             }
             let old_entity = previous.tables[name].entity.as_deref();
             let new_entity = desired.tables[name].entity.as_deref();
-            // the old struct's name elsewhere: every one of them is a candidate
+            // Every new table whose struct has the old struct's name is a candidate
             let moved: Vec<&QualifiedName> = match (old_entity, new_entity) {
                 (Some(o), Some(n)) if !kept && last(o) != last(n) && !self.known(n) => {
                     (self.new_left.iter())
@@ -320,8 +329,8 @@ impl<'a> Matching<'a> {
         }
     }
 
-    /// The user's answers, for old tables rules 1 and 2 didn't match. A target that is
-    /// gone or taken is ignored and the heuristics decide.
+    /// The user's answers, for old tables that rules 1 and 2 didn't match. If the target
+    /// is gone or taken, we ignore the answer and the next rules decide.
     fn answers(&mut self) {
         for (old, answer) in &self.decisions.table_renames {
             if !self.old_left.contains(old) {
@@ -340,9 +349,9 @@ impl<'a> Matching<'a> {
         }
     }
 
-    /// A rename needs the old table in the database and the new name free there, unless
-    /// an earlier run (MySQL) stopped partway: the old name is gone and its move or rename
-    /// already ran, so the pair lets the plan continue from there.
+    /// A rename needs the old table in the database and the new name free there. Except
+    /// when an earlier run (MySQL) stopped in the middle: the old name is gone and its move
+    /// or rename already ran, so the pair lets the plan go on from there.
     fn can_pair(&self, old: &QualifiedName, new: &QualifiedName) -> bool {
         let in_db = |n: &QualifiedName| self.actual.table(n).is_some();
         if in_db(old) {
@@ -355,9 +364,9 @@ impl<'a> Matching<'a> {
         in_db(new) || in_db(&moved)
     }
 
-    /// Rule 3: shared columns, unique both ways. `back` counts over every leftover old
-    /// table, not just the ones not visited yet. Gives the old tables with no candidate,
-    /// for rule 4.
+    /// Rule 3: shared columns, one candidate on each side. `back` counts over every old
+    /// table left, not only the ones we haven't looked at yet. Returns the old tables with
+    /// no candidate, for rule 4.
     fn shared_columns(&mut self) -> Vec<&'a QualifiedName> {
         let (previous, desired) = (self.previous, self.desired);
         let threshold = self.decisions.inferred_rename_threshold;
@@ -411,10 +420,10 @@ impl<'a> Matching<'a> {
         lost
     }
 
-    /// Rule 4: a table that lost its struct, still in the database, and a new entity
-    /// table not there yet sharing a column besides the key: a struct moved and its table
-    /// renamed, or two unrelated changes? The user says. Otherwise it's just no longer
-    /// managed.
+    /// Rule 4: a table that lost its struct and is still in the database, and a new entity
+    /// table that isn't there yet and shares a column besides the key with it. Did a struct
+    /// move and its table get renamed, or are these two unrelated changes? The user says.
+    /// Otherwise the old table is just not managed anymore.
     fn lost_structs(&mut self, lost: Vec<&'a QualifiedName>) {
         let (previous, desired, actual) = (self.previous, self.desired, self.actual);
         let fresh: Vec<&QualifiedName> = (self.new_left.iter())
@@ -497,11 +506,11 @@ fn columns(
                     added.remove(pos);
                     false
                 } else {
-                    // taken or not there: back to the heuristics
+                    // Taken or not there, so the next rules decide
                     true
                 }
             }
-            Some(None) => false, // drop and add
+            Some(None) => false, // not a rename: drop one and add the other
             None => true,
         }
     });
@@ -655,7 +664,7 @@ mod tests {
 
     #[test]
     fn a_lost_table_and_a_new_one_sharing_a_column_is_asked() {
-        // b shares x, 1 of a's 3 columns: below half, so rule 3 doesn't take it
+        // `b` shares `x`, 1 of the 3 columns of `a`. That's below half, so rule 3 doesn't take it
         let prev = m(vec![t("A", "a", &[("x", Int), ("y", Int), ("w", Int)])]);
         let want = m(vec![
             t("B", "b", &[("x", Int), ("z", Date)]),
@@ -682,7 +691,7 @@ mod tests {
         let (r, c) = res(&prev, &want, &d);
         assert_eq!(r.tables, [(q("a"), q("b"))]);
         assert!(r.unmanaged.is_empty());
-        // the columns of the pair are asked as usual
+        // The columns of the pair are asked like always
         assert!(matches!(c[..], [Conflict::AmbiguousColumnRename { .. }]));
 
         let mut d = none();
@@ -691,7 +700,7 @@ mod tests {
         assert!(r.tables.is_empty() && c.is_empty());
         assert_eq!(r.unmanaged, [q("a")]);
 
-        // stale: the answered table is gone, so the new one is asked again
+        // An old answer: the table it names is gone, so we ask about the new one again
         let mut d = none();
         d.table_renames.insert(q("a"), Some(q("gone")));
         let (r, c) = res(&prev, &want, &d);
@@ -778,7 +787,7 @@ mod tests {
 
     #[test]
     fn a_new_table_another_rule_took_is_not_a_guard_candidate() {
-        // a → b by its struct, c lost its struct: nothing new is left, so no question
+        // `a` → `b` by its struct, and `c` lost its struct. No new table is left, so no question
         let prev = m(vec![
             t("A", "a", &[("id", Int)]),
             t("C", "c", &[("x", Int), ("y", Int)]),
@@ -825,7 +834,7 @@ mod tests {
         )]);
         let (r, c) = res(previous.model(), &want, &guessing());
         assert!(r.tables.is_empty() && r.unmanaged.is_empty() && c.is_empty());
-        // the same table in a snapshot (entity known) is a rename
+        // The same table in a snapshot (where the entity is known) is a rename
         let snapshot = m(vec![t("Note", "notes", &[("id", Int), ("body", Date)])]);
         let (r, _) = res(&snapshot, &want, &guessing());
         assert_eq!(r.tables, [(q("notes"), q("comment"))]);
@@ -864,14 +873,14 @@ mod tests {
         assert!(r.tables.is_empty());
         assert_eq!(r.unmanaged, [q("a")]);
 
-        // target not in the model: the heuristics decide (they find b, and ask)
+        // The target isn't in the model, so the next rules decide (they find `b`, and ask)
         let mut d = none();
         d.table_renames.insert(q("a"), Some(q("gone")));
         let (r, c) = res(&prev, &want, &d);
         assert!(r.tables.is_empty() && r.unmanaged.is_empty());
         assert_eq!(c, [asked("a", &["b"])]);
 
-        // a deny for a name that still exists in the model is ignored
+        // A "not a rename" for a name that still exists in the model is ignored
         let same = m(vec![t("A", "a", &[("x", Int)])]);
         let mut d = none();
         d.table_renames.insert(q("a"), None);
@@ -891,14 +900,14 @@ mod tests {
 
     #[test]
     fn a_keyless_table_counts_every_column_but_id() {
-        // no key and no `id`: every column counts, 2 of 3 is enough at 50
+        // No key and no `id`, so every column counts, and 2 of 3 is enough at 50
         let prev = m(vec![t("A", "a", &[("x", Int), ("y", Int), ("z", Int)])]);
         let want = m(vec![t("B", "b", &[("x", Int), ("y", Int), ("w", Int)])]);
         let (r, c) = res(&prev, &want, &guessing());
         assert!(c.is_empty(), "{c:?}");
         assert_eq!(r.tables, [(q("a"), q("b"))]);
         assert_eq!((r.inferred[0].shared, r.inferred[0].counted), (2, 3));
-        // `id` is the key of a keyless table: 1 of 3 isn't enough
+        // `id` is the key of a table without primary key, so 1 of 3 isn't enough
         let prev = m(vec![t(
             "A",
             "a",
@@ -943,7 +952,7 @@ mod tests {
 
     #[test]
     fn player_to_invoice_is_never_a_candidate() {
-        // only the key in common: not a rename, not asked
+        // Only the key in common: not a rename, and not asked
         let prev = m(vec![t(
             "app::Player",
             "player",
@@ -967,7 +976,7 @@ mod tests {
 
     #[test]
     fn the_share_needed_is_rounded_up() {
-        // 3 counted columns: 33 → 1, 34 → 2, 50 → 2, 66 → 2, 67 → 3, 100 → 3; 1 → 1
+        // 3 counted columns: 33 → 1, 34 → 2, 50 → 2, 66 → 2, 67 → 3, 100 → 3, and 1 → 1
         let old = keyed("A", "a", &["x", "y", "z"]);
         for (threshold, want) in [
             (1, 1),
@@ -980,12 +989,12 @@ mod tests {
         ] {
             assert_eq!(needed(&old, threshold), Some(want), "{threshold}");
         }
-        // one counted column: always 1
+        // One counted column: always 1
         let one = keyed("A", "a", &["x"]);
         assert_eq!((needed(&one, 1), needed(&one, 100)), (Some(1), Some(1)));
         assert_eq!(needed(&keyed("A", "a", &[]), 50), None);
 
-        // just below and above each boundary, through `resolve`
+        // Just below and above each boundary, through `resolve`
         let prev = m(vec![old]);
         let shares = |n: usize| m(vec![keyed("B", "b", &["x", "y", "z", "w"][..n])]);
         let at = |threshold: u8| Decisions {
@@ -1018,7 +1027,7 @@ mod tests {
         let (r, c) = res(&prev, &want, &guessing());
         assert!(r.tables.is_empty() && r.inferred.is_empty());
         assert_eq!(c, [asked("a", &["b", "c"])]);
-        // two old tables fit one new one
+        // Two old tables fit one new one
         let prev = m(vec![
             t("A", "a", &[("x", Int), ("y", Int)]),
             t("B", "b", &[("x", Int), ("y", Int)]),
@@ -1043,7 +1052,7 @@ mod tests {
 
     #[test]
     fn a_guess_onto_a_table_already_in_the_database_is_not_asked() {
-        // two programs on one database: the other one's table is there already
+        // Two programs on one database: the other program's table is already there
         let prev = m(vec![t("B", "invoice", &[("id", Int), ("name", Int)])]);
         let want = m(vec![t("A", "player", &[("id", Int), ("name", Int)])]);
         let actual = m(vec![
@@ -1073,7 +1082,7 @@ mod tests {
 
     #[test]
     fn a_guess_stopped_partway_is_asked_again() {
-        // after the move (s1.a → s2.a), or after the rename itself (a → b)
+        // After the move (s1.a → s2.a), or after the rename itself (a → b)
         for (prev, want, actual, new) in [("s1.a", "s2.b", "s2.a", "s2.b"), ("a", "b", "b", "b")] {
             let x = |entity: &str, name: &str| {
                 let mut b = match name.split_once('.') {
@@ -1214,7 +1223,8 @@ mod tests {
 
     #[test]
     fn structs_that_swap_table_names_are_two_renames() {
-        // `a` keeps `A`'s rows even though a table called `a` is still wanted
+        // The struct decides, so the rows of `a` stay with `A`, even though another struct
+        // wants a table called `a`
         let (r, c) = res(
             &m(vec![
                 t("app::A", "a", &[("id", Int)]),
@@ -1232,7 +1242,7 @@ mod tests {
 
     #[test]
     fn the_struct_path_is_the_identity() {
-        // two `Account`s in different modules, both renaming their table
+        // Two `Account`s in different modules, both renaming their table
         let (r, c) = res(
             &m(vec![
                 t("app::billing::Account", "billing_account", &[("id", Int)]),
@@ -1264,8 +1274,8 @@ mod tests {
 
     #[test]
     fn a_new_struct_on_a_name_a_known_struct_gives_up_is_asked() {
-        // `Player` moves to `new_player` and a new `Gamer` takes `player`, or `Player`
-        // was renamed to `Gamer` and a new `Player` came: the model can't tell
+        // Either `Player` moved to `new_player` and a new `Gamer` takes `player`, or
+        // `Player` was renamed to `Gamer` and a new `Player` came. The model can't tell
         let prev = m(vec![t("app::Player", "player", &[("id", Int)])]);
         let want = m(vec![
             t("app::Gamer", "player", &[("id", Int)]),
@@ -1281,7 +1291,7 @@ mod tests {
             }]
         );
 
-        // the answers: the table follows the struct, or keeps its name
+        // The answers: the table follows the struct, or keeps its name
         let mut d = none();
         d.table_renames.insert(q("player"), Some(q("new_player")));
         let (r, c) = res(&prev, &want, &d);
@@ -1295,7 +1305,7 @@ mod tests {
 
     #[test]
     fn a_moved_struct_whose_name_a_new_struct_takes_is_asked() {
-        // `Player` moves module and renames its table; a new `Other` takes `player`
+        // `Player` moves to another module and renames its table, and a new `Other` takes `player`
         let prev = m(vec![t("app::old::Player", "player", &[("id", Int)])]);
         let want = m(vec![
             t("app::new::Player", "players", &[("id", Int)]),
@@ -1354,7 +1364,7 @@ mod tests {
 
     #[test]
     fn a_bare_name_matches_one_path_only() {
-        // A bare name (old `canyon_memory` row, or a snapshot from before paths)
+        // A name without path (an old `canyon_memory` row, or a snapshot from before paths)
         let one = res(
             &m(vec![t("Player", "player", &[("id", Int)])]),
             &m(vec![t("app::Player", "players", &[("id", Int)])]),
@@ -1362,7 +1372,7 @@ mod tests {
         );
         assert_eq!(one.0.tables, [(q("player"), q("players"))]);
 
-        // Two `Account` paths: the struct decides nothing, the table name does
+        // Two `Account` paths: the struct decides nothing, the table name decides
         let (r, c) = res(
             &m(vec![t("Account", "account", &[("id", Int)])]),
             &m(vec![
@@ -1376,7 +1386,7 @@ mod tests {
 
     #[test]
     fn a_struct_moved_to_another_module_keeps_its_table() {
-        // New path, same table name: rule 2 pairs them, no rename
+        // A new path with the same table name: rule 2 pairs them, no rename
         let (r, c) = res(
             &m(vec![t("app::old::Player", "player", &[("id", Int)])]),
             &m(vec![t("app::new::Player", "player", &[("id", Int)])]),

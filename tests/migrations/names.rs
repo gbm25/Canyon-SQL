@@ -1,6 +1,8 @@
-//! Names that differ only in case (`player` / `Player`): each server's rule as Canyon
-//! reads it, and what a plan does with such names under it. Every test checks the
-//! behaviour for the rule the server has, so the same test passes on every mode.
+//! Names that only differ in case, like `player` and `Player`.
+//!
+//! Each server has its own rule: some ignore case, some don't. Every test reads the
+//! rule of the server it runs on and checks what Canyon does with it, so the same test
+//! passes on every mode.
 
 use crate::support::migrations::*;
 use crate::support::test_db::TestDb;
@@ -13,7 +15,7 @@ use canyon_sql::connection::DbConnection;
 use canyon_sql::core::SqlType;
 use canyon_sql::migrations::run_models_with;
 
-/// The rule as the server answers it, asked without Canyon.
+/// The server's rule, asked with plain SQL so we don't trust Canyon's own reading.
 async fn server_rule(db: &TestDb) -> CanyonResult<NameRules> {
     Ok(match db.backend() {
         Backend::Pg => NameRules::default(),
@@ -39,7 +41,7 @@ fn all_allowed() -> MigrationsConfig {
     all
 }
 
-/// `name` of entity `Player`: `id` key, then `columns` (text).
+/// Table `name` of entity `Player`, with an `id` key and a text column for each of `columns`.
 fn player(name: &str, columns: &[&str]) -> TableDef {
     table(None, "Player", name, columns)
 }
@@ -71,8 +73,8 @@ async fn ops(db: &TestDb, desired: &[TableDef]) -> CanyonResult<Vec<String>> {
     Ok(outcome.unwrap_or_else(|c| panic!("conflicts: {c:?}")))
 }
 
-/// Runs `start` (if any), checks the plan for `target` is `want`, runs it, and checks
-/// the database then reads back as `target`.
+/// Applies `start` if there is one, then checks that the plan to get to `target` is
+/// `want`. We run that plan and check that a second plan has nothing left to do.
 async fn plans(
     db: &TestDb,
     start: &[TableDef],
@@ -211,15 +213,15 @@ db_test!(names_a_case_only_rename_of_a_referenced_key, async |db| {
     .await
 });
 
-// A schema the database has in another case. On MySQL a schema is a database outside
-// the test's, made here in lower case: the entity writes it in capitals only where the
-// server takes both as one (a capital name would outlive the test elsewhere)
+// The database has the schema in lower case, the entity writes it in capitals.
+// On MySQL a schema is a separate database, so we only use capitals where the server
+// ignores case. Otherwise the test can't drop it at the end.
 db_test!(names_a_schema_in_another_case, async |db| {
     let rules = server_rule(db).await?;
     let stats = db.schema("stats");
     let make = match db.backend() {
         Backend::Mysql => format!("CREATE DATABASE `{stats}`"),
-        // Alone in its batch on SQL Server
+        // SQL Server wants CREATE SCHEMA alone in its batch, so we wrap it in EXEC
         Backend::Mssql => format!("EXEC('CREATE SCHEMA {stats}')"),
         Backend::Pg => format!("CREATE SCHEMA {stats}"),
     };
@@ -239,8 +241,8 @@ db_test!(names_a_schema_in_another_case, async |db| {
     plans(db, &[], &target, &want).await
 });
 
-// An entity that names the default schema (`schema = "dbo"`) is the table the database
-// has without it
+// An entity with `schema = "dbo"` (the default schema) is the same table as one with
+// no schema
 db_test!(names_an_explicit_default_schema, async |db| {
     let default = read(db, &[]).await.default_schema;
     let target = [table(Some(&default), "Player", "Player", &["name"])];
@@ -252,9 +254,9 @@ db_test!(names_an_explicit_default_schema, async |db| {
     plans(db, &[player("player", &["name"])], &target, want).await
 });
 
-/// A schema with capitals, on the backends where a schema lives in the test database
-/// (on MySQL it's a database of its own, named like the table names, which the tests
-/// above cover).
+/// A schema name with capitals. Only on PostgreSQL and SQL Server, where the schema is
+/// inside the test database. On MySQL a schema is a database of its own, and the tests
+/// above already cover it.
 #[cfg(any(feature = "postgres", feature = "mssql"))]
 async fn names_an_upper_case_schema(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "names_an_upper_case_schema", async |db| {
@@ -275,7 +277,7 @@ mod names_an_upper_case_schema {
     crate::support::on_backend!(@test mssql, super::names_an_upper_case_schema);
 }
 
-// ---- SQL Server in both modes: the server's collation (ignores case) above, an exact one here
+// ---- SQL Server with an exact collation. The tests above use the server's default, which ignores case
 
 #[cfg(feature = "mssql")]
 const EXACT: &str = "Latin1_General_CS_AS";

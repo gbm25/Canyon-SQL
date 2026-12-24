@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// A model that can't be built: bad names or a table declared twice.
+/// A model we can't build: a bad name, or a table or column declared twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ModelError {
@@ -10,12 +10,12 @@ pub enum ModelError {
         column: String,
     },
     DuplicateTable(String),
-    /// Several entities map to one table (their `PATH`s, sorted).
+    /// Several entities map to the same table (their `PATH`s, sorted).
     DuplicateEntityTable {
         table: String,
         entities: Vec<String>,
     },
-    /// Two entities with one `EntitySchema::PATH` and different tables.
+    /// Two entities with the same `EntitySchema::PATH` and different tables.
     DuplicateEntityPath {
         path: String,
         tables: Vec<String>,

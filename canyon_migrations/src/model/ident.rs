@@ -2,20 +2,20 @@ use super::ModelError;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// PostgreSQL's limit, the smallest of the supported backends.
+/// PostgreSQL's limit for a name, the smallest of the supported backends.
 pub(crate) const MAX_IDENT_LEN: usize = 63;
 
 /// A table, column, schema or constraint name.
 ///
-/// Deserializing validates like [`Ident::new`], so a name made by
-/// [`Ident::from_catalog`] serializes but doesn't read back: only desired models go
-/// into a snapshot.
+/// Deserializing checks the name like [`Ident::new`]. So a name made by
+/// [`Ident::from_catalog`] can be serialized but doesn't read back, and only desired
+/// models go into a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Ident(Box<str>);
 
 impl Ident {
-    /// A name Canyon will create: checked so it works the same on every backend.
+    /// A name Canyon will create. We check it, so it works the same on every backend.
     pub fn new(value: &str) -> Result<Self, ModelError> {
         let mut chars = value.chars();
         let valid_start = chars
@@ -29,7 +29,7 @@ impl Ident {
         }
     }
 
-    /// A name read from a database catalog. Never checked: it is only ever quoted.
+    /// A name read from a database catalog. Never checked, because we only ever use it quoted.
     pub fn from_catalog(value: &str) -> Self {
         Self(value.into())
     }
@@ -73,7 +73,8 @@ impl QualifiedName {
         })
     }
 
-    /// `"table"` or `"schema.table"`, as written in `foreign_key(table = …)`.
+    /// `"table"` or `"schema.table"`, like `EntitySchema::TABLE` writes the target of a
+    /// foreign key.
     pub fn parse(dotted: &str) -> Result<Self, ModelError> {
         match dotted.split('.').collect::<Vec<_>>().as_slice() {
             [name] => Self::new(None, name),
@@ -155,12 +156,12 @@ mod tests {
 
     #[test]
     fn deserializing_goes_through_validation() {
-        // The snapshot JSON can't smuggle a bad name in
+        // The snapshot JSON can't sneak a bad name in
         assert!(serde_json::from_str::<Ident>("\"a-b\"").is_err());
         let ok = Ident::new("ok").unwrap();
         let json = serde_json::to_string(&ok).unwrap();
         assert_eq!(serde_json::from_str::<Ident>(&json).unwrap(), ok);
-        // Catalog names don't come back: only desired models go into a snapshot
+        // Catalog names don't read back, because only desired models go into a snapshot
         let catalog = serde_json::to_string(&Ident::from_catalog("My Table")).unwrap();
         assert!(serde_json::from_str::<Ident>(&catalog).is_err());
     }

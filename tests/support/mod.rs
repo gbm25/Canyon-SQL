@@ -1,15 +1,16 @@
 //! Helpers shared by the integration tests.
 //!
-//! How a DB test is registered (the test is `<name>::<backend>`, so `cargo test <name>`
-//! runs it everywhere and `cargo test ::mysql` runs MySQL's):
-//! - `db_test!(name, async |db| { … })`: on every backend, in its own database.
-//! - `db_test_on!(name, mysql, async |db| { … })`: on one backend, in its own database.
-//! - `per_backend!(name)` / `on_backend!(name, mysql)`: `async fn name(datasource: &str)`
-//!   on every backend / on one, for a test that sets up its databases itself (two
-//!   databases, `with_fixed_schema`, a connection of its own, a tag it checks).
+//! How to register a DB test. Each test is called `<name>::<backend>`, so
+//! `cargo test <name>` runs it on every backend and `cargo test ::mysql` runs only the
+//! MySQL ones.
+//! - `db_test!(name, async |db| { … })`: runs on every backend, in its own database.
+//! - `db_test_on!(name, mysql, async |db| { … })`: runs on one backend, in its own database.
+//! - `per_backend!(name)` and `on_backend!(name, mysql)`: run `async fn name(datasource: &str)`
+//!   on every backend or on one. Use them when the test sets up its databases itself,
+//!   for example two databases, `with_fixed_schema`, its own connection or a tag it checks.
 
-/// One test per enabled backend, `<name>::<backend>`, each calling
-/// `name(datasource)`, an `async fn(&str) -> CanyonResult<()>` next to the macro.
+/// One test per enabled backend, called `<name>::<backend>`. Each one calls
+/// `name(datasource)`, an `async fn(&str) -> CanyonResult<()>` written next to the macro.
 macro_rules! per_backend {
     ($name:ident) => {
         mod $name {
@@ -19,12 +20,12 @@ macro_rules! per_backend {
         }
     };
 }
-// So modules declared before `support` reach it as `crate::support::per_backend!`
+// With this, modules declared before `support` can call it as `crate::support::per_backend!`
 #[allow(unused_imports)]
 pub(crate) use per_backend;
 
-/// One test on one backend (`postgres`, `mssql` or `mysql`), `<name>::<backend>`,
-/// calling `name(datasource)`. Gate `name` with the backend's feature.
+/// One test on one backend (`postgres`, `mssql` or `mysql`), called `<name>::<backend>`.
+/// It calls `name(datasource)`. Put the backend's `#[cfg(feature = ...)]` on `name`.
 macro_rules! on_backend {
     ($name:ident, $backend:ident) => {
         mod $name {
@@ -56,8 +57,8 @@ macro_rules! on_backend {
 #[allow(unused_imports)]
 pub(crate) use on_backend;
 
-/// A test per backend: `$body(&TestDb)` in its own database (`TestDb::with`), named
-/// `$name` (the test database's tag too).
+/// One test per backend. Each runs `$body(&TestDb)` in its own database (`TestDb::with`).
+/// `$name` is the test's name and also the tag of its test database.
 macro_rules! db_test {
     ($name:ident, $body:expr) => {
         async fn $name(datasource: &str) -> canyon_sql::CanyonResult<()> {
@@ -69,8 +70,8 @@ macro_rules! db_test {
 #[allow(unused_imports)]
 pub(crate) use db_test;
 
-/// One test on one backend (`postgres`, `mssql` or `mysql`): `$body(&TestDb)` in its
-/// own database, named `$name` (the test database's tag too).
+/// One test on one backend (`postgres`, `mssql` or `mysql`). It runs `$body(&TestDb)` in
+/// its own database. `$name` is the test's name and also the tag of its test database.
 #[allow(unused_macros)]
 macro_rules! db_test_on {
     ($name:ident, postgres, $body:expr) => {
@@ -95,10 +96,10 @@ macro_rules! db_test_on {
 #[allow(unused_imports)]
 pub(crate) use db_test_on;
 
-/// The backend, for what differs between them: match on it (or compare) when only a
-/// value differs, with no `cfg` on the arms. What needs the backend's dialect type goes
-/// through `canyon_migrations::with_dialect!`.
-// Every variant is named in the matches, one is made per enabled feature
+/// The backend of a test. Match on it when only a value changes between backends, so
+/// the arms need no `cfg`. When you need the backend's dialect type, use
+/// `canyon_migrations::with_dialect!` instead.
+// We only build the variants of the enabled features, but the matches name all of them
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
@@ -120,7 +121,7 @@ impl Backend {
         }
     }
 
-    /// The `k`-th bind placeholder (from 1) in a statement.
+    /// The placeholder of the `k`-th bound value in a statement, counting from 1.
     #[allow(dead_code)]
     pub fn placeholder(self, k: usize) -> String {
         match self {
@@ -130,7 +131,7 @@ impl Backend {
         }
     }
 
-    /// The backend of `datasource`, one of `tests/canyon.toml`'s.
+    /// The backend of `datasource`, one of the datasources in `tests/canyon.toml`.
     #[allow(dead_code)]
     pub fn of_datasource(datasource: &str) -> canyon_sql::CanyonResult<Self> {
         let conn = canyon_sql::core::Canyon::instance()?.get_connection(datasource)?;

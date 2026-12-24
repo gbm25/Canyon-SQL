@@ -1,4 +1,4 @@
-//! An app with `#[canyon_sql::main]` and no entities: startup must stop with
+//! An app with `#[canyon_sql::main]` and no entities. The startup must stop with
 //! `NoEntities` when a datasource migrates at startup.
 
 #[canyon_sql::main]

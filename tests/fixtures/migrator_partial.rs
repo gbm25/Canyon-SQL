@@ -1,6 +1,6 @@
-//! Names only `entity_lib::PARTIAL` (one of the lib's three entities) and prints
-//! `registered <path>` for every entity the registry sees: which of the lib's entities
-//! the linker keeps. No database.
+//! Only names `entity_lib::PARTIAL` (one of the lib's three entities) and prints
+//! `registered <path>` for every entity the registry sees, so we can tell which of the
+//! lib's entities the linker keeps. No database needed.
 
 fn main() {
     let lists = [entity_lib::PARTIAL];

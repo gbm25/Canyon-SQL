@@ -1,4 +1,4 @@
-//! Native SQL for each backend: types both ways and DDL for every [`crate::op::Op`].
+//! The SQL of each backend: types in both directions, and the DDL for every [`crate::op::Op`].
 
 mod naming;
 mod writer;
@@ -37,7 +37,7 @@ pub trait DdlDialect: SqlDialect + Sized {
     /// The backend's name, for messages.
     const NAME: &'static str;
 
-    /// DDL can run inside the plan's transaction (MySQL commits it implicitly).
+    /// DDL can run inside the plan's transaction (MySQL commits it on its own).
     const TRANSACTIONAL_DDL: bool;
 
     /// Moving a table to another schema drops the grants on it (SQL Server `TRANSFER`).
@@ -47,11 +47,11 @@ pub trait DdlDialect: SqlDialect + Sized {
     const RENAME_DROPS_GRANTS: bool = false;
 
     /// The grants a rename or a move drops stay on the old name, and any table with that
-    /// name gets them, also one renamed to it in the same run (MySQL).
+    /// name gets them, also a table renamed to it in the same run (MySQL).
     const GRANTS_STAY_ON_OLD_NAME: bool = false;
 
     /// Rebuilding a table drops the grants on it (SQL Server `RebuildTable`: `DROP TABLE`,
-    /// then `sp_rename` of the new one).
+    /// then `sp_rename` of the new table).
     const REBUILD_DROPS_GRANTS: bool = false;
 
     /// A text column in a key needs a `length`.
@@ -63,21 +63,21 @@ pub trait DdlDialect: SqlDialect + Sized {
     /// The longest `length` of a text column.
     const MAX_LENGTH: u32;
 
-    /// The most fractional-second digits of a time or timestamp.
+    /// The most digits for the fractions of a second of a time or timestamp.
     const MAX_PRECISION: u8;
 
-    /// The biggest row `CREATE TABLE` takes, as `mysql_row_bytes` counts it (MySQL).
+    /// The biggest row `CREATE TABLE` accepts, as `mysql_row_bytes` counts it (MySQL).
     const MAX_ROW_BYTES: Option<u64> = None;
 
     /// The biggest index entry of a primary key, as [`DdlDialect::key_bytes`] counts it.
-    /// MySQL refuses a bigger key; SQL Server makes it (a clustered index) with a
+    /// MySQL refuses a bigger key. SQL Server creates it (a clustered index) with a
     /// warning, then refuses every row that doesn't fit.
     const MAX_PRIMARY_KEY_BYTES: Option<u64> = None;
 
     /// The same for a UNIQUE constraint (a nonclustered index on SQL Server).
     const MAX_UNIQUE_KEY_BYTES: Option<u64> = None;
 
-    /// The same for the index a foreign key gets on its own columns (MySQL makes one).
+    /// The same for the index a foreign key gets on its own columns (MySQL creates one).
     const MAX_FOREIGN_KEY_BYTES: Option<u64> = None;
 
     /// The bytes a column of type `ty` takes in an index entry, at its longest.
@@ -85,73 +85,73 @@ pub trait DdlDialect: SqlDialect + Sized {
         0
     }
 
-    /// `ALTER COLUMN` is refused on a primary key column (SQL Server): the key is dropped
-    /// and added back around a type change. A UNIQUE constraint blocks nullability
-    /// changes too: dropped and added back around both.
+    /// `ALTER COLUMN` is refused on a primary key column (SQL Server), so the key is
+    /// dropped and added back around a type change. A UNIQUE constraint also blocks
+    /// nullability changes, so it's dropped and added back around both.
     const KEY_COLUMNS_BLOCK_TYPE_CHANGE: bool = false;
 
-    /// NULLs never repeat in a UNIQUE column: any number of rows may hold one
-    /// (PostgreSQL, MySQL). SQL Server takes one NULL only.
+    /// NULLs never count as repeated in a UNIQUE column, so any number of rows can have
+    /// one (PostgreSQL, MySQL). SQL Server only allows one NULL.
     const UNIQUE_NULLS_DISTINCT: bool = true;
 
-    /// A UNIQUE index may be the index a foreign key on the same columns needs, and
-    /// can't be dropped while the key exists (MySQL): those keys are dropped and added
-    /// back around the drop.
+    /// A UNIQUE index may be the index a foreign key on the same columns needs, and then it
+    /// can't be dropped while the key exists (MySQL). Those keys are dropped and added back
+    /// around the drop.
     const UNIQUE_MAY_BACK_FOREIGN_KEYS: bool = false;
 
-    /// A foreign key may point at the left part of an index, not only at a whole key
-    /// (MySQL): dropping a UNIQUE takes those keys along too.
+    /// A foreign key may point to the left part of an index, not only to a whole key
+    /// (MySQL). Dropping a UNIQUE also takes those keys with it.
     const FK_MAY_REFERENCE_INDEX_PREFIX: bool = false;
 
-    /// Changing a column's type or nullability restates the whole column (SQL Server
-    /// `ALTER COLUMN`, MySQL `MODIFY`), which a generated column doesn't survive.
+    /// Changing a column's type or nullability writes the whole column again (SQL Server
+    /// `ALTER COLUMN`, MySQL `MODIFY`), and a generated column doesn't survive that.
     const REWRITES_COLUMN: bool = false;
 
-    /// Restating a column writes its default again, and the new type must hold a literal
-    /// one (MySQL `MODIFY`, 1067 otherwise); a default the catalog hides is lost.
+    /// Writing a column again also writes its default again, and the new type must hold a
+    /// literal default (MySQL `MODIFY`, 1067 otherwise). A default the catalog hides is lost.
     const RESTATES_DEFAULT: bool = false;
 
-    /// `DROP FOREIGN KEY` leaves the index the key had, under its name (MySQL): that name
-    /// stays taken on the table.
+    /// `DROP FOREIGN KEY` leaves the index the key had, with its name (MySQL), so that
+    /// name stays taken on the table.
     const FOREIGN_KEY_LEAVES_INDEX: bool = false;
 
-    /// Every `ADD FOREIGN KEY` copies the table (MySQL with `foreign_key_checks` on):
-    /// a key dropped and added back costs a copy of its table, and a failed add leaves it
-    /// dropped (no transaction).
+    /// Every `ADD FOREIGN KEY` copies the table (MySQL with `foreign_key_checks` on). So
+    /// dropping and adding back keys costs a copy of their table, and a failed add leaves
+    /// the key dropped (no transaction).
     const ADDING_FOREIGN_KEY_COPIES: bool = false;
 
-    /// A column an FK uses, on either side, can't gain or lose its identity while the FK
-    /// exists (MySQL): the FKs are dropped and added back around it.
+    /// A column a foreign key uses, on either side, can't get or lose its identity while
+    /// the key exists (MySQL), so the keys are dropped and added back around it.
     const FK_COLUMNS_BLOCK_IDENTITY_CHANGE: bool = false;
 
     /// The type of a column a generated column uses can't change (PostgreSQL, SQL Server).
     const GENERATED_BLOCKS_BASE_TYPE_CHANGE: bool = false;
 
     /// A foreign key's name only has to be free among the constraints of its table
-    /// (PostgreSQL); elsewhere among the schema's (SQL Server) or the database's (MySQL).
+    /// (PostgreSQL). On the others, among the schema's (SQL Server) or the database's (MySQL).
     const FK_NAMES_PER_TABLE: bool = false;
 
-    /// Turning on the identity of a column renumbers the rows holding 0 (MySQL `MODIFY
-    /// … AUTO_INCREMENT`, unless `sql_mode` has `NO_AUTO_VALUE_ON_ZERO`): the plan
-    /// checks for them first.
+    /// Turning on the identity of a column gives the rows with 0 a new number (MySQL
+    /// `MODIFY … AUTO_INCREMENT`, unless `sql_mode` has `NO_AUTO_VALUE_ON_ZERO`), so the
+    /// plan checks for them first.
     const IDENTITY_RENUMBERS_ZERO: bool = false;
 
-    /// A foreign key can't be renamed (MySQL): one Canyon named after its table and
-    /// columns, whose name a table or column rename changes, is dropped before the
-    /// renames and added back after them under the new name.
+    /// A foreign key can't be renamed (MySQL). When a table rename changes the name of a
+    /// key Canyon named after the table, the key is dropped before the renames and added
+    /// back after them with the new name. On a column rename the key keeps its old name.
     const RENAMES_RECREATE_FOREIGN_KEYS: bool = false;
 
-    /// Catalog type names (`NativeType::name`) that `to_logical` leaves as `Other` but a
-    /// `Param::Text` binds to, so a fill value can still be given for them.
+    /// Catalog type names (`NativeType::name`) that `to_logical` leaves as `Other` but that
+    /// a `Param::Text` can be bound to, so a fill value can still be given for them.
     const TEXT_PARAM_TYPES: &'static [&'static str] = &[];
 
     /// The column type Canyon creates for `ty`.
     fn type_sql(ty: SqlType) -> Result<TypeSql, LowerError>;
 
-    /// A catalog type back to Canyon's types; `Other` when there is no mapping.
+    /// Maps a catalog type back to Canyon's types. `Other` when there's no mapping.
     fn to_logical(native: &NativeType) -> Logical;
 
-    /// Ops this backend can only do by rebuilding the table.
+    /// `true` for ops this backend can only do by rebuilding the table.
     fn needs_rebuild(_op: &Op) -> bool {
         false
     }
@@ -170,15 +170,16 @@ pub trait DdlDialect: SqlDialect + Sized {
     /// The statements for `op`, in order.
     fn lower(op: &Op, ctx: &Ctx<'_>) -> Result<Vec<Statement>, LowerError>;
 
-    /// Run on the migration's session before prechecks that read a row estimate, so it
-    /// is today's (MySQL caches `TABLE_ROWS` for a day by default). Session-wide.
+    /// Runs on the migration's session before prechecks that read a row estimate, so the
+    /// estimate is fresh (MySQL keeps `TABLE_ROWS` for a day by default). It changes the
+    /// whole session.
     fn fresh_estimates() -> Option<&'static str> {
         None
     }
 
-    /// The foreign keys `keys` added to `table` as one statement. Called only where
-    /// `ADDING_FOREIGN_KEY_COPIES` is set (`render_ops`): a dialect that sets it
-    /// overrides this. The default lowers each add on its own.
+    /// Adds the foreign keys `keys` to `table` in one statement. Only called where
+    /// `ADDING_FOREIGN_KEY_COPIES` is set (`render_ops`), so a dialect that sets it
+    /// overrides this. The default writes each add on its own.
     fn add_foreign_keys(
         table: &QualifiedName,
         keys: &[&ForeignKey],
@@ -200,37 +201,37 @@ pub trait DdlDialect: SqlDialect + Sized {
         w.param(Param::BigInt(value));
     }
 
-    /// One row, one `BIGINT` column: 1 when the data the check looks for is there, 0 when
-    /// not; for `RowCount`, the rows up to 2; for `RowEstimate`, the estimated row count.
-    /// For the ones that find names (`NameTaken`, `MaskedColumns`), rows of one text column
-    /// `name`. `default_schema` is the schema of a name that has none.
+    /// One row with one `BIGINT` column: 1 when the data the check looks for is there, 0
+    /// when not. For `RowCount` the rows up to 2, and for `RowEstimate` the estimated row
+    /// count. For the checks that find names (`NameTaken`, `MaskedColumns`), rows of one
+    /// text column `name`. `default_schema` is the schema of a name that has none.
     fn precheck(p: &Precheck, default_schema: &str) -> Statement {
         let mut w = DdlWriter::new();
         Self::precheck_sql(&mut w, p, default_schema);
         w.finish_with(true)
     }
 
-    /// Writes [`precheck`](Self::precheck)'s query into `w`, numbering its parameters
-    /// after the ones `w` has: the runner puts several in one statement.
+    /// Writes the query of [`precheck`](Self::precheck) into `w`, numbering its parameters
+    /// after the ones `w` already has, because the runner puts several in one statement.
     fn precheck_sql(w: &mut DdlWriter<Self>, p: &Precheck, default_schema: &str);
 
-    /// One row, one `BIGINT` column: 1 when the migration lock was taken. Doesn't wait.
-    /// Held by the session that took it, until `unlock` or the end of the session.
+    /// One row with one `BIGINT` column: 1 when the migration lock was taken. It doesn't
+    /// wait. The session that took the lock holds it until `unlock` or until the session ends.
     fn try_lock() -> Statement;
 
-    /// Frees the lock `try_lock` took. Only after a `try_lock` that returned 1.
-    /// What it answers differs per backend (a bool on PostgreSQL, no rows on SQL Server,
-    /// an int or NULL on MySQL): don't decode it, run it with `query_rows` or `execute`.
+    /// Frees the lock `try_lock` took. Only after a `try_lock` that returned 1. Each
+    /// backend answers something else (a bool on PostgreSQL, no rows on SQL Server, an int
+    /// or NULL on MySQL), so don't read the answer, run it with `query_rows` or `execute`.
     fn unlock() -> Statement;
 
-    /// `model` of the newest snapshot, one row; no row when there is none.
+    /// The `model` of the newest snapshot, in one row. No row when there's no snapshot.
     fn latest_snapshot() -> Statement;
 }
 
 /// The table Canyon keeps its schema snapshots in.
 pub(crate) const SNAPSHOT_TABLE: &str = "canyon_schema_snapshot";
 
-/// The inner SELECT of the prechecks that look the same everywhere; `false` for the others.
+/// The inner SELECT of the prechecks that are the same on every backend. `false` for the others.
 pub(crate) fn exists_body<D: DdlDialect>(w: &mut DdlWriter<D>, p: &Precheck) -> bool {
     match p {
         Precheck::NonNull { columns, .. }
@@ -309,7 +310,7 @@ pub(crate) fn exists_body<D: DdlDialect>(w: &mut DdlWriter<D>, p: &Precheck) -> 
                 .idents(columns)
                 .raw(" HAVING COUNT(*) > 1");
         }
-        // A row with a NULL in any column never collides where NULLs are distinct
+        // Where NULLs count as different, a row with a NULL in any column never collides
         Precheck::UniqueDuplicates { table, columns } => {
             w.raw("SELECT 1 FROM ").qualified(table);
             if D::UNIQUE_NULLS_DISTINCT {
@@ -381,7 +382,7 @@ pub(crate) fn exists_body<D: DdlDialect>(w: &mut DdlWriter<D>, p: &Precheck) -> 
             }
             w.raw(")");
         }
-        // they differ per backend: each dialect writes them
+        // These are different on each backend, so each dialect writes them
         Precheck::LongerThan { .. }
         | Precheck::RowCount(_)
         | Precheck::RowEstimate(_)
@@ -396,14 +397,14 @@ pub(crate) fn exists_body<D: DdlDialect>(w: &mut DdlWriter<D>, p: &Precheck) -> 
 
 /// `(<column> IN (<names>) OR <column> LIKE <pattern> ESCAPE '!')`, the names a
 /// `NameTaken` asks about (the `LIKE` part when they're numbered without a hash). `cast`
-/// wraps the column and each name (PostgreSQL's catalogs use the type `name`).
+/// goes around the column and each name (PostgreSQL's catalogs use the type `name`).
 pub(crate) fn names_match<D: DdlDialect>(
     w: &mut DdlWriter<D>,
     column: &'static str,
     names: &KeyNames,
     cast: Option<&'static str>,
 ) {
-    // The column (`None`) or a bound value, cast when asked
+    // The column (`None`) or a bound value, with the cast when asked
     let text = |w: &mut DdlWriter<D>, value: Option<Param>| {
         if cast.is_some() {
             w.raw("CAST(");
@@ -436,7 +437,7 @@ pub(crate) fn names_match<D: DdlDialect>(
     w.raw(")");
 }
 
-/// A fill value compared with a target column, which may be of another integer width.
+/// A fill value to compare with a target column, which may have another integer width.
 fn fill_param<D: DdlDialect>(w: &mut DdlWriter<D>, value: &Param) {
     match value {
         Param::SmallInt(v) => D::bigint_param(w, i64::from(*v)),
@@ -448,19 +449,19 @@ fn fill_param<D: DdlDialect>(w: &mut DdlWriter<D>, value: &Param) {
     }
 }
 
-/// A length bound as the `int` the databases' length functions return.
+/// A length, bound as the `int` the databases' length functions return.
 pub(crate) fn length_param(max_len: u32) -> Param {
     Param::Int(i32::try_from(max_len).unwrap_or(i32::MAX))
 }
 
-/// A request the planner should never make; returned instead of panicking.
+/// A request the planner should never make. We return it instead of panicking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LowerError {
     NotForThisDialect(&'static str),
     MissingActual(String),
     DesiredTypeUnknown(String),
-    /// The column is computed from others; Canyon doesn't rewrite it.
+    /// The column is computed from others, and Canyon doesn't write it again.
     GeneratedColumn(String),
     UnsupportedType(SqlType),
 }
@@ -500,7 +501,7 @@ pub(crate) fn desired_type<D: DdlDialect>(column: &ColumnDef) -> Result<TypeSql,
     D::type_sql(known(column)?)
 }
 
-/// The column's type as the database has it, so a change that restates the column
+/// The column's type as the database has it, so a change that writes the column again
 /// keeps a "compatible" type as it is.
 #[cfg(any(feature = "mssql", feature = "mysql"))]
 pub(crate) fn actual_type<D: DdlDialect>(column: &ColumnDef) -> Result<TypeSql, LowerError> {
@@ -520,12 +521,12 @@ pub(crate) fn actual_column<'a>(
         .ok_or_else(|| LowerError::MissingActual(format!("column {table}.{column}")))
 }
 
-/// `actual` as a statement that changes its type to `new_type` has to write it again:
-/// - the collation only for text (SQL Server refuses `COLLATE` on an `int`);
-/// - a `CURRENT_TIMESTAMP` default and `ON UPDATE` moved to a timestamp's new precision
-///   (MySQL wants one precision in the whole column), `ON UPDATE` dropped on any other
-///   type (MySQL allows it only on timestamps);
-/// - the comment and the rest as they are.
+/// `actual` the way a statement that changes its type to `new_type` must write it again:
+/// - The collation only for text (SQL Server refuses `COLLATE` on an `int`).
+/// - A `CURRENT_TIMESTAMP` default and `ON UPDATE` move to the timestamp's new precision
+///   (MySQL wants one precision in the whole column). `ON UPDATE` is dropped on any other
+///   type (MySQL only allows it on timestamps).
+/// - The comment and the rest as they are.
 pub(crate) fn restated(actual: &ColumnDef, new_type: SqlType) -> ColumnDef {
     let precision = match new_type {
         SqlType::Timestamp { precision } => Some(precision),
@@ -554,7 +555,7 @@ pub(crate) fn restated(actual: &ColumnDef, new_type: SqlType) -> ColumnDef {
     column
 }
 
-/// `CURRENT_TIMESTAMP` or `CURRENT_TIMESTAMP(n)`, as the catalogs report it.
+/// `CURRENT_TIMESTAMP` or `CURRENT_TIMESTAMP(n)`, as the catalogs show it.
 pub(crate) fn is_current_timestamp(sql: &str) -> bool {
     const KEYWORD: &str = "CURRENT_TIMESTAMP";
     let Some(rest) = sql
@@ -571,7 +572,8 @@ pub(crate) fn is_current_timestamp(sql: &str) -> bool {
             .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// `CURRENT_TIMESTAMP` with `precision` fractional digits, written the way MySQL reports it.
+/// `CURRENT_TIMESTAMP` with `precision` digits for the fractions of a second, written the
+/// way MySQL shows it.
 fn current_timestamp(precision: u8) -> CatalogSql {
     CatalogSql::new(match precision {
         0 => "CURRENT_TIMESTAMP".to_owned(),
@@ -579,7 +581,7 @@ fn current_timestamp(precision: u8) -> CatalogSql {
     })
 }
 
-/// Rewriting a generated column would turn it into a plain one (MySQL) or fail (SQL Server).
+/// Writing a generated column again would turn it into a plain one (MySQL) or fail (SQL Server).
 #[cfg(any(feature = "mssql", feature = "mysql"))]
 pub(crate) fn rewritable(column: &ColumnDef) -> Result<(), LowerError> {
     if column.extra.generated {
@@ -606,7 +608,7 @@ pub(crate) fn add_primary_key<D: DdlDialect>(
     w
 }
 
-/// `ALTER TABLE … ADD CONSTRAINT … UNIQUE (…)`, the same on the three.
+/// `ALTER TABLE … ADD CONSTRAINT … UNIQUE (…)`, the same on the three backends.
 pub(crate) fn add_unique<D: DdlDialect>(table: &QualifiedName, key: &UniqueKey) -> DdlWriter<D> {
     let mut w = DdlWriter::new();
     w.raw("ALTER TABLE ")
@@ -619,7 +621,7 @@ pub(crate) fn add_unique<D: DdlDialect>(table: &QualifiedName, key: &UniqueKey) 
     w
 }
 
-/// `, CONSTRAINT … UNIQUE (…)` for each of the table's uniques, inside a `CREATE TABLE`.
+/// `, CONSTRAINT … UNIQUE (…)` for each UNIQUE of the table, inside a `CREATE TABLE`.
 pub(crate) fn inline_uniques<D: DdlDialect>(w: &mut DdlWriter<D>, table: &TableDef) {
     for key in &table.unique_keys {
         w.raw(", CONSTRAINT ")
@@ -630,7 +632,7 @@ pub(crate) fn inline_uniques<D: DdlDialect>(w: &mut DdlWriter<D>, table: &TableD
     }
 }
 
-/// `UPDATE … SET column = value WHERE column IS NULL`, the value bound.
+/// `UPDATE … SET column = value WHERE column IS NULL`, with the value bound.
 pub(crate) fn fill_column<D: DdlDialect>(
     table: &QualifiedName,
     column: &Ident,
@@ -703,7 +705,7 @@ pub(crate) fn renamed_primary_key(
 }
 
 impl crate::model::Backs {
-    /// The keys a new foreign key can be added on, on the dialect `D`.
+    /// The keys a new foreign key can point to, on the dialect `D`.
     pub(crate) fn adding<D: DdlDialect>() -> Self {
         if D::FK_MAY_REFERENCE_INDEX_PREFIX {
             Self::Ordered
@@ -712,8 +714,8 @@ impl crate::model::Backs {
         }
     }
 
-    /// The keys a foreign key the database has may be using, on the dialect `D`: a drop
-    /// of one of them needs the foreign key gone first.
+    /// The keys a foreign key the database has may be using, on the dialect `D`. Dropping
+    /// one of them needs the foreign key gone first.
     pub(crate) fn dropping<D: DdlDialect>() -> Self {
         if D::FK_MAY_REFERENCE_INDEX_PREFIX {
             Self::OrderedPrefix
@@ -723,14 +725,14 @@ impl crate::model::Backs {
     }
 }
 
-/// The keys of `table` a rename gives a new name as the dialect `D` renames them, the
-/// rename being `op` (a `RenameTable` or a `RenameColumn`; anything else renames none).
+/// The keys of `table` that the rename `op` gives a new name, the way the dialect `D`
+/// renames them. `op` is a `RenameTable` or a `RenameColumn`, any other op renames none.
 /// `actual` is the database as it is when the op runs.
 pub(crate) fn followed_by<D: DdlDialect>(actual: &SchemaModel, op: &Op) -> Vec<FollowedKey> {
     followed_with(actual, op, Follow::of::<D>())
 }
 
-/// [`followed_by`] with the dialect's rules spelled out.
+/// [`followed_by`], with the dialect's rules given.
 pub(crate) fn followed_with(actual: &SchemaModel, op: &Op, follow: Follow) -> Vec<FollowedKey> {
     match op {
         Op::RenameTable {
@@ -789,7 +791,7 @@ mod tests {
         );
     }
 
-    /// `#[canyon_entity]` checks the same limits at compile time, from its own copy.
+    /// `#[canyon_entity]` checks the same limits at compile time, with its own copy of them.
     fn limits_agree<D: DdlDialect>(limits: canyon_entities::schema_codegen::BackendLimits) {
         assert_eq!(limits.backends, [D::NAME]);
         assert_eq!(limits.text_key_needs_length, D::TEXT_KEY_NEEDS_LENGTH);
@@ -816,8 +818,8 @@ mod tests {
         );
     }
 
-    /// NULLs never collide in a UNIQUE on PostgreSQL and MySQL, so their rows don't count
-    /// there; SQL Server takes one NULL only, so they count.
+    /// NULLs never collide in a UNIQUE on PostgreSQL and MySQL, so those rows don't count
+    /// there. SQL Server only allows one NULL, so they count.
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn unique_duplicates_skip_nulls_where_they_never_collide() {
@@ -838,7 +840,7 @@ mod tests {
         }
         let sql = MsSql::precheck(&p, "dbo").sql;
         assert!(!sql.contains("IS NOT NULL"), "{sql}");
-        // The primary key's check stays as it was
+        // The check of the primary key stays as it was
         let pk = Precheck::Duplicates {
             table: QualifiedName::parse("t").unwrap(),
             columns: vec![Ident::new("a").unwrap()],

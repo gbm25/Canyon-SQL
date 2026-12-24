@@ -1,7 +1,7 @@
-//! Schema-change scenarios on the three databases: a start schema with rows, a target
-//! model, and what the plan must be (or why it is refused). Every scenario checks the
-//! planned ops, then the database after the run: it reads back as the target (a second
-//! plan is empty) and the data survived.
+//! Schema change scenarios on the three databases: a start schema with rows, a target
+//! model, and the plan we expect, or why it's refused. Every scenario checks the planned
+//! ops, then the database after the run: it must read back as the target (a second plan
+//! is empty) and the data must still be there.
 
 use crate::support::migrations::*;
 use crate::support::test_db::TestDb;
@@ -25,7 +25,7 @@ type Check = for<'a> fn(&'a TestDb, usize) -> Pin<Box<dyn Future<Output = Canyon
 struct Scenario {
     /// Applied first, with `allow_destructive`.
     start: Vec<TableDef>,
-    /// Table, then (column, value).
+    /// The table, then (column, value) for each row.
     rows: Vec<(&'static str, Vec<(&'static str, Param)>)>,
     target: Vec<TableDef>,
     settings: MigrationsConfig,
@@ -34,8 +34,8 @@ struct Scenario {
 }
 
 enum Expect {
-    /// `Op::describe()` of the planned ops, in order (Canyon's own tables left out). The
-    /// check gets the statements the run executed.
+    /// `Op::describe()` of the planned ops, in order, without Canyon's own tables. The
+    /// check in `then` gets the statements the run executed.
     Applies {
         ops: Vec<&'static str>,
         mssql_ops: Option<Vec<&'static str>>,
@@ -68,7 +68,7 @@ impl Scenario {
         self
     }
 
-    /// The user's answer for the table `old`: `Some(new name)`, or `None` ("not a rename").
+    /// The user's answer for the table `old`: `Some(new name)`, or `None` for "not a rename".
     fn answer_table(mut self, old: &str, new: Option<&str>) -> Self {
         let settings = self.settings;
         (self
@@ -102,9 +102,9 @@ fn conflicts(want: &[IsConflict]) -> Expect {
     Expect::Conflicts(want.to_vec())
 }
 
-// ---- model helpers
+// ---- Model helpers
 
-/// A column with its key flags, for `table`.
+/// A column and its key flags, to build a table with `table`.
 #[derive(Clone)]
 struct Col {
     name: &'static str,
@@ -171,7 +171,7 @@ fn t(v: &str) -> Param {
     Param::Text(v.to_owned())
 }
 
-/// `player(id pk, name text(100), age i32?)` and friends.
+/// The `player` table with the given columns.
 fn player(cols: Vec<Col>) -> TableDef {
     table("Player", "player", cols)
 }
@@ -197,7 +197,7 @@ fn tournament_t(league_ty: SqlType, fk: bool) -> TableDef {
     table("Tournament", "tournament", vec![col("id", INT).pk(), l])
 }
 
-// ---- the harness
+// ---- The harness
 
 fn placeholders(db: &TestDb, n: usize) -> Vec<String> {
     (1..=n).map(|k| db.backend().placeholder(k)).collect()
@@ -242,7 +242,7 @@ async fn run_scenario(datasource: &str, name: &str, s: Scenario) -> CanyonResult
 
 async fn exec(db: &TestDb, name: &str, s: &Scenario) -> CanyonResult<()> {
     {
-        // Start schema, with everything allowed
+        // The start schema, with everything allowed
         let mut start_settings = settings(5);
         start_settings.allow_destructive = true;
         if !s.start.is_empty() {
@@ -272,7 +272,7 @@ async fn exec(db: &TestDb, name: &str, s: &Scenario) -> CanyonResult<()> {
                     "{name}: planned ops"
                 );
                 let report = run(db, &s.settings, &s.target, s.decisions.as_ref()).await?;
-                // Converged and idempotent: nothing left to do
+                // A second plan has nothing left to do
                 let (again, _) = planned(db, &s.settings, &s.target, s.decisions.as_ref()).await?;
                 assert_eq!(
                     again,
@@ -331,7 +331,7 @@ macro_rules! scenario {
     };
 }
 
-// ---- 1-5: creating and adding
+// ---- 1-5: Creating and adding
 
 scenario!(create_from_empty, || Scenario::new(
     vec![],
@@ -404,7 +404,7 @@ scenario!(add_not_null_with_fill_value, || {
     s
 });
 
-// ---- 6: destructive
+// ---- 6: Destructive changes
 
 fn with_nick() -> Vec<Col> {
     with(id_name(), col("nick", text(20)).null())
@@ -423,7 +423,7 @@ scenario!(drop_column_when_allowed, || Scenario::new(
 )
 .settings(|s| s.allow_destructive = true));
 
-// ---- 7-11: renames
+// ---- 7-11: Renames
 
 fn kept_names<'a>(
     db: &'a TestDb,
@@ -449,8 +449,8 @@ scenario!(rename_table_by_table_name, || Scenario::new(
 )
 .rows("player", two_players()));
 
-// A guess from the columns besides the key: asked by default, applied with
-// `allow_inferred_renames`
+// A rename guessed from the columns besides the key. By default it's asked, with
+// `allow_inferred_renames` it's applied
 scenario!(rename_struct_same_columns, || Scenario::new(
     vec![player(id_name())],
     vec![table("Gamer", "gamer", id_name())],
@@ -478,7 +478,7 @@ scenario!(a_guessed_rename_answered, || Scenario::new(
 .rows("player", two_players())
 .answer_table("player", Some("gamer")));
 
-// No primary key: `id` is the key, `name` is what the guess counts
+// No primary key, so `id` counts as the key and the guess only counts `name`
 fn keyless(entity: &'static str, name: &'static str) -> TableDef {
     table(entity, name, vec![col("id", INT), col("name", text(100))])
 }
@@ -500,7 +500,7 @@ scenario!(a_keyless_guess_is_asked, || Scenario::new(
 )
 .rows("note", two_players()));
 
-// A keyless table with only `id`: nothing to count, never guessed
+// A table without a key and with only `id`: there's nothing to count, so it's never guessed
 scenario!(an_id_only_table_is_never_guessed, || Scenario::new(
     vec![table("Tag", "tag", vec![col("id", INT)])],
     vec![table("Label", "label", vec![col("id", INT)])],
@@ -515,7 +515,7 @@ scenario!(an_id_only_table_is_never_guessed, || Scenario::new(
 .rows("tag", vec![vec![("id", i(1))], vec![("id", i(2))]])
 .settings(|s| s.allow_inferred_renames = true));
 
-// Only the key in common: a new table, the old one left alone
+// Only the key in common: it's a new table, and the old one is left alone
 scenario!(player_to_invoice_is_never_a_rename, || Scenario::new(
     vec![player(id_name())],
     vec![table(
@@ -564,7 +564,7 @@ scenario!(rename_column, || Scenario::new(
 )
 .rows("player", two_players()));
 
-/// `<table>(id pk, name, captain → <table>.id)`.
+/// `<table>(id pk, name, captain)`, with `captain` pointing to `<table>.id`.
 fn with_captain(table_name: &'static str) -> TableDef {
     table(
         "Player",
@@ -573,7 +573,7 @@ fn with_captain(table_name: &'static str) -> TableDef {
     )
 }
 
-/// The foreign keys of `table` as `name -> target`.
+/// The foreign keys of `table`, as `name -> target`.
 async fn foreign_keys(db: &TestDb, table: &str) -> Vec<String> {
     let model = read(db, &[]).await.model;
     (model
@@ -585,8 +585,8 @@ async fn foreign_keys(db: &TestDb, table: &str) -> Vec<String> {
     .collect()
 }
 
-// MySQL can't rename a foreign key: the plan drops it and adds it back against the new
-// name (adding it in the same statement as the rename pointed at the old one)
+// MySQL can't rename a foreign key, so the plan drops it before the rename and adds it
+// back after. That way a key that points to its own table points to the new name
 scenario!(rename_table_with_self_reference, || Scenario::new(
     vec![with_captain("player")],
     vec![with_captain("players")],
@@ -635,7 +635,7 @@ scenario!(rename_column_with_foreign_key, || Scenario::new(
         then: Some(|db, _| {
             Box::pin(async move {
                 assert_eq!(count(db, "tournament").await?, 1);
-                // MySQL can't rename a key and keeps it rather than copy the table
+                // MySQL can't rename a key. We keep the old name instead of copying the table
                 let name = if db.backend() == Backend::Mysql {
                     "tournament_league_fkey -> league"
                 } else {
@@ -656,8 +656,8 @@ scenario!(ambiguous_column_rename, || Scenario::new(
     conflicts(&[kind!(AmbiguousColumnRename), kind!(Destructive)]),
 ));
 
-// Two structs swap their `table_name`: the struct is the table's identity, so it's two
-// renames that take each other's names: refused, nothing runs
+// Two structs swap their `table_name`. The struct decides which table is which, so these
+// are two renames that take each other's name. That's refused and nothing runs
 scenario!(structs_swap_table_names, || Scenario::new(
     vec![
         table("app::A", "a", id_name()),
@@ -671,8 +671,8 @@ scenario!(structs_swap_table_names, || Scenario::new(
 )
 .rows("a", two_players()));
 
-// Two `Account` structs in different modules, same columns, both renamed: the path
-// tells them apart
+// Two `Account` structs in different modules, with the same columns, and both renamed.
+// The path tells them apart
 scenario!(same_struct_name_in_two_modules, || Scenario::new(
     vec![
         table("app::auth::Account", "auth_account", id_name()),
@@ -692,8 +692,8 @@ scenario!(same_struct_name_in_two_modules, || Scenario::new(
 )
 .rows("billing_account", two_players()));
 
-// A table loses its struct while a new entity table appears that shares a column besides
-// the key, too few to tell: the migrations stop and ask
+// A table loses its struct, and a new entity table shares a column besides the key with
+// it. That's not enough to guess, so the migrations stop and ask
 fn wide_player() -> TableDef {
     player(vec![
         col("id", INT).pk(),
@@ -745,8 +745,9 @@ scenario!(lost_struct_answered_not_a_rename, || Scenario::new(
 .rows("player", two_players())
 .answer_table("player", None));
 
-// `wide_player` has 4 columns besides the key, `gamer` 1 of them: 25 % rounds up to 1 (a
-// guess), 26 % to 2 (not a guess; the lost-struct guard asks)
+// `wide_player` has 4 columns besides the key, and `gamer` has 1 of them. 25 % of 4 rounds
+// up to 1, so it's a guess. 26 % rounds up to 2, so it's not a guess and the guard for a
+// lost struct asks instead
 scenario!(threshold_just_reached, || Scenario::new(
     vec![wide_player()],
     vec![gamer()],
@@ -779,8 +780,8 @@ scenario!(threshold_just_missed, || Scenario::new(
     s.inferred_rename_threshold = 26;
 }));
 
-// Two programs with their own entities on one database: B no longer takes A's table on
-// every start, and A doesn't take it back
+// Two programs with their own entities on one database. B doesn't take A's table on every
+// start anymore, and A doesn't take it back
 db_test!(two_programs_keep_their_tables, async |db| {
     let s = settings(5);
     let a = [player(id_name())];
@@ -798,7 +799,7 @@ db_test!(two_programs_keep_their_tables, async |db| {
     for values in two_players() {
         insert(db, "player", &values).await?;
     }
-    // B with the same columns besides the key: a guess, so it stops
+    // B with the same columns besides the key is a guess, so it stops
     let (outcome, _) = planned(db, &s, &b_same, None).await?;
     assert_conflicts(
         "the plan",
@@ -809,7 +810,7 @@ db_test!(two_programs_keep_their_tables, async |db| {
     let (outcome, _) = planned(db, &s, &b, None).await?;
     assert_eq!(outcome, Ok(vec!["create table invoice".to_owned()]));
     run(db, &s, &b, None).await?;
-    // then each start of either has nothing to do
+    // Then every start of either program has nothing to do
     for _ in 0..2 {
         for program in [&a[..], &b[..]] {
             let (outcome, _) = planned(db, &s, program, None).await?;
@@ -822,8 +823,8 @@ db_test!(two_programs_keep_their_tables, async |db| {
     Ok(())
 });
 
-// The same with tables that share `name`: B's first start asks once; after "not a
-// rename" each program finds the other's table in the database and asks nothing
+// The same with tables that share `name`. The first start of B asks once. After "not a
+// rename", each program finds the other's table in the database and asks nothing
 db_test!(
     two_programs_sharing_a_column_keep_their_tables,
     async |db| {
@@ -850,7 +851,7 @@ db_test!(
                 run(db, &s, program, None).await?;
             }
         }
-        // with guesses on as well
+        // Also with guesses turned on
         let mut guessing = s;
         guessing.allow_inferred_renames = true;
         for program in [&a[..], &b[..]] {
@@ -863,7 +864,7 @@ db_test!(
     }
 );
 
-// Removing an entity and adding one that shares no column with it besides the key just works
+// Removing an entity and adding one that only has the key in common with it just works
 scenario!(lost_struct_and_an_unrelated_table_just_works, || {
     Scenario::new(
         vec![wide_player()],
@@ -879,7 +880,7 @@ scenario!(lost_struct_and_an_unrelated_table_just_works, || {
     .rows("player", two_players())
 });
 
-// ---- 12-17: column types and nullability
+// ---- 12-17: Column types and nullability
 
 fn ages(rows: &[(i32, Param)]) -> Vec<Vec<(&'static str, Param)>> {
     rows.iter()
@@ -978,8 +979,8 @@ scenario!(text_shorter_too_long, || Scenario::new(
 )
 .rows("player", vec![vec![("id", i(1)), ("name", t("toolong"))]]));
 
-// Trailing spaces past the new length: PostgreSQL and SQL Server cut them when the
-// column shrinks, MySQL refuses (1265), so the plan counts them there
+// Trailing spaces past the new length. PostgreSQL and SQL Server cut them when the column
+// gets shorter, MySQL refuses (1265), so on MySQL the plan counts them
 async fn text_shorter_with_trailing_spaces(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "trailing_spaces", async |db| {
         let expect = if db.backend() == Backend::Mysql {
@@ -1027,7 +1028,7 @@ scenario!(not_null_to_nullable, || Scenario::new(
 )
 .rows("player", ages(&[(1, i(1)), (2, i(2))])));
 
-// ---- 18: primary key
+// ---- 18: Primary key
 
 fn no_pk() -> TableDef {
     player(vec![col("id", INT), col("name", text(100))])
@@ -1060,7 +1061,7 @@ scenario!(primary_key_add_duplicates, || Scenario::new(
     ]
 ));
 
-/// `no_pk()` plus a new `code` column as the key, filled with `"a"`.
+/// `no_pk()` plus a new `code` column as the key, filled with `"a"` on `rows` rows.
 fn filled_new_key(rows: usize) -> Scenario {
     let target = player(vec![
         col("id", INT),
@@ -1095,11 +1096,11 @@ fn filled_new_key(rows: usize) -> Scenario {
     s
 }
 
-// One row can't repeat the fill value; two can
+// With one row the fill value can't repeat, with two it does
 scenario!(primary_key_from_a_fill_one_row, || filled_new_key(1));
 scenario!(primary_key_from_a_fill_two_rows, || filled_new_key(2));
 
-// ---- 19-20: identity
+// ---- 19-20: Identity
 
 fn identity_player(identity: bool) -> TableDef {
     let c = col("id", INT);
@@ -1143,8 +1144,8 @@ fn zero_and_five() -> Vec<Vec<(&'static str, Param)>> {
     ]
 }
 
-// MySQL gives a 0 a new number when the column becomes AUTO_INCREMENT: the plan stops
-// first. The others keep the values as they are
+// MySQL gives a 0 a new number when the column becomes AUTO_INCREMENT, so the plan stops
+// before. The others keep the values as they are
 async fn identity_add_over_a_zero(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "identity_zero", async |db| {
         let expect = if db.backend() == Backend::Mysql {
@@ -1189,7 +1190,7 @@ scenario!(identity_drop, || Scenario::new(
     vec![vec![("name", t("a"))], vec![("name", t("b"))]]
 ));
 
-// ---- 21: identity under a foreign key
+// ---- 21: Identity on a column a foreign key points to
 
 fn league_rows() -> Vec<Vec<(&'static str, Param)>> {
     vec![vec![("id", i(1)), ("name", t("l"))]]
@@ -1206,7 +1207,7 @@ scenario!(identity_add_with_fk_pointing_at_it, || {
                 "rebuild table league",
                 "add foreign key tournament (league) to league",
             ]),
-            // MySQL won't add AUTO_INCREMENT to a column an FK uses
+            // MySQL won't add AUTO_INCREMENT to a column a foreign key uses
             mysql_ops: Some(vec![
                 "drop foreign key tournament_league_fkey of tournament",
                 "make league.id generated by the database",
@@ -1254,7 +1255,7 @@ scenario!(identity_drop_with_fk_pointing_at_it, || {
     .rows("tournament", vec![vec![("id", i(1)), ("league", i(1))]])
 });
 
-// ---- 22: foreign keys
+// ---- 22: Foreign keys
 
 fn player_in_league(fk: bool) -> TableDef {
     let l = col("league", INT);
@@ -1311,7 +1312,7 @@ scenario!(foreign_key_drop, || Scenario::new(
 .rows("league", league_rows())
 .rows("player", vec![vec![("id", i(1)), ("league", i(1))]]));
 
-// ---- 23: a cycle of foreign keys
+// ---- 23: A cycle of foreign keys
 
 scenario!(foreign_key_cycle, || Scenario::new(
     vec![],
@@ -1335,7 +1336,7 @@ scenario!(foreign_key_cycle, || Scenario::new(
     ]),
 ));
 
-// ---- 24: key type change under a foreign key
+// ---- 24: Type change of a key a foreign key points to
 
 scenario!(pk_type_change_with_fk, || Scenario::new(
     vec![league_t(false, INT), tournament_t(INT, true)],
@@ -1376,7 +1377,7 @@ scenario!(canyon_tables_and_history, || Scenario::new(
         Box::pin(async move {
             let catalog = read(db, &[]).await;
             assert_eq!(catalog.canyon_tables, [HISTORY, SNAPSHOT]);
-            // The first run: Canyon's two tables and `player`, one history row per statement
+            // The first run makes Canyon's two tables and `player`, with one history row per statement
             assert!(statements >= 3, "{statements}");
             let statements = i64::try_from(statements).unwrap_or(i64::MAX);
             assert_eq!(count(db, HISTORY).await?, statements);
@@ -1397,7 +1398,7 @@ scenario!(canyon_tables_and_history, || Scenario::new(
     }),
 ));
 
-// ---- 26: an entity removed
+// ---- 26: An entity removed
 
 scenario!(unmanaged_table_kept, || Scenario::new(
     vec![
@@ -1425,7 +1426,7 @@ db_test!(unmanaged_table_is_reported, async |db| {
     Ok(())
 });
 
-// ---- a big rebuild asks first (SQL Server; the others change the column in place)
+// ---- A big rebuild asks first (SQL Server, the others change the column in place)
 
 async fn large_rebuild_needs_confirmation(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "large_rebuild", async |db| {
@@ -1446,7 +1447,7 @@ async fn large_rebuild_needs_confirmation(datasource: &str) -> CanyonResult<()> 
 }
 per_backend!(large_rebuild_needs_confirmation);
 
-// ---- a run that stopped half way (MySQL has no transactional DDL) continues from what is there
+// ---- A run that stopped halfway (MySQL has no transactional DDL), and the next one goes on from there
 
 async fn stops_then_continues(
     db: &TestDb,
@@ -1476,7 +1477,7 @@ async fn stops_then_continues(
     .await
     .expect_err("a forced failure");
     if db.backend() != Backend::Mysql {
-        // One transaction (or its SQL Server equivalent): the failure leaves nothing behind
+        // One transaction, so the failure leaves nothing behind
         assert!(
             matches!(
                 err,
@@ -1506,7 +1507,7 @@ async fn stops_then_continues(
         ),
         "{err}"
     );
-    // What ran stays: the error lists it, each one an op of the plan
+    // What ran stays. The error lists it, and each one is an op of the plan
     let (ran, _) = kept(&err);
     assert!(!ran.is_empty(), "{err}");
     for op in ran
@@ -1524,8 +1525,8 @@ async fn stops_then_continues(
     Ok(())
 }
 
-// MySQL: a run that fails after the rename lists the key it dropped for it, against the
-// renamed table and under the name the plan gives it. Its SQL puts the key back
+// MySQL: a run that fails after the rename lists the key it dropped for the rename, on the
+// renamed table and with the name the plan gives it. Its SQL puts the key back
 db_test_on!(
     mysql_failed_rename_lists_the_self_reference,
     mysql,
@@ -1549,7 +1550,7 @@ db_test_on!(
             panic!("not an apply error: {err}");
         };
         let (ran, missing_keys) = kept(&err);
-        // The rename ran: its grants warning still holds, and the error repeats it
+        // The rename ran, so its warning about grants still holds and the error repeats it
         assert!(
             matches!(
                 warnings[..],
@@ -1571,7 +1572,7 @@ db_test_on!(
             ],
             "{err}"
         );
-        // Under the name the plan gives it, so it follows the table again
+        // With the name the plan gives it, so the name follows the table again
         assert_eq!(
             missing(missing_keys),
             ["players.players_captain_fkey"],
@@ -1593,7 +1594,7 @@ db_test_on!(
             foreign_keys(db, "players").await,
             ["players_captain_fkey -> players"]
         );
-        // The key is there: the next run has nothing left to do
+        // The key is back, so the next run has nothing left to do
         assert_eq!(
             planned(db, &all, &[with_captain("players")], None).await?.0,
             Ok(Vec::new())
@@ -1603,8 +1604,8 @@ db_test_on!(
 );
 
 // MySQL: a table rename is a `RENAME TABLE` and then a `RENAME INDEX` for its UNIQUE. A
-// run that fails between the two says the rename ran in part, and lists the key it
-// dropped for the rename against the new table name: its SQL works
+// run that fails between the two says the rename only ran in part. It lists the key it
+// dropped for the rename on the new table name, so its SQL works
 db_test_on!(
     mysql_failed_rename_index_says_the_rename_ran,
     mysql,
@@ -1678,8 +1679,8 @@ db_test_on!(
     }
 );
 
-// MySQL: `longtext` only takes a default in parentheses; the type change writes the
-// column's literal default back that way (1101 before)
+// MySQL: `longtext` only takes a default in parentheses, so the type change writes the
+// column's default back that way. Before, this failed with 1101
 db_test_on!(
     mysql_text_with_a_default_becomes_unbounded,
     mysql,
@@ -1705,8 +1706,8 @@ db_test_on!(
     }
 );
 
-// MySQL: a key with options Canyon doesn't write can't be added back as it was, so a
-// table rename leaves it to MySQL, which keeps it (old name, options and all)
+// MySQL: we can't add back a key with options Canyon doesn't write, so on a table rename
+// we leave it to MySQL. MySQL keeps it, with its old name and its options
 db_test_on!(
     mysql_table_rename_keeps_a_key_with_options,
     mysql,
@@ -1789,7 +1790,7 @@ db_test!(resume_after_table_rename, async |db| {
     Ok(())
 });
 
-// ---- identity on a column that has a foreign key itself
+// ---- Identity on a column that has its own foreign key
 
 fn profile(identity: bool) -> TableDef {
     let c = col("id", INT).fk("league", "id");
@@ -1828,7 +1829,7 @@ scenario!(identity_add_on_a_foreign_key_column, || {
     .rows("profile", vec![vec![("id", i(1))]])
 });
 
-// ---- more type, key and precision changes
+// ---- More type, key and precision changes
 
 scenario!(incompatible_type_text_to_int, || Scenario::new(
     vec![named(20)],
@@ -1962,8 +1963,8 @@ scenario!(timestamp_precision_wider, || Scenario::new(
 )
 .rows("player", vec![vec![("id", i(1)), ("at", stamp())]]));
 
-// Confirmed, but the database can't convert the values: the run fails in that one
-// statement and leaves the table and its rows as they were.
+// The change is confirmed, but the database can't convert the values. The run fails in
+// that statement and leaves the table and its rows as they were.
 db_test!(incompatible_type_with_text_rows_fails_cleanly, async |db| {
     let mut all = settings(5);
     all.allow_destructive = true;
@@ -1983,7 +1984,7 @@ db_test!(incompatible_type_with_text_rows_fails_cleanly, async |db| {
     Ok(())
 });
 
-// ---- 27-32 and the two-pass read: schemas (their names depend on the database)
+// ---- 27-32 and the second read for the snapshot's schemas: schemas (their names depend on the database)
 
 fn in_schema(schema: &str, entity: &str, name: &str, cols: Vec<Col>) -> TableDef {
     let mut b = TableDef::builder(entity, name).schema(schema);
@@ -1999,8 +2000,8 @@ fn in_schema(schema: &str, entity: &str, name: &str, cols: Vec<Col>) -> TableDef
     b.build().expect("a valid table")
 }
 
-/// Applies `start` (everything allowed) and the rows, checks the plan for `target`
-/// equals `want`, runs it, and checks a second plan is empty.
+/// Applies `start` with everything allowed and adds the rows. Then checks the plan for
+/// `target` is `want`, runs it, and checks a second plan is empty.
 async fn schema_case(
     db: &TestDb,
     start: &[TableDef],
@@ -2029,7 +2030,8 @@ async fn schema_case(
 }
 
 async fn schema_exists(db: &TestDb, schema: &str) -> CanyonResult<bool> {
-    // In capitals: a SQL Server database with an exact collation knows no other spelling
+    // `INFORMATION_SCHEMA` in capitals, because a SQL Server database with an exact
+    // collation only knows that spelling
     let from = format!("INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = '{schema}'");
     Ok(num(db, "COUNT(*)", &from).await? == 1)
 }
@@ -2120,7 +2122,8 @@ db_test!(fk_across_schemas, async |db| {
     Ok(())
 });
 
-// The target does not name `s1` any more: only the snapshot does.
+// The target doesn't use `s1` anymore, only the snapshot does. We still read `s1` and
+// move the table, but we never drop the schema.
 db_test!(schema_never_dropped, async |db| {
     let s1 = db.schema("s1");
     let start = in_schema(&s1, "Player", "player", id_name());
@@ -2133,7 +2136,7 @@ db_test!(schema_never_dropped, async |db| {
     Ok(())
 });
 
-// ---- a key of two text columns longer than the database's index entry
+// ---- A key of two text columns, longer than the database allows for an index entry
 
 fn wide_key() -> TableDef {
     table(
@@ -2143,9 +2146,9 @@ fn wide_key() -> TableDef {
     )
 }
 
-/// MySQL refuses the `CREATE` (1071), SQL Server makes the table and then refuses every
-/// row that doesn't fit (1946): on both a conflict stops it before anything runs.
-/// PostgreSQL takes the key.
+/// MySQL refuses the `CREATE` (1071). SQL Server creates the table and then refuses every
+/// row that doesn't fit (1946). On both, a conflict stops it before anything runs.
+/// PostgreSQL accepts the key.
 async fn composite_key_too_long(datasource: &str) -> CanyonResult<()> {
     use canyon_migrations::planning::ModelIssue;
     TestDb::with(datasource, "key_too_long", async |db| {

@@ -1,4 +1,5 @@
-//! Desired vs actual, after renames, to changes with risk and prechecks.
+//! Compares the desired model with the real one, after the renames, and turns the
+//! differences into changes with their risk and prechecks.
 
 use super::conflict::{Conflict, Info, Warning};
 use super::decisions::Decisions;
@@ -23,11 +24,11 @@ pub(crate) enum Risk {
     Destructive,
 }
 
-/// A read-only question for the database, asked before any SQL runs. Its names are
-/// the ones the database has before the plan (before any rename).
+/// A question for the database that only reads, asked before any SQL runs. It uses the
+/// names the database has before the plan, before any rename.
 ///
-/// On an `AddForeignKey` whose target table or columns the plan creates (empty when
-/// the key is added), `TableHasRows` and `NonNull` finding rows mean orphan rows.
+/// On an `AddForeignKey` whose target table or columns the plan creates (so they're empty
+/// when the key is added), rows found by `TableHasRows` or `NonNull` are orphan rows.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Precheck {
     TableHasRows(QualifiedName),
@@ -56,7 +57,7 @@ pub enum Precheck {
         columns: Vec<Ident>,
     },
     /// Rows that would break a new UNIQUE constraint. Like `Duplicates`, but rows with a
-    /// NULL in a column don't count where the database lets NULLs repeat
+    /// NULL in a column don't count where the database allows repeated NULLs
     /// (`DdlDialect::UNIQUE_NULLS_DISTINCT`).
     UniqueDuplicates {
         table: QualifiedName,
@@ -68,57 +69,57 @@ pub enum Precheck {
         target: QualifiedName,
         target_columns: Vec<Ident>,
     },
-    /// The names the database has already in `schema` (where the table ends up, `None`
-    /// = the default one) among `names`, the names a UNIQUE or foreign key of `table`
-    /// (the table as the database has it now; it may not exist yet) may get: a new key's,
-    /// or the ones a key renamed with its table or column may take. One catalog query;
-    /// the planner picks the first free one.
+    /// Which of `names` the database already has in `schema` (where the table ends up,
+    /// `None` is the default one). `names` are the names a UNIQUE or foreign key of
+    /// `table` may get: a new key's, or the ones a key renamed with its table or column
+    /// may take. `table` is the table as the database has it now, and it may not exist
+    /// yet. It's one catalog query, and the planner picks the first free name.
     NameTaken {
         schema: Option<Ident>,
         table: QualifiedName,
         names: KeyNames,
-        /// For a foreign key (what takes its name differs: a key isn't an index on
-        /// PostgreSQL and SQL Server, MySQL reuses an index of the same name).
+        /// It's for a foreign key. What can take its name is different: a foreign key
+        /// isn't an index on PostgreSQL and SQL Server, and MySQL reuses an index with
+        /// the same name.
         foreign_key: bool,
-        /// A new foreign key's columns as the database has them now: on MySQL an index
-        /// of its table with the key's name takes it unless it starts with these (1061).
-        /// Empty for a UNIQUE, and for a key whose columns aren't known here (a renamed
-        /// table's keys, a question MySQL drops in `prepare`): then any index of the name
-        /// takes it.
+        /// The columns of a new foreign key, as the database has them now. On MySQL an
+        /// index of its table with the key's name takes the name, unless the index starts
+        /// with these columns (1061). Empty for a UNIQUE, and for a key whose columns
+        /// aren't known here (the keys of a renamed table, a question `prepare` drops on
+        /// MySQL). Then any index with that name takes it.
         columns: Vec<Ident>,
     },
-    /// Rows holding 0 in `column`, which turning on `AUTO_INCREMENT` renumbers (MySQL,
-    /// unless the session's `sql_mode` has `NO_AUTO_VALUE_ON_ZERO`).
+    /// Rows with 0 in `column`, which get a new number when `AUTO_INCREMENT` is turned on
+    /// (MySQL, unless the session's `sql_mode` has `NO_AUTO_VALUE_ON_ZERO`).
     ZeroInKey {
         table: QualifiedName,
         column: Ident,
     },
-    /// Rows the new key would leave pointing nowhere once the plan fills some of its
-    /// columns: rows of `table` with no row of `target` holding, in each target column,
-    /// the value the row gets (see `KeyValue`). Rows with NULL in a plain `Column`
-    /// don't count.
+    /// Rows the new key would leave pointing nowhere, once the plan fills some of its
+    /// columns: rows of `table` where no row of `target` has, in each target column, the
+    /// value the row gets (see `KeyValue`). Rows with NULL in a plain `Column` don't count.
     FilledOrphans {
         table: QualifiedName,
         target: QualifiedName,
-        /// (where the row's value comes from, target column), in key order.
+        /// (where the row's value comes from, target column), in the key's order.
         columns: Vec<(KeyValue, Ident)>,
     },
-    /// The rows of the table, counted up to 2 (2 = two or more).
+    /// The rows of the table, counted up to 2 (2 means two or more).
     RowCount(QualifiedName),
     RowEstimate(QualifiedName),
-    /// The masked columns of the table (SQL Server), each as `-<name>` when this login
-    /// can't read its real values (no `UNMASK` on it: a rebuild would copy the masks'
-    /// values) and `+<name>` when it can (a rebuild still loses the mask).
+    /// The masked columns of the table (SQL Server). Each one is `-<name>` when this login
+    /// can't read its real values (no `UNMASK` on it, so a rebuild would copy the masked
+    /// values), and `+<name>` when it can (a rebuild still loses the mask).
     MaskedColumns(QualifiedName),
     /// 1 when MySQL's privilege views show no `REFERENCES` for this connection on the
-    /// table or a column of it (a grant through a role doesn't show): adding a foreign
-    /// key to it may fail (1142). Asked on MySQL only, for the targets of the keys a plan
+    /// table or on a column of it (a grant through a role doesn't show). Adding a foreign
+    /// key to it may fail (1142). Only asked on MySQL, for the targets of the keys a plan
     /// may add back.
     NoReferencesGrant(QualifiedName),
 }
 
 impl Precheck {
-    /// The database answers with names (`NameTaken`, `MaskedColumns`), not a number.
+    /// `true` when the database answers with names (`NameTaken`, `MaskedColumns`), not a number.
     pub(crate) fn finds_names(&self) -> bool {
         matches!(self, Self::NameTaken { .. } | Self::MaskedColumns(_))
     }
@@ -127,14 +128,14 @@ impl Precheck {
 /// The names a [`Precheck::NameTaken`] asks about.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KeyNames {
-    /// A name given by hand: only it.
+    /// A name given by hand, so only that one.
     Own(Ident),
     /// The names Canyon gives, in the order it tries them.
     Canyon(NameSeries),
 }
 
 impl KeyNames {
-    /// The name tried first: the key's own, or Canyon's first.
+    /// The name we try first: the key's own, or Canyon's first one.
     pub(crate) fn first(&self) -> Ident {
         match self {
             Self::Own(name) => name.clone(),
@@ -142,7 +143,7 @@ impl KeyNames {
         }
     }
 
-    /// The names the query asks for as they are: every one but the numbered names
+    /// The names the query asks for exactly: all of them except the numbered names that
     /// [`Self::like_pattern`] finds.
     pub(crate) fn exact(&self) -> Vec<Ident> {
         match self {
@@ -152,8 +153,7 @@ impl KeyNames {
         }
     }
 
-    /// A `LIKE` pattern (escape `!`) for the numbered names, when they aren't cut with a
-    /// hash.
+    /// A `LIKE` pattern (escape `!`) for the numbered names, when they aren't cut with a hash.
     pub(crate) fn like_pattern(&self) -> Option<String> {
         match self {
             Self::Own(_) => None,
@@ -167,7 +167,7 @@ impl KeyNames {
 pub enum KeyValue {
     /// The column as the database has it now.
     Column(Ident),
-    /// A new column: the fill value, on every row.
+    /// A new column, so the fill value on every row.
     Fill(Param),
     /// An existing column whose NULLs get the fill value.
     ColumnOrFill(Ident, Param),
@@ -209,7 +209,7 @@ impl Change {
 #[derive(Debug, Default)]
 pub(crate) struct DiffOutput {
     /// `MoveTable` and `RenameTable` changes come in the order they must run (one that
-    /// frees a name goes before the one that takes it): the planner keeps that order.
+    /// frees a name goes before the one that takes it), and the planner keeps that order.
     pub(crate) changes: Vec<Change>,
     pub(crate) infos: Vec<Info>,
     pub(crate) warnings: Vec<Warning>,
@@ -217,27 +217,28 @@ pub(crate) struct DiffOutput {
     pub(crate) after_renames: SchemaModel,
     /// The database as it was introspected.
     pub(crate) actual: SchemaModel,
-    /// Name after the moves and renames to name in the database, for every table
-    /// moved or renamed.
+    /// The name after the moves and renames, to the name in the database, for every table
+    /// that is moved or renamed.
     pub(crate) old_names: BTreeMap<QualifiedName, QualifiedName>,
-    /// `actual` with the moves and renames applied, and, unlike `after_renames`, the keys
-    /// renamed with their table and columns, by the strictest rule (`Follow::STRICTEST`)
-    /// whatever the backend. Right for the UNIQUEs, the only names the diff reads from it;
-    /// `finalize` redoes it with the backend's rule and the names the database has.
+    /// `actual` with the moves and renames applied. Unlike `after_renames`, it also renames
+    /// the keys with their table and columns, by the strictest rule (`Follow::STRICTEST`)
+    /// whatever the backend. That's right for the UNIQUEs, the only names the diff reads
+    /// from it. `finalize` does it again with the backend's rule and the names the
+    /// database has.
     pub(crate) renamed: SchemaModel,
     /// Renames the diff can't apply (`RenameCycle`, `RenameTargetTaken`,
     /// `ColumnRenameTargetTaken`). Like any conflict, they stop the plan.
     pub(crate) conflicts: Vec<Conflict>,
-    /// The desired tables: their foreign keys are validated against the model, so the
-    /// planner leaves their problems to validation.
+    /// The desired tables. Their foreign keys are checked against the model by the
+    /// validation, so the planner leaves their problems to it.
     pub(crate) managed: BTreeSet<QualifiedName>,
 }
 
 /// The changes that bring `actual` to `desired`, once the moves and renames are applied.
 ///
-/// Ops after phase 2 (moves and renames, see `phase`) use the names after them. `DropForeignKey`
-/// (phase 1) and every precheck run on the database as it is, so they use the names it
-/// has now.
+/// Ops after phase 2 (moves and renames, see `phase`) use the names after them.
+/// `DropForeignKey` (phase 1) and every precheck run on the database as it is, so they use
+/// the names it has now.
 pub(crate) fn diff(
     desired: &SchemaModel,
     actual: &SchemaModel,
@@ -252,11 +253,11 @@ pub(crate) fn diff(
     };
     let mut current = actual.clone();
     let mut old_columns = BTreeMap::new();
-    // Sources of column renames onto a taken name: not dropped while the conflict stands
+    // Columns that a rename moves onto a taken name. We don't drop them while that conflict is open
     let mut kept_columns = BTreeSet::new();
     let not_renamed = rename_tables(&mut current, renames, &mut out);
     for (table, old, new) in &renames.columns {
-        // The pairs describe the old table: they don't apply to another one
+        // The pairs are about the old table, so they don't apply to another one
         if not_renamed.contains(table) {
             continue;
         }
@@ -329,7 +330,7 @@ pub(crate) fn diff(
     out.changes.append(&mut found.changes);
     out.infos = found.infos;
     out.warnings = found.warnings;
-    // Only the guesses this diff renamed
+    // Only the guesses this diff really renamed
     for guess in (renames.inferred.iter()).filter(|g| out.old_names.contains_key(&g.to)) {
         out.infos.push(Info::InferredRename {
             from: guess.from.clone(),
@@ -347,9 +348,9 @@ pub(crate) fn diff(
     out
 }
 
-/// Renames a table the way the database does: foreign keys pointing at it follow.
-/// Constraint names stay as they are. `false` (and no change) when `from` is missing
-/// or `to` is taken.
+/// Renames a table the way the database does: the foreign keys pointing to it follow.
+/// Constraint names stay as they are. `false` (and no change) when `from` is missing or
+/// `to` is taken.
 pub(crate) fn rename_table_in(
     model: &mut SchemaModel,
     from: &QualifiedName,
@@ -367,7 +368,7 @@ pub(crate) fn rename_table_in(
     true
 }
 
-/// Points every foreign key that references `from` at `to`.
+/// Points every foreign key that points to `from` to `to` instead.
 pub(crate) fn retarget_references(
     model: &mut SchemaModel,
     from: &QualifiedName,
@@ -384,7 +385,7 @@ pub(crate) fn retarget_references(
     }
 }
 
-/// Renames a column of `t`, in its columns and its own keys (names stay as they are).
+/// Renames a column of `t`, in its columns and its own keys. The key names stay as they are.
 pub(crate) fn rename_column_in(t: &mut TableDef, old: &Ident, new: &Ident) {
     let keys = t
         .primary_key
@@ -403,7 +404,7 @@ pub(crate) fn rename_column_in(t: &mut TableDef, old: &Ident, new: &Ident) {
     }
 }
 
-/// Points every foreign key that references `table.old` at `table.new`.
+/// Points every foreign key that points to `table.old` to `table.new` instead.
 pub(crate) fn retarget_column_references(
     model: &mut SchemaModel,
     table: &QualifiedName,
@@ -443,9 +444,9 @@ pub(crate) fn rename_column_in_model(
     true
 }
 
-/// The name `u`, a UNIQUE of `have` (a table of `after_renames`: the names the database
-/// has now, the columns renamed), has once phase 2 ran: its name in `renamed` (the keys
-/// keep their order through the renames).
+/// The name `u` has once phase 2 ran. `u` is a UNIQUE of `have`, a table of
+/// `after_renames` (the names the database has now, with the columns renamed). The answer
+/// is its name in `renamed`, because the keys keep their order through the renames.
 pub(crate) fn unique_name_after_renames(
     renamed: &SchemaModel,
     have: &TableDef,
@@ -461,14 +462,15 @@ pub(crate) fn unique_name_after_renames(
         .unwrap_or_else(own)
 }
 
-/// Phase 2 (the first changes) applied to `actual` as the database does it, the keys
-/// renamed with their table and columns. Each rename asks which names its keys may take
-/// the database has already (`NameTaken`): the planner skips those. A foreign key is
-/// asked about everywhere; the planner drops the question where it doesn't follow (MySQL).
+/// Applies phase 2 (the first changes) to `actual` like the database does, with the keys
+/// renamed with their table and columns. Each rename asks which of the names its keys
+/// may take the database already has (`NameTaken`), and the planner skips those. We ask
+/// about foreign keys on every backend, and the planner drops the question where they
+/// don't follow the rename (MySQL).
 fn follow_renames(actual: &SchemaModel, changes: &mut [Change]) -> SchemaModel {
     let rules = Rules::STRICTEST;
     let mut state = actual.clone();
-    // Name so far to name in the database
+    // The name so far, to the name in the database
     let mut in_db: BTreeMap<QualifiedName, QualifiedName> = BTreeMap::new();
     for change in changes.iter_mut() {
         let (table, renamed, new) = match change.op.name_change() {
@@ -499,13 +501,13 @@ fn follow_renames(actual: &SchemaModel, changes: &mut [Change]) -> SchemaModel {
             in_db.remove(&table);
             in_db.insert(new, db_table);
         }
-        // A rename that doesn't apply leaves the state as it was
+        // A rename that can't be applied leaves the state as it was
         let _ = apply_op(&mut state, &change.op, rules);
     }
     state
 }
 
-/// Asks which of the names a new UNIQUE `u` of `t` (`old_t` in the database now) may
+/// Asks which of the names a new UNIQUE `u` of `t` (`old_t` in the database now) could
 /// get are taken: the one it has, or the ones Canyon tries.
 fn name_taken(t: &QualifiedName, old_t: &QualifiedName, u: &UniqueKey) -> Precheck {
     Precheck::NameTaken {
@@ -520,7 +522,7 @@ fn name_taken(t: &QualifiedName, old_t: &QualifiedName, u: &UniqueKey) -> Preche
     }
 }
 
-/// The same for a new foreign key `fk` of `t`; `columns` are its columns as the database
+/// The same for a new foreign key `fk` of `t`. `columns` are its columns as the database
 /// has them now.
 fn fk_name_taken(
     t: &QualifiedName,
@@ -540,8 +542,8 @@ fn fk_name_taken(
     }
 }
 
-/// `t`'s name in the database before the plan: `old_names` maps the moved and renamed
-/// tables back (`DiffOutput::old_names`).
+/// The name of `t` in the database before the plan. `old_names` maps the moved and
+/// renamed tables back (`DiffOutput::old_names`).
 pub(crate) fn name_in_db(
     old_names: &BTreeMap<QualifiedName, QualifiedName>,
     t: &QualifiedName,
@@ -558,13 +560,13 @@ struct Found {
 
 struct Ctx<'a> {
     actual: &'a SchemaModel,
-    /// `actual` once phase 2 ran, the keys renamed with their table and columns.
+    /// `actual` once phase 2 ran, with the keys renamed with their table and columns.
     renamed: &'a SchemaModel,
-    /// After the moves and renames to before, for the ones that were applied.
+    /// The name after the moves and renames, to the name before, for the ones that were applied.
     old_tables: &'a BTreeMap<QualifiedName, QualifiedName>,
     /// (table after, column after) to the column before.
     old_columns: &'a BTreeMap<(QualifiedName, Ident), Ident>,
-    /// (table after, column) kept as it is: the source of a rename onto a taken name.
+    /// (table after, column) kept as it is, because a rename onto a taken name starts from it.
     kept_columns: &'a BTreeSet<(QualifiedName, Ident)>,
     previous: &'a Previous,
     decisions: &'a Decisions,
@@ -602,7 +604,7 @@ impl Ctx<'_> {
         Some((old, names))
     }
 
-    /// The column as the previous model had it (before the applied renames).
+    /// The column as the previous model had it, before the renames were applied.
     fn previous_column(&self, t: &QualifiedName, c: &Ident) -> Option<&ColumnDef> {
         let old_c = self.old_column(t, c);
         self.previous
@@ -634,9 +636,9 @@ impl Ctx<'_> {
                 continue;
             };
             let old_c = self.old_column(t, &column.name);
-            // Intent beats tolerance: a type the code changed since the last snapshot is
-            // applied even where the column would be compatible. Without a real snapshot
-            // there is no intent to read
+            // What the code asks for wins over what we'd accept: a type the code changed
+            // since the last snapshot is applied even when the column would be compatible.
+            // Without a real snapshot we can't tell what the code changed
             let explicit = self.previous.is_snapshot()
                 && self
                     .previous_column(t, &column.name)
@@ -660,7 +662,7 @@ impl Ctx<'_> {
                     field,
                 }),
                 _ => {
-                    // The type only: nullability changes are their own ops
+                    // Only the type, because nullability changes are their own ops
                     let mut to = column.clone();
                     to.nullable = existing.nullable;
                     out.changes
@@ -748,8 +750,8 @@ impl Ctx<'_> {
         }
     }
 
-    /// Phase 6, after the renames: a name Canyon gave follows the table (PostgreSQL and
-    /// SQL Server rename it with the table, MySQL ignores it).
+    /// Phase 6, after the renames. A name Canyon gave follows the table: PostgreSQL and SQL
+    /// Server rename it with the table, and MySQL ignores the name.
     fn drop_primary_key(&self, t: &QualifiedName, hp: &PrimaryKey) -> Op {
         let old_t = self.old_table(t);
         let name = match &hp.name {
@@ -763,7 +765,7 @@ impl Ctx<'_> {
     }
 
     fn add_primary_key(&self, t: &QualifiedName, wp: &PrimaryKey) -> Change {
-        // Identity travels only in AddIdentity / DropIdentity, never in the key
+        // The identity only goes through AddIdentity and DropIdentity, never with the key
         let mut key = wp.clone();
         key.generated = None;
         Change::checked(
@@ -775,13 +777,13 @@ impl Ctx<'_> {
         )
     }
 
-    /// What a new key (`unique`: a UNIQUE constraint) needs to know about the rows.
+    /// What a new key needs to know about the rows (`unique` means a UNIQUE constraint).
     fn key_prechecks(&self, t: &QualifiedName, columns: &[Ident], unique: bool) -> Vec<Precheck> {
-        // New key columns hold one value (NULL or the fill value) on every row, so the
-        // existing ones decide whether there are duplicates
+        // New key columns have the same value on every row (NULL or the fill value), so
+        // the existing columns decide if there are duplicates
         let (old_t, existing) = self.existing_part(t, columns);
-        // A column that is new or nullable now may get a fill value: the same one on
-        // every row, so only a table with one row at most keeps the key unique
+        // A column that is new, or nullable now, may get a fill value. It's the same on
+        // every row, so the key only stays unique on a table with one row at most
         let have = self.actual.table(&old_t);
         let may_fill = columns.iter().any(|c| {
             let old_c = self.old_column(t, c);
@@ -821,10 +823,9 @@ impl Ctx<'_> {
         (old_t, columns)
     }
 
-    /// `RowEstimate` and `MaskedColumns` are only used where the change rebuilds the
-    /// table (SQL Server),
-    /// `ZeroInKey` where an identity renumbers a 0 (MySQL). Only a single-column key can
-    /// be an identity.
+    /// `RowEstimate` and `MaskedColumns` are only used where the change rebuilds the table
+    /// (SQL Server), and `ZeroInKey` where an identity gives a 0 a new number (MySQL). Only
+    /// a key of one column can be an identity.
     fn identity(&self, t: &QualifiedName, key: &[Ident], add: bool) -> Option<Change> {
         let [column] = key else {
             return None;
@@ -855,8 +856,8 @@ impl Ctx<'_> {
         Some(Change::checked(op, prechecks))
     }
 
-    /// Compared by structure (columns and target), never by name: the desired model has
-    /// no names, Canyon picks them when it creates the key.
+    /// Compared by structure (columns and target), never by name. The desired model has no
+    /// names, Canyon picks them when it creates the key.
     fn foreign_keys(&self, wanted: &TableDef, have: &TableDef, out: &mut Found) {
         let t = &wanted.name;
         let same = |a: &ForeignKey, b: &ForeignKey| a.same_structure(b);
@@ -864,7 +865,7 @@ impl Ctx<'_> {
             if wanted.foreign_keys.iter().any(|w| same(w, fk)) {
                 continue;
             }
-            // Phase 1, before the renames: the table's name and the key's name now
+            // Phase 1 runs before the renames, so we use the table's name and the key's name now
             let old_t = self.old_table(t);
             let name = fk.name.clone().unwrap_or_else(|| {
                 let columns: Vec<Ident> =
@@ -893,10 +894,11 @@ impl Ctx<'_> {
 }
 
 impl Ctx<'_> {
-    /// Compared by columns, never by name. A declared UNIQUE the table has under any
-    /// name is kept as it is; Canyon drops only its own (`is_canyon_unique`) once no
-    /// longer declared, and leaves the others alone. Any UNIQUE on a column that goes
-    /// is dropped first: SQL Server refuses the column drop otherwise.
+    /// Compared by columns, never by name. A declared UNIQUE the table already has, with
+    /// any name, is kept as it is. Canyon only drops its own (`is_canyon_unique`) once
+    /// they're not declared anymore, and leaves the others alone. Any UNIQUE on a column
+    /// that goes away is dropped first, because SQL Server refuses to drop the column
+    /// otherwise.
     fn unique_keys(&self, wanted: &TableDef, have: &TableDef, out: &mut Found) {
         let t = &wanted.name;
         let goes = |c: &Ident| {
@@ -933,14 +935,14 @@ impl Ctx<'_> {
         }
     }
 
-    /// What finds rows the new key would leave pointing nowhere. A precheck can only
-    /// ask about tables and columns the database has now.
+    /// The prechecks that find rows the new key would leave pointing nowhere. A precheck
+    /// can only ask about tables and columns the database has now.
     fn orphan_prechecks(&self, wanted: &TableDef, fk: &ForeignKey) -> Vec<Precheck> {
         let t = &wanted.name;
         let old_t = self.old_table(t);
         let have = self.actual.table(&old_t);
-        // Per key column, where its value comes from once the plan filled it. A fill
-        // without a value that fits stops the plan by itself if the table has rows
+        // For each key column, where its value comes from once the plan filled it. A fill
+        // without a value that fits already stops the plan by itself if the table has rows
         let mut sources: Vec<Source> = Vec::new();
         for c in &fk.columns {
             let old_c = self.old_column(t, c);
@@ -952,8 +954,8 @@ impl Ctx<'_> {
             };
             let had = have.and_then(|h| h.columns.iter().find(|col| col.name == old_c));
             if let Some(had) = had {
-                // Made NOT NULL over its NULLs: they get the fill value (bound to the
-                // column as it is then)
+                // Made NOT NULL while it has NULLs, so they get the fill value (bound to
+                // the column as it is at that point)
                 let filled = (had.nullable && col.is_some_and(|c| !c.nullable))
                     .then(|| value(&had.ty))
                     .flatten();
@@ -964,12 +966,12 @@ impl Ctx<'_> {
                 return Vec::new();
             };
             if col.nullable {
-                // A new nullable column is NULL on every row: no row can point nowhere
+                // A new nullable column is NULL on every row, so no row can point nowhere
                 return Vec::new();
             }
             sources.push(Source::New(value(&col.ty)));
         }
-        // The columns the database has now that keep their values (NULLs included)
+        // The columns the database has now that keep their values, NULLs too
         let plain: Vec<Ident> = (sources.iter())
             .filter_map(|s| match s {
                 Source::Existing(c, None) => Some(c.clone()),
@@ -985,7 +987,7 @@ impl Ctx<'_> {
                     target_columns,
                 }]
             }
-            // Filled rows point at the fill values: the target has to hold them
+            // Filled rows point to the fill values, so the target must have them
             Some((target, target_columns)) => {
                 let mut columns = Vec::new();
                 for (source, target_column) in sources.into_iter().zip(target_columns) {
@@ -1003,9 +1005,9 @@ impl Ctx<'_> {
                     columns,
                 }]
             }
-            // The plan creates the target, empty when the key is added: any row with a
-            // value points nowhere. Filled columns have one on every row, so only the
-            // plain columns' NULLs keep a row out
+            // The plan creates the target, and it's empty when the key is added, so any row
+            // with a value points nowhere. Filled columns have a value on every row, so only
+            // a NULL in a plain column keeps a row out
             None if plain.is_empty() => vec![Precheck::TableHasRows(old_t)],
             None => vec![Precheck::NonNull {
                 table: old_t,
@@ -1023,15 +1025,15 @@ enum Source {
     New(Option<Param>),
 }
 
-/// Applies the moves, then the table renames (phase 2). Returns the new names
-/// of the pairs not applied: their column pairs describe a table that isn't there.
+/// Applies the moves, then the table renames (phase 2). Returns the new names of the
+/// pairs not applied, because their column pairs are about a table that isn't there.
 ///
-/// - old table missing and new one there: applied by an earlier run, skipped, and the
-///   pairs after it still run;
-/// - both missing: skipped, the desired table is created;
-/// - a rename after a move that didn't run: skipped too;
-/// - a rename to another schema: a planner bug, `Internal`;
-/// - new name kept by a table that stays, or names in a cycle: a conflict.
+/// - Old table missing and new one there: an earlier run applied it. It's skipped, and
+///   the pairs after it still run.
+/// - Both missing: skipped, and the desired table is created.
+/// - A rename after a move that didn't run: skipped too.
+/// - A rename to another schema: a planner bug, `Internal`.
+/// - The new name is used by a table that stays, or the names make a cycle: a conflict.
 fn rename_tables<'a>(
     current: &mut SchemaModel,
     renames: &'a Renames,
@@ -1064,8 +1066,8 @@ fn rename_tables<'a>(
     skipped
 }
 
-/// Applies `pairs` in the order they can run: one whose new name another pair frees
-/// goes after it. Returns the new names of the pairs not applied.
+/// Applies `pairs` in the order they can run: a pair whose new name another pair frees
+/// goes after that one. Returns the new names of the pairs not applied.
 fn in_order<'a>(
     current: &mut SchemaModel,
     pairs: Vec<(&'a QualifiedName, &'a QualifiedName)>,
@@ -1078,11 +1080,11 @@ fn in_order<'a>(
         if current.tables.contains_key(old) {
             pending.push((old, new));
         } else if !current.tables.contains_key(new) {
-            // Neither name exists: the desired table is created
+            // Neither name exists, so the desired table is created
             not_applied.insert(new);
         }
-        // Old name gone and new one there: an earlier run applied it, the pairs
-        // after it still run
+        // Old name gone and new one there: an earlier run applied it, and the pairs after
+        // it still run
     }
     loop {
         let before = pending.len();
@@ -1090,7 +1092,7 @@ fn in_order<'a>(
             if !rename_table_in(current, old, new) {
                 return true;
             }
-            // A table moved and then renamed maps back to its name before both
+            // A table that was moved and then renamed maps back to its name before both
             let in_db = out.old_names.remove(old).unwrap_or_else(|| old.clone());
             out.old_names.insert(new.clone(), in_db);
             out.changes.push(Change::safe(op(old, new)));
@@ -1101,7 +1103,7 @@ fn in_order<'a>(
         }
     }
 
-    // Every pair left wants a name that is still taken
+    // Every pair left wants a name that's still taken
     let next: BTreeMap<&QualifiedName, &QualifiedName> = pending.iter().copied().collect();
     let mut cycles = BTreeSet::new();
     for &(old, new) in &pending {
@@ -1128,8 +1130,8 @@ fn in_order<'a>(
             at = to;
         }
     }
-    // Pairs waiting on a reported pair (a chain into a cycle or a taken name) need
-    // no conflict of their own
+    // Pairs that wait on a pair we already reported (a chain into a cycle or a taken
+    // name) don't need a conflict of their own
     out.conflicts.extend(
         cycles
             .into_iter()
@@ -1138,7 +1140,7 @@ fn in_order<'a>(
     not_applied
 }
 
-/// Bytes, min and max of an integer type.
+/// The bytes, min and max of an integer type.
 fn int_range(ty: SqlType) -> Option<(u8, i64, i64)> {
     match ty {
         SqlType::SmallInt => Some((2, i16::MIN.into(), i16::MAX.into())),
@@ -1148,7 +1150,7 @@ fn int_range(ty: SqlType) -> Option<(u8, i64, i64)> {
     }
 }
 
-/// `old` = the table and column names the database has now, for the prechecks.
+/// `old` is the table and column names the database has now, for the prechecks.
 fn type_change(
     t: &QualifiedName,
     from: &Logical,
@@ -1276,7 +1278,7 @@ mod tests {
         }
     }
 
-    // --- one test per kind of change ---
+    // --- One test per kind of change ---
 
     #[test]
     fn new_table_is_created_without_foreign_keys_then_they_are_added() {
@@ -1533,7 +1535,7 @@ mod tests {
             column: id("id"),
         }
     }
-    /// The names tried for the foreign key on `league` of `player`.
+    /// The names we try for the foreign key on `league` of `player`.
     fn league_fk_taken() -> Precheck {
         Precheck::NameTaken {
             schema: None,
@@ -1543,7 +1545,7 @@ mod tests {
             columns: vec![id("league")],
         }
     }
-    /// The names tried for a UNIQUE of `t` whose first name is `name` (one column).
+    /// The names we try for a UNIQUE of `t` whose first name is `name` (one column).
     fn name_taken(name: &str) -> Precheck {
         let column = name
             .strip_prefix("t_")
@@ -1593,7 +1595,7 @@ mod tests {
 
     #[test]
     fn a_unique_on_a_new_or_nullable_column_counts_the_rows_too() {
-        // A fill gives every row the same value: the planner needs to know how many
+        // A fill gives every row the same value, so the planner needs to know how many rows there are
         let desired = TableDef::builder("T", "t")
             .column("id", Int, false)
             .primary_key(None)
@@ -1659,7 +1661,7 @@ mod tests {
     fn only_canyon_uniques_no_longer_declared_are_dropped() {
         let out = run(&model(slugged(false)), &model(introspected(slugged(true))));
         assert_eq!(out.changes, [drop_unique("t", "t_slug_ukey")]);
-        // Hand-made ones stay, whatever their columns
+        // Hand-made ones stay, whatever their columns are
         let mut hand = introspected(slugged(false));
         hand = with_unique(hand, "t_slug_key", &["slug"]);
         hand = with_unique(hand, "code", &["code"]);
@@ -1697,7 +1699,7 @@ mod tests {
 
     #[test]
     fn a_dropped_unique_gets_the_name_it_has_after_the_table_rename() {
-        // `old_slug_ukey` is renamed with its table; another name stays as it is
+        // `old_slug_ukey` is renamed with its table, and another name stays as it is
         let mut old = with_unique(slugged(true), "custom_ukey", &["code"]);
         old.name = q("old");
         let actual = model(introspected(old));
@@ -1737,7 +1739,7 @@ mod tests {
 
     #[test]
     fn a_unique_named_like_its_only_column_is_hand_made() {
-        // MySQL names an unnamed UNIQUE after its column, here one ending in `_ukey`
+        // MySQL names a UNIQUE without a name after its column, here a column that ends in `_ukey`
         let mut have = introspected(slugged(false));
         have.columns
             .push(table(&[("order_ukey", Int, true)]).columns.remove(0));
@@ -1751,7 +1753,7 @@ mod tests {
 
     #[test]
     fn unique_names_follow_the_table_then_the_columns() {
-        // Named for the new table with the old column: the column rename renames it
+        // Its name has the new table with the old column, so the column rename renames it
         let mut old = with_unique(
             table(&[("id", Int, false), ("c_old", Int, false)]),
             "t_c_old_ukey",
@@ -1957,8 +1959,8 @@ mod tests {
 
     #[test]
     fn postgres_serial_key_becomes_an_identity() {
-        // A `serial` reads as a plain key with a `nextval` default: the dialect drops the
-        // default and resyncs the identity, the diff has nothing special to do
+        // A `serial` reads as a plain key with a `nextval` default. The dialect drops the
+        // default and syncs the identity again, so the diff has nothing special to do
         let mut actual = introspected(keyed(None));
         actual.columns[0].default = Some(ColumnDefault::Expr {
             constraint: None,
@@ -2051,7 +2053,7 @@ mod tests {
 
     #[test]
     fn foreign_key_on_a_new_column_has_no_orphan_precheck() {
-        // The new column is all NULL when the key is added; the precheck would ask
+        // The new column is all NULL when the key is added, and the precheck would ask
         // about a column the database doesn't have yet
         let mut actual = introspected(player("player"));
         actual.foreign_keys.clear();
@@ -2068,8 +2070,8 @@ mod tests {
 
     #[test]
     fn foreign_key_to_a_new_table_checks_for_values() {
-        // `player.league` has values, `league` is created by the plan: empty when the
-        // key is added
+        // `player.league` has values, and the plan creates `league`, so it's empty when
+        // the key is added
         let mut actual = introspected(player("player"));
         actual.foreign_keys.clear();
         let out = run(&models(vec![league(), player("player")]), &model(actual));
@@ -2150,7 +2152,7 @@ mod tests {
         );
     }
 
-    // --- type change risk ---
+    // --- Risk of a type change ---
 
     #[test]
     fn integer_widening_is_safe() {
@@ -2317,7 +2319,7 @@ mod tests {
         assert_eq!(c.risk, Risk::Destructive);
     }
 
-    // --- renames ---
+    // --- Renames ---
 
     #[test]
     fn renames_move_the_table_and_column_before_comparing() {
@@ -2381,8 +2383,8 @@ mod tests {
 
     #[test]
     fn column_renames_of_a_skipped_table_rename_are_skipped() {
-        // `t` already exists, so `old` isn't renamed onto it: its column pairs don't
-        // describe `t`'s columns
+        // `t` already exists, so `old` isn't renamed onto it, and its column pairs aren't
+        // about the columns of `t`
         let actual = models(vec![
             TableDef::builder("", "old")
                 .column("x", Int, true)
@@ -2405,7 +2407,7 @@ mod tests {
 
     #[test]
     fn chained_renames_run_in_order_and_keep_the_data() {
-        // `b` becomes `c` first, then `a` takes the free name `b`
+        // First `b` becomes `c`, then `a` takes the free name `b`
         let actual = models(vec![
             table_named("a", &[("from_a", Int, true)]),
             table_named("b", &[("from_b", Int, true)]),
@@ -2474,7 +2476,7 @@ mod tests {
 
     #[test]
     fn rename_onto_a_table_that_stays_is_a_conflict() {
-        // `t` exists and isn't renamed away; `old` can't take its name
+        // `t` exists and isn't renamed, so `old` can't take its name
         let actual = models(vec![
             table_named("old", &[("x", Int, true)]),
             table(&[("x", Int, true)]),
@@ -2545,7 +2547,7 @@ mod tests {
         let t = model(table(&[("x", Int, true)]));
         let out = renamed(&t, &model(a), &renames);
         assert!(matches!(&out.infos[..], [Info::InferredRename { from, .. }] if from == &q("a")));
-        // `a` isn't in the database: `t` is created, nothing is renamed or said
+        // `a` isn't in the database, so `t` is created and nothing is renamed or shown
         let out = renamed(&t, &models(vec![]), &renames);
         assert!(out.infos.is_empty(), "{:?}", out.infos);
     }
@@ -2573,7 +2575,7 @@ mod tests {
                         names_taken: Vec::new(),
                     },
                     Risk::Safe,
-                    // What the key would be called after the rename (it's dropped first)
+                    // The name the key would have after the rename (it's dropped first)
                     vec![Precheck::NameTaken {
                         schema: None,
                         table: q("player"),
@@ -2744,7 +2746,7 @@ mod tests {
         assert_eq!(fk.ref_columns, [id("key")]);
     }
 
-    // --- no changes ---
+    // --- No changes ---
 
     #[test]
     fn same_model_gives_no_changes() {
@@ -2773,7 +2775,7 @@ mod tests {
             assert!(out.infos.is_empty() && out.warnings.is_empty());
         }
     }
-    // --- schemas ---
+    // --- Schemas ---
 
     fn in_schema(mut t: TableDef, schema: &str) -> TableDef {
         t.name.schema = Some(id(schema));
@@ -2940,7 +2942,7 @@ mod tests {
         assert!(out.old_names.is_empty());
     }
 
-    // --- a run cut off after some of the renames (MySQL) ---
+    // --- A run that stopped after some of the renames (MySQL) ---
 
     #[test]
     fn a_move_done_by_an_earlier_run_still_lets_its_rename_run() {

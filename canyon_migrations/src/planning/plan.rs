@@ -1,4 +1,5 @@
-//! Changes + precheck results + decisions to an ordered plan, or every conflict.
+//! Turns the changes, the precheck results and the decisions into an ordered plan, or
+//! returns every conflict.
 
 use super::conflict::{Conflict, Info, NotRestorable, Warning, push_new};
 use super::decisions::Decisions;
@@ -17,9 +18,9 @@ use crate::op::{ConfirmKey, NameChange, Op, Param, rebuild_description};
 use canyon_core::types::SqlType;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What each precheck found: rows (0 = fine), the rows up to 2 for `RowCount`, the
-/// estimated rows for `RowEstimate`; names for the ones that find names (`NameTaken`,
-/// `MaskedColumns`).
+/// What each precheck found: rows (0 means fine), the rows up to 2 for `RowCount`, the
+/// estimated rows for `RowEstimate`, and names for the ones that find names
+/// (`NameTaken`, `MaskedColumns`).
 #[derive(Debug, Clone, Default)]
 pub struct PrecheckResults {
     pub(crate) counts: BTreeMap<Precheck, u64>,
@@ -50,17 +51,17 @@ pub(crate) struct Plan {
 }
 
 impl PrecheckResults {
-    /// What the count check `p` found; `None` when it wasn't asked.
+    /// What the count check `p` found. `None` when it wasn't asked.
     pub fn count(&self, p: &Precheck) -> Option<u64> {
         self.counts.get(p).copied()
     }
 
-    /// The names the name check `p` found; `None` when it wasn't asked.
+    /// The names the name check `p` found. `None` when it wasn't asked.
     pub fn names(&self, p: &Precheck) -> Option<&[String]> {
         self.names.get(p).map(Vec::as_slice)
     }
 
-    /// The count `p` found; for one that finds names, how many.
+    /// The count `p` found. For a check that finds names, how many names.
     fn value(&self, p: &Precheck) -> u64 {
         match p.finds_names() {
             true => self.found_names(p).len() as u64,
@@ -73,7 +74,7 @@ impl PrecheckResults {
     }
 }
 
-/// The phase an op runs in. Each phase only needs what the ones before it did:
+/// The phase an op runs in. Each phase only needs what the phases before it did:
 ///
 /// 0. create schemas
 /// 1. drop foreign keys (by the names the database has now)
@@ -112,8 +113,8 @@ fn rank(op: &Op) -> u8 {
     }
 }
 
-/// Phase, rank, then table. Phase 2 keeps the diff's order: a rename that frees a name
-/// runs before the one that takes it.
+/// Sorted by phase, rank, then table. Phase 2 keeps the diff's order, so a rename that
+/// frees a name runs before the one that takes it.
 fn order(op: &Op) -> (u8, u8, Option<&QualifiedName>) {
     let p = phase(op);
     (p, rank(op), if p == 2 { None } else { op.table() })
@@ -121,8 +122,9 @@ fn order(op: &Op) -> (u8, u8, Option<&QualifiedName>) {
 
 type Ops = Vec<(Op, Risk)>;
 
-/// Turns the diff's changes into an ordered plan, or returns every conflict: `conflicts`
-/// (from validation and renames), the diff's own, then the planner's. Never a partial plan.
+/// Turns the diff's changes into an ordered plan, or returns every conflict: first
+/// `conflicts` (from the validation and the renames), then the diff's own, then the
+/// planner's. Never a partial plan.
 pub(crate) fn finalize<D: DdlDialect>(
     diff: DiffOutput,
     results: &PrecheckResults,
@@ -163,7 +165,8 @@ pub(crate) fn finalize<D: DdlDialect>(
         blocked: Ops::new(),
         taken: Vec::new(),
     };
-    // The keys the code adds: any other add is one the plan drops and adds back
+    // The foreign keys the entities ask for. Any other ADD FOREIGN KEY in the plan is a key
+    // we drop and add back
     let asked: Vec<(QualifiedName, ForeignKey)> = (changes.iter())
         .filter_map(|c| match &c.op {
             Op::AddForeignKey { table, key } => Some((table.clone(), key.clone())),
@@ -186,12 +189,14 @@ pub(crate) fn finalize<D: DdlDialect>(
         drops: Backs::dropping::<D>(),
     };
     add_key_dependents::<D>(keys, &mut ops, &mut conflicts);
-    // With the dependents in: a drop they make valid may be what frees a name
+    // We look for free names only now, after adding the dependent drops, because one of
+    // those drops can free the name a new key wants
     let (taken, renamed) = free_names::<D>(&actual, &mut ops, taken);
     push_new(&mut conflicts, taken);
     warnings.extend(renamed);
-    // An op held back by a conflict (a key with duplicates) can leave a rebuild without
-    // what it needs: only a bug when nothing else stops the plan
+    // A conflict can hold back an op, for example a key with duplicate values. Then a
+    // rebuild may miss something it needs. That's only a bug if no other conflict stops
+    // the plan
     let mut lost = Vec::new();
     if let Err(detail) = substitute_rebuilds::<D>(keys, &mut ops, &mut lost)
         && conflicts.is_empty()
@@ -222,7 +227,7 @@ pub(crate) fn finalize<D: DdlDialect>(
     }
     ops.sort_by(|(a, _), (b, _)| order(a).cmp(&order(b)));
     warnings.extend(grants_dropped::<D>(&ops));
-    // Every op has to be valid when it runs
+    // Every op must be valid when it runs
     if let Err(detail) = apply_in_memory_for::<D>(&actual, ops.iter().map(|(op, _)| op)) {
         return Err(vec![Conflict::Internal(detail)]);
     }
@@ -241,13 +246,14 @@ pub(crate) fn finalize<D: DdlDialect>(
     })
 }
 
-/// One warning per table a move (SQL Server, MySQL), a rename (MySQL) or a rebuild (SQL
-/// Server) takes the grants from. A table that changes name gets `GrantsDontFollow`, named
-/// as before the run and after it (a move and a rename of one table are two ops, and a
-/// rebuild comes after both); one only rebuilt gets `RebuildDropsGrants`.
+/// One warning for each table that loses its grants to a move (SQL Server, MySQL), a
+/// rename (MySQL) or a rebuild (SQL Server). A table that changes name gets
+/// `GrantsDontFollow`, with its name before and after the run (a move and a rename of
+/// one table are two ops, and a rebuild comes after both). A table that's only rebuilt
+/// gets `RebuildDropsGrants`.
 fn grants_dropped<D: DdlDialect>(ops: &[(Op, Risk)]) -> Vec<Warning> {
-    // (name before the run, name so far, grants dropped); in phase 2 a name is held by one
-    // table at a time, and ops come sorted by phase
+    // (name before the run, name so far, grants dropped). In phase 2 only one table at a
+    // time has a given name, and the ops come sorted by phase
     let mut renamed: Vec<(QualifiedName, QualifiedName, bool)> = Vec::new();
     let mut rebuilt: Vec<QualifiedName> = Vec::new();
     for (op, _) in ops {
@@ -292,21 +298,21 @@ struct Decide<'a> {
     decisions: &'a Decisions,
     after_renames: &'a SchemaModel,
     conflicts: &'a mut Vec<Conflict>,
-    /// Tables already reported as `LargeRebuild`.
+    /// Tables we already reported as `LargeRebuild`.
     large: BTreeSet<QualifiedName>,
-    /// Tables whose masked columns were already looked at (`MaskedColumns`).
+    /// Tables whose masked columns we already looked at (`MaskedColumns`).
     masked: BTreeSet<QualifiedName>,
     /// Warnings found while deciding: masks a rebuild loses.
     warnings: Vec<Warning>,
     /// Columns that get a fill value: new ones on a table with rows, and existing ones
-    /// made NOT NULL over their NULLs.
+    /// made NOT NULL while they have NULLs.
     filled: BTreeSet<(QualifiedName, Ident)>,
-    /// `RowCount` of each table a new key is added to, by its name after the renames.
+    /// The `RowCount` of each table a new key is added to, by its name after the renames.
     rows: BTreeMap<QualifiedName, u64>,
-    /// Ops held back until the user decides. Their generated-column conflicts are still
-    /// reported, so one round shows every hard conflict.
+    /// Ops held back until the user decides. We still report their conflicts with
+    /// generated columns, so one round shows every hard conflict.
     blocked: Ops,
-    /// New keys whose names the database may have already.
+    /// New keys whose names the database may already have.
     taken: Vec<Taken>,
 }
 
@@ -326,7 +332,7 @@ impl Decide<'_> {
         let mut keep = true;
         let mut held = false;
         let mut replaced = Ops::new();
-        // Prechecks carry the names before the renames: every subject comes from the op
+        // Prechecks have the names before the renames, so we take the names from the op
         for p in &prechecks {
             let found = self.results.value(p);
             let conflict = match (p, &op) {
@@ -370,7 +376,7 @@ impl Decide<'_> {
                         continue;
                     }
                     if unreadable.is_empty() {
-                        // The rebuild goes on and loses the masks
+                        // The rebuild goes on, and it loses the masks
                         self.warnings.push(Warning::RebuildDropsMasks {
                             table: table.clone(),
                             columns: readable,
@@ -384,11 +390,11 @@ impl Decide<'_> {
                         columns: unreadable,
                     }
                 }
-                // Read before the planner runs (`names_taken`)
+                // Already read before the planner runs (`names_taken`)
                 (Precheck::NameTaken { .. }, Op::RenameTable { .. } | Op::RenameColumn { .. }) => {
                     continue;
                 }
-                // Decided once every op is known: the plan may free the name first
+                // Decided once we know every op, because the plan may free the name first
                 (
                     Precheck::NameTaken {
                         schema,
@@ -506,7 +512,8 @@ impl Decide<'_> {
                         max_len: *max_len,
                     }
                 }
-                // `prepare` drops it there; a test calling `finalize` directly may pass it
+                // `prepare` drops it on these backends, but a test that calls `finalize`
+                // directly may pass it
                 (Precheck::ZeroInKey { .. }, _) if !D::IDENTITY_RENUMBERS_ZERO => continue,
                 (Precheck::ZeroInKey { .. }, Op::AddIdentity { table, column }) => {
                     keep = false;
@@ -545,8 +552,9 @@ impl Decide<'_> {
     }
 
     /// The user's value for `table.column`, if there is one and it fits the column
-    /// (PostgreSQL decodes strictly). A column no `Param` binds to has to be filled by hand.
-    // Short-lived, like `Conflict` itself: no need to box it
+    /// (PostgreSQL is strict about types). A column no `Param` can be bound to must be
+    /// filled by hand.
+    // It doesn't live long, like `Conflict` itself, so no need to box it
     #[allow(clippy::result_large_err)]
     fn fill_value<D: DdlDialect>(
         &self,
@@ -576,12 +584,12 @@ impl Decide<'_> {
         })
     }
 
-    /// A fill writes one value on every row it touches, so a new key with any filled
+    /// A fill writes the same value on every row it touches, so a new key with a filled
     /// column can repeat as soon as there are two rows (the `Duplicates` precheck ran on
-    /// the rows before the fill). So does a new nullable column in a UNIQUE where NULLs
-    /// collide (SQL Server): NULL on every row. One row is fine; a key without a
-    /// `RowCount` counts as many rows. A fill into a column that has a UNIQUE already
-    /// is refused outright: Canyon doesn't count the empty rows.
+    /// the rows before the fill). The same happens with a new nullable column in a UNIQUE
+    /// where NULLs collide (SQL Server), because it's NULL on every row. One row is fine,
+    /// and a key without a `RowCount` counts as many rows. A fill into a column that
+    /// already has a UNIQUE is always refused, because Canyon doesn't count the empty rows.
     fn repeated_fill<D: DdlDialect>(&mut self, ops: &Ops) {
         let many = |table: &QualifiedName| self.rows.get(table).is_none_or(|&n| n > 1);
         let filled =
@@ -615,7 +623,7 @@ impl Decide<'_> {
             _ => None,
         });
         let mut found: Vec<Conflict> = found.collect();
-        // The fill runs in phase 4, while the UNIQUEs the column has are still there
+        // The fill runs in phase 4, when the column's UNIQUEs are still there
         for (table, column) in &self.filled {
             let unique = (self.after_renames.table(table))
                 .is_some_and(|t| t.unique_keys.iter().any(|u| u.columns.contains(column)));
@@ -645,8 +653,9 @@ fn unexpected(p: &Precheck, op: &Op) -> Conflict {
     ))
 }
 
-/// The value binds to the column as it is when `FillColumn` runs (phase 4, before any
-/// type change). An `Other` column here is one of the dialect's `TEXT_PARAM_TYPES`.
+/// `true` if the value fits the column. It's bound to the column as it is when
+/// `FillColumn` runs (phase 4, before any type change). An `Other` column here is one of
+/// the dialect's `TEXT_PARAM_TYPES`.
 pub(super) fn fits(value: &Param, ty: &Logical) -> bool {
     let within =
         |s: &str, max_len: Option<u32>| max_len.is_none_or(|n| s.chars().count() <= n as usize);
@@ -673,19 +682,19 @@ pub(super) fn fits(value: &Param, ty: &Logical) -> bool {
     }
 }
 
-/// What the database calls things before the plan, for phase-1 drops.
+/// The names the database has before the plan, for the drops in phase 1.
 #[derive(Clone, Copy)]
 struct Names<'a> {
     actual: &'a SchemaModel,
     old_names: &'a BTreeMap<QualifiedName, QualifiedName>,
-    /// The database's names, the tables and columns renamed (`DiffOutput::after_renames`).
+    /// The database's names, with the tables and columns renamed (`DiffOutput::after_renames`).
     after_renames: &'a SchemaModel,
-    /// `actual` once phase 2 ran: the keys renamed with their table and columns.
+    /// `actual` once phase 2 ran, with the keys renamed with their table and columns.
     renamed: &'a SchemaModel,
 }
 
-/// A `MaskedColumns` answer split into the columns the login can't read and the ones
-/// it can (`-name` / `+name`).
+/// Splits a `MaskedColumns` answer into the columns the login can't read and the ones it
+/// can (`-name` and `+name`).
 fn masked_columns(found: &[String]) -> (Vec<Ident>, Vec<Ident>) {
     let (mut unreadable, mut readable) = (Vec::new(), Vec::new());
     for column in found {
@@ -698,11 +707,11 @@ fn masked_columns(found: &[String]) -> (Vec<Ident>, Vec<Ident>) {
     (unreadable, readable)
 }
 
-/// Gives each rename the names its keys can't take (`Op::RenameTable::names_taken`):
-/// the ones its `NameTaken` prechecks found that no key of the model has (an index, a
-/// CHECK, another object). Returns `actual` once phase 2 ran, and fixes the names of the
-/// UNIQUEs the diff drops after it, which it read from `by_diff` (the same without
-/// those names).
+/// Gives each rename the names its keys can't take (`Op::RenameTable::names_taken`): the
+/// ones its `NameTaken` prechecks found that no key of the model has (an index, a CHECK,
+/// another object). Returns `actual` once phase 2 ran. It also fixes the names of the
+/// UNIQUEs the diff drops after phase 2, which the diff read from `by_diff` (the same
+/// model without those names).
 fn follow_names_taken<D: DdlDialect>(
     changes: &mut [Change],
     results: &PrecheckResults,
@@ -725,8 +734,8 @@ fn follow_names_taken<D: DdlDialect>(
             else {
                 continue;
             };
-            // The keys the rename checks the names against itself, in the same scope (a
-            // foreign key's name is per table on PostgreSQL)
+            // The keys the rename already compares the names with itself, in the same
+            // scope (on PostgreSQL a foreign key's name is per table)
             let keys: Vec<Ident> = match *foreign_key && D::FK_NAMES_PER_TABLE {
                 true => actual
                     .table(table)
@@ -747,10 +756,10 @@ fn follow_names_taken<D: DdlDialect>(
         }
         names_taken.sort();
     }
-    // Phase 2 alone: the keys stay where they are, so a key keeps its place in the
-    // table's lists (`same_key`). The SQL runs after phase 1 too, so where a dropped
-    // foreign key frees a name, the database can give a renamed key a smaller number
-    // than this model does; the plan reads only the names of keys it keeps from it
+    // Only phase 2, so the keys stay where they are and each key keeps its place in the
+    // table's lists (`same_key`). The SQL also runs after phase 1, so where a dropped
+    // foreign key frees a name, the database can give a renamed key a smaller number than
+    // this model does. The plan only reads the names of the keys it keeps from here
     let phase_2 = (changes.iter()).map(|c| &c.op).filter(|op| phase(op) == 2);
     let Ok(renamed) = apply_in_memory_for::<D>(actual, phase_2) else {
         return by_diff.clone();
@@ -771,8 +780,8 @@ fn follow_names_taken<D: DdlDialect>(
     renamed
 }
 
-/// The key of `after` at `before[i]`: the moves and renames of phase 2 never add, drop
-/// or reorder a table's keys, so a key keeps its place in the list.
+/// The key of `after` at the place of `before[i]`. The moves and renames of phase 2 never
+/// add, drop or reorder a table's keys, so a key keeps its place in the list.
 pub(crate) fn same_key<'a, K>(before: &[K], after: &'a [K], i: usize) -> Option<&'a K> {
     debug_assert_eq!(before.len(), after.len(), "a rename changed the keys");
     after.get(i)
@@ -783,8 +792,8 @@ impl Names<'_> {
         name_in_db(self.old_names, t)
     }
 
-    /// The name a key of `t` (`name` after the renames, as the dialect renames a Canyon
-    /// name with its table and columns) has in the database now.
+    /// The name a key of `t` has in the database now. `name` is its name after the renames,
+    /// the way the dialect renames a Canyon name with its table and columns.
     fn actual_fk_name(&self, t: &QualifiedName, name: &Ident) -> Ident {
         let old_t = self.old_table(t);
         let found = (self.renamed.table(t)).and_then(|r| {
@@ -797,8 +806,8 @@ impl Names<'_> {
         found.unwrap_or_else(|| name.clone())
     }
 
-    /// `None` for a name Canyon gave (any name of the key's series: the dialect names it
-    /// again), the name otherwise.
+    /// `None` for a name Canyon gave (any name of the key's series), because the dialect
+    /// names it again. The name for any other name.
     fn kept_fk_name(
         &self,
         t: &QualifiedName,
@@ -822,8 +831,8 @@ impl Names<'_> {
         (!ours).then(|| actual_name.clone())
     }
 
-    /// Drops `fk` of `t` in phase 1 and adds it back in phase 11, unless a drop of it
-    /// is planned already. `name` is the key's name in the database now.
+    /// Drops `fk` of `t` in phase 1 and adds it back in phase 11, unless a drop of it is
+    /// already planned. `name` is the key's name in the database now.
     fn cycle_fk(&self, t: &QualifiedName, name: Ident, fk: &ForeignKey, ops: &mut Ops) {
         let old_t = self.old_table(t);
         let dropped = has(
@@ -858,26 +867,27 @@ fn has(ops: &Ops, f: impl Fn(&Op) -> bool) -> bool {
     ops.iter().any(|(op, _)| f(op))
 }
 
-/// What the key checks look at: the model after the renames (real names), the names
-/// in the database now, and the tables with an entity.
+/// What the key checks look at: the model after the renames (real names), the names in
+/// the database now, and the tables with an entity.
 #[derive(Clone, Copy)]
 struct Keys<'a> {
     model: &'a SchemaModel,
     names: Names<'a>,
     managed: &'a BTreeSet<QualifiedName>,
-    /// The keys a foreign key can be added on (`Backs::adding`).
+    /// The keys a new foreign key can point to (`Backs::adding`).
     adds: Backs,
     /// The keys a foreign key the database has may use (`Backs::dropping`).
     drops: Backs,
 }
 
-/// Step 2. FK sides must keep equal types while they change (MySQL), MySQL won't add or
-/// drop an identity on a column an FK uses, SQL Server refuses `ALTER COLUMN` on a key
-/// column, and no database drops a key an FK uses: drop those keys first and add them
-/// back after. A key whose drop a foreign key that stays would block is a conflict.
+/// Step 2. Both sides of a foreign key must keep the same type while they change (MySQL),
+/// MySQL won't add or drop an identity on a column a foreign key uses, SQL Server refuses
+/// `ALTER COLUMN` on a key column, and no database drops a key a foreign key uses. So we
+/// drop those keys first and add them back after. If a foreign key that stays would
+/// block the drop of a key, that's a conflict.
 fn add_key_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut Vec<Conflict>) {
     let (model, names) = (k.model, k.names);
-    // The bool is a type change (not an identity one)
+    // The bool says it's a type change, not an identity change
     let changed: Vec<(QualifiedName, Ident, bool)> = (ops.iter())
         .filter_map(|(op, _)| match op {
             Op::AlterColumnType { table, column } => {
@@ -903,7 +913,7 @@ fn add_key_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut
         {
             let old_t = names.old_table(table);
             let canyon = |n: &Ident| *n == pk_name(&old_t) || *n == pk_name(table);
-            // Phase 6 runs after the renames: a Canyon name followed the table
+            // Phase 6 runs after the renames, and a Canyon name followed the table
             let name = match &pk.name {
                 Some(n) => pk_name_after(n, &old_t, table),
                 None => pk_name(table),
@@ -915,7 +925,7 @@ fn add_key_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut
                 },
                 Risk::Safe,
             ));
-            // The current key, identity included: the column keeps it in the database
+            // The key as it is now, with the identity, because the column keeps it in the database
             let key = PrimaryKey {
                 name: pk.name.clone().filter(|n| !canyon(n)),
                 ..pk.clone()
@@ -935,7 +945,7 @@ fn add_key_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut
                 if on_it || to_it {
                     let name = fk_ident(names, &t.name, fk);
                     if k.on_left_part(ops, fk) {
-                        // A table with an entity is left to validation
+                        // A table with an entity is left to the validation
                         if !k.managed.contains(&t.name) {
                             push_new(
                                 conflicts,
@@ -965,7 +975,7 @@ fn add_key_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut
     }
     unique_dependents::<D>(k, ops, conflicts);
 
-    // Keys pointing at a primary key that is dropped go in phase 1, before the drop
+    // Foreign keys pointing to a primary key that's dropped go in phase 1, before the drop
     let dropped: Vec<QualifiedName> = (ops.iter())
         .filter_map(|(op, _)| match op {
             Op::DropPrimaryKey { table, .. } => Some(table.clone()),
@@ -998,9 +1008,9 @@ fn add_key_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut
 }
 
 impl Keys<'_> {
-    /// `fk` uses the left part of a key of its target (MySQL 8.0 takes that), and neither
-    /// the target nor a key `ops` add can take it back: dropped, it can't come back.
-    /// Never on a backend whose two rules are the same.
+    /// `true` if `fk` uses the left part of a key of its target (MySQL 8.0 accepts that),
+    /// and neither the target nor a key that `ops` add can take it back. Once dropped, it
+    /// can't come back. Never on a backend whose two rules are the same.
     fn on_left_part(&self, ops: &Ops, fk: &ForeignKey) -> bool {
         let takes = |key: &[Ident]| self.adds.covers(key, &fk.ref_columns);
         let added = has(ops, |op| match op {
@@ -1015,11 +1025,12 @@ impl Keys<'_> {
             })
     }
 
-    /// `fk` (named `name` in the database now) of `t` stays after the plan, and no key it
-    /// can be added on (`adds`) is left once the plan ran: adding it back would fail.
-    /// On MySQL that's a whole key in the same order (1822; 8.4+ refuses the left part of
-    /// a key, 6125). A table with an entity is left to validation, which already
-    /// says what to do; a table without one gets `conflict`. `true`: don't cycle it.
+    /// `true` if `fk` of `t` (named `name` in the database now) stays after the plan, and
+    /// no key it can point to (`adds`) is left once the plan ran, so adding it back would
+    /// fail. On MySQL that key must be a whole key in the same order (1822, and 8.4+
+    /// refuses the left part of a key, 6125). A table with an entity is left to the
+    /// validation, which already says what to do. A table without one gets `conflict`.
+    /// `true` means: don't drop and add back this key.
     fn blocks(
         &self,
         ops: &Ops,
@@ -1041,7 +1052,7 @@ impl Keys<'_> {
     }
 }
 
-/// The name a UNIQUE of `table` in `after_renames` (real names) has once the renames ran.
+/// The name a UNIQUE of `table` in `after_renames` (real names) has after the renames.
 fn unique_name(names: Names<'_>, table: &QualifiedName, u: &UniqueKey) -> Ident {
     match names.after_renames.table(table) {
         Some(have) => unique_name_after_renames(names.renamed, have, u),
@@ -1056,16 +1067,17 @@ fn drops_unique(ops: &Ops, table: &QualifiedName, name: &Ident) -> bool {
     )
 }
 
-/// MySQL can't rename a foreign key. One Canyon named after its table, whose table the
-/// plan renames, goes in phase 1 and comes back in phase 11 under the new name: the
-/// checks and the key list of a failed run see the drop, and a key pointing at its own
-/// table comes back against the new name. Each add copies the table
-/// (`foreign_key_checks` on), once per key, and the key is missing from phase 1 to
-/// phase 11.
+/// MySQL can't rename a foreign key. When the plan renames a table, a key Canyon named
+/// after that table is dropped in phase 1 and comes back in phase 11 with the new name.
+/// That way the checks and the key list of a failed run see the drop, and a key pointing
+/// to its own table comes back pointing to the new name. Adding the keys copies the table
+/// (`foreign_key_checks` on). The adds of one table go in one statement, so it's copied
+/// once. The key is missing from phase 1 to phase 11.
 ///
-/// Left as they are (MySQL keeps them through the rename, under their old name): a key
-/// that couldn't come back as it was (options Canyon doesn't write, no right to alter
-/// its table), and every key of a column rename, where only the name would change.
+/// These keys are left as they are, and MySQL keeps them through the rename with their
+/// old name: a key that couldn't come back the same (options Canyon doesn't write, no
+/// right to alter its table), and every key of a column rename, where only the name
+/// would change.
 fn cycle_renamed_foreign_keys(model: &SchemaModel, names: Names<'_>, ops: &mut Ops) {
     for t in model.tables.values() {
         let old_t = names.old_table(&t.name);
@@ -1076,7 +1088,7 @@ fn cycle_renamed_foreign_keys(model: &SchemaModel, names: Names<'_>, ops: &mut O
             continue;
         };
         for fk in &t.foreign_keys {
-            // `model` keeps the database's names; the columns are the renamed ones
+            // `model` has the database's key names, and the columns are the renamed ones
             let Some(name) = &fk.name else {
                 continue;
             };
@@ -1091,8 +1103,9 @@ fn cycle_renamed_foreign_keys(model: &SchemaModel, names: Names<'_>, ops: &mut O
     }
 }
 
-/// SQL Server refuses `ALTER COLUMN` on a column a UNIQUE uses, for its type and for
-/// its nullability: the UNIQUE goes in phase 6 and comes back, same name, in phase 8.
+/// SQL Server refuses `ALTER COLUMN` on a column a UNIQUE uses, both for its type and for
+/// its nullability. So the UNIQUE goes in phase 6 and comes back with the same name in
+/// phase 8.
 fn cycle_altered_uniques(model: &SchemaModel, names: Names<'_>, ops: &mut Ops) {
     let altered: Vec<(QualifiedName, Ident)> = (ops.iter())
         .filter_map(|(op, _)| match op {
@@ -1133,11 +1146,11 @@ fn cycle_altered_uniques(model: &SchemaModel, names: Names<'_>, ops: &mut Ops) {
     }
 }
 
-/// A dropped UNIQUE takes along the foreign keys that use it, dropped in phase 1 and
-/// added back in 11: the ones pointing at it (no database drops a key a foreign key
-/// uses) and, where it may be their index (MySQL), the ones on its columns. A key
-/// pointing at it that stays needs another key on those columns after the plan, or
-/// the plan stops here: adding it back would fail.
+/// A dropped UNIQUE takes with it the foreign keys that use it. They're dropped in phase 1
+/// and added back in phase 11: the ones pointing to it (no database drops a key a foreign
+/// key uses), and where it may be their index (MySQL), the ones on its columns. A key
+/// pointing to it that stays needs another key on those columns after the plan.
+/// Otherwise the plan stops here, because adding it back would fail.
 fn unique_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut Vec<Conflict>) {
     let (model, names) = (k.model, k.names);
     let dropped: Vec<(QualifiedName, UniqueKey)> = (ops.iter())
@@ -1153,7 +1166,7 @@ fn unique_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut 
     for (table, u) in &dropped {
         for t in model.tables.values() {
             for fk in &t.foreign_keys {
-                // MySQL lets a key point at the left part of an index
+                // MySQL lets a key point to the left part of an index
                 let to_it = fk.ref_table == *table
                     && Backs::dropping::<D>().covers(&u.columns, &fk.ref_columns);
                 let on_it = D::UNIQUE_MAY_BACK_FOREIGN_KEYS
@@ -1177,7 +1190,8 @@ fn unique_dependents<D: DdlDialect>(k: Keys<'_>, ops: &mut Ops, conflicts: &mut 
     }
 }
 
-/// The foreign key `name` of `t` is still there after the plan: not dropped, or added back.
+/// `true` if the foreign key `name` of `t` is still there after the plan: not dropped, or
+/// added back.
 fn stays(names: Names<'_>, ops: &Ops, t: &QualifiedName, name: &Ident, fk: &ForeignKey) -> bool {
     let old_t = names.old_table(t);
     let dropped = has(
@@ -1191,8 +1205,8 @@ fn stays(names: Names<'_>, ops: &Ops, t: &QualifiedName, name: &Ident, fk: &Fore
     !dropped || added
 }
 
-/// `table` has a primary key or a UNIQUE a key on `columns` can be added on
-/// (`k.adds`) once the plan ran.
+/// `true` if, once the plan ran, `table` has a primary key or a UNIQUE that a foreign key
+/// to `columns` can point to (`k.adds`).
 fn key_after(k: &Keys<'_>, ops: &Ops, table: &QualifiedName, columns: &[Ident]) -> bool {
     let (model, names) = (k.model, k.names);
     let on = |key: &[Ident]| k.adds.covers(key, columns);
@@ -1214,27 +1228,27 @@ fn key_after(k: &Keys<'_>, ops: &Ops, table: &QualifiedName, columns: &[Ident]) 
     pk_now || unique_now || added
 }
 
-/// A new key whose name the database may have already, from a `NameTaken` precheck (or
-/// a foreign key the planner adds back, which none asked about: `found` empty).
+/// A new key whose name the database may already have, from a `NameTaken` precheck. Or a
+/// foreign key the planner adds back, which no precheck asked about, so `found` is empty.
 struct Taken {
     /// The phase of the op that adds it.
     phase: u8,
     schema: Option<Ident>,
-    /// The names Canyon tries in turn; only its own for a key with a name.
+    /// The names Canyon tries, one after the other. Only its own name for a key with a name.
     names: KeyNames,
-    /// The ones of them the database has now (as it spells them).
+    /// Which of them the database has now, spelled like the database spells them.
     found: Vec<String>,
     table: QualifiedName,
     /// `table` as the database has it now.
     old_table: QualifiedName,
     foreign_key: bool,
-    /// A new foreign key's columns as the database has them now (`Precheck::NameTaken`);
-    /// empty when not known.
+    /// The columns of a new foreign key as the database has them now
+    /// (`Precheck::NameTaken`). Empty when we don't know them.
     columns: Vec<Ident>,
 }
 
-/// How many keys of `schema` in `m` (of `table` only, when given) are called `name`
-/// (Canyon's name when they have none).
+/// How many keys of `schema` in `m` (only of `table`, when given) are called `name`. A key
+/// without name counts with Canyon's name.
 fn named(
     m: &SchemaModel,
     schema: &Option<Ident>,
@@ -1248,18 +1262,18 @@ fn named(
         .count()
 }
 
-/// The name each new key gets: the first one Canyon tries that the database doesn't
-/// have when the key is added (the ops before it may free one) and no other key has
-/// once the plan ran. One other than the first is a warning (`<table>_<columns>_2_fkey`,
-/// `_3_`, … with no limit but the identifier length; up to `_9_` for names cut with a
-/// hash); none free is a conflict. Foreign keys the planner adds back are checked
-/// against the model only: no precheck asked about them.
+/// The name each new key gets: the first one Canyon tries that the database doesn't have
+/// when the key is added (the ops before it may free one), and that no other key has once
+/// the plan ran. A name other than the first gets a warning (`<table>_<columns>_2_fkey`,
+/// `_3_`, ... with no limit except the name length, and up to `_9_` for names cut with a
+/// hash). No free name is a conflict. The foreign keys the planner adds back are only
+/// checked against the model, because no precheck asked about them.
 fn free_names<D: DdlDialect>(
     actual: &SchemaModel,
     ops: &mut Ops,
     mut taken: Vec<Taken>,
 ) -> (Vec<Conflict>, Vec<Warning>) {
-    // Owned: the names below are written into `ops` while these are read
+    // Cloned, because we write the names into `ops` below while we read these
     let mut sorted: Vec<Op> = ops.iter().map(|(op, _)| op.clone()).collect();
     sorted.sort_by(|a, b| order(a).cmp(&order(b)));
     let after = apply_in_memory_for::<D>(actual, &sorted).ok();
@@ -1288,15 +1302,16 @@ fn free_names<D: DdlDialect>(
     let mut chosen: Vec<(Option<Ident>, Ident)> = Vec::new();
     let (mut conflicts, mut warnings) = (Vec::new(), Vec::new());
     for t in taken {
-        // A foreign key's name is per table on PostgreSQL
+        // On PostgreSQL a foreign key's name is per table
         let per_table = t.foreign_key && D::FK_NAMES_PER_TABLE;
         let scope = per_table.then_some(&t.table);
-        // `actual` has the table under its old name
+        // `actual` has the table with its old name
         let old_scope = per_table.then_some(&t.old_table);
-        // The database before the key's phase, built once per key
+        // The database before the key's phase, built once for each key
         let before = std::cell::OnceCell::new();
-        // MySQL keeps a dropped foreign key's index under its name: the name stays taken
-        // on its table unless the new key can use that index (it starts with its columns)
+        // MySQL keeps the index of a dropped foreign key, with the key's name. So the name
+        // stays taken on its table, unless the new key can use that index (the index starts
+        // with its columns)
         let index_stays = |name: &Ident| {
             D::FOREIGN_KEY_LEAVES_INDEX
                 && actual.table(&t.old_table).is_some_and(|have| {
@@ -1320,18 +1335,18 @@ fn free_names<D: DdlDialect>(
         };
         let found: Vec<Ident> = t.found.iter().map(|n| Ident::from_catalog(n)).collect();
         let free = |n: u32, name: &Ident| {
-            // The server compares names its own way: ignoring case is the safe side
+            // The server compares names its own way, so ignoring case is the safe choice
             let in_db = found.iter().any(|f| same_ignoring_case(f, name));
             if in_db && !freed(name) {
                 return false;
             }
-            // The key itself holds the first name once the plan ran
+            // Once the plan ran, the key itself has the first name
             let held = after
                 .as_ref()
                 .map_or(0, |m| named(m, &t.schema, scope, name));
             held <= usize::from(n == 1) && !chosen.contains(&(t.schema.clone(), name.clone()))
         };
-        // Names that can be taken: in the database, held by a key, or chosen already
+        // Names that can be taken: in the database, used by a key, or already chosen
         let taken = found.len()
             + after
                 .as_ref()
@@ -1392,16 +1407,16 @@ fn rename_key(op: &mut Op, table: &QualifiedName, first: &Ident, name: &Ident) {
     }
 }
 
-/// A key's name in the database now. `after_renames` keeps the real names.
+/// A key's name in the database now. `after_renames` has the real names.
 fn fk_ident(names: Names<'_>, t: &QualifiedName, fk: &ForeignKey) -> Ident {
     fk_name_of(&names.old_table(t), fk)
 }
 
-/// Step 4: a foreign key the plan drops and adds back (a cycle: what it uses changes)
-/// has to come back as it was. Canyon doesn't write its options, can't touch a table it
-/// may not alter, and can't change the columns of a table without an entity to follow a
-/// type change of what they point at. Any of those stops the plan before it runs: on
-/// MySQL a failed add would leave the key dropped.
+/// Step 4: a foreign key the plan drops and adds back (because what it uses changes) must
+/// come back the same. Canyon doesn't write its options, can't touch a table it isn't
+/// allowed to alter, and can't change the columns of a table without an entity to follow
+/// a type change of what they point to. Any of those stops the plan before it runs,
+/// because on MySQL a failed add would leave the key dropped.
 fn not_restorable(k: Keys<'_>, ops: &Ops) -> Vec<Conflict> {
     let mut found = Vec::new();
     for (op, _) in ops {
@@ -1414,7 +1429,7 @@ fn not_restorable(k: Keys<'_>, ops: &Ops) -> Vec<Conflict> {
             reason,
         };
         let managed = k.managed.contains(table);
-        // Without the right to alter the table nothing else about the key matters
+        // Without the right to alter the table, nothing else about the key matters
         if key.extra.no_alter {
             found.push(conflict(NotRestorable::NoAlter));
         } else if let Some(options) = &key.extra.options {
@@ -1452,11 +1467,12 @@ fn not_restorable(k: Keys<'_>, ops: &Ops) -> Vec<Conflict> {
     found
 }
 
-/// Step 3: ops the dialect can only do by rebuilding (SQL Server identity) become one
-/// `RebuildTable` per table, from the table as it is after phase 8. Every FK on it or
-/// pointing at it is dropped before and added back after. The rebuild brings back the
-/// primary key and the UNIQUE constraints only: a key pointing at columns the catalog
-/// shows no key on (a unique index) can't be added back, and goes to `lost`.
+/// Step 3: ops the dialect can only do with a rebuild (SQL Server identity) become one
+/// `RebuildTable` for each table, built from the table as it is after phase 8. Every
+/// foreign key on it or pointing to it is dropped before and added back after. The
+/// rebuild only brings back the primary key and the UNIQUE constraints. A key pointing to
+/// columns where the catalog shows no key (a unique index) can't be added back, so it
+/// goes to `lost`.
 fn substitute_rebuilds<D: DdlDialect>(
     k: Keys<'_>,
     ops: &mut Ops,
@@ -1479,23 +1495,23 @@ fn substitute_rebuilds<D: DdlDialect>(
         .filter(|op| phase(op) <= 8)
         .collect();
     early.sort_by(|a, b| order(a).cmp(&order(b)));
-    // From the database as it is: `after_renames` would apply the renames twice
+    // From the database as it is, because `after_renames` would apply the renames twice
     let state = apply_in_memory_for::<D>(names.actual, early.iter().copied())?;
-    // The database's keys under the names after the renames, before any key changes
+    // The database's keys with the names after the renames, before any key changes
     let renamed = (early.iter().copied()).filter(|op| phase(op) <= 2);
     let renamed = apply_in_memory_for::<D>(names.actual, renamed)?;
-    // The first table that can't be rebuilt; the others still are, for the conflicts
+    // The first table that can't be rebuilt. We still rebuild the others, for the conflicts
     let mut failed = None;
     for name in tables {
         let Some(mut from) = state.table(&name).cloned() else {
             failed.get_or_insert_with(|| format!("table `{name}` is gone before its rebuild"));
             continue;
         };
-        // A key pointing at columns the catalog shows no key on uses a unique index
+        // A key pointing to columns where the catalog shows no key uses a unique index
         let keyed = |t: Option<&TableDef>, columns: &[Ident]| {
             t.is_some_and(|t| t.backs(columns, Backs::Exact))
         };
-        // Every key still there after the plan, the ones cycled before this one too
+        // Every key still there after the plan, also the ones dropped and added back before this one
         let pointing = (k.model.tables.values())
             .flat_map(|t| t.foreign_keys.iter().map(move |fk| (&t.name, fk)))
             .filter(|(t, fk)| {
@@ -1515,8 +1531,8 @@ fn substitute_rebuilds<D: DdlDialect>(
         for t in state.tables.values() {
             for fk in &t.foreign_keys {
                 if fk.ref_table == name || t.name == name {
-                    // `k.model` keeps the database's names (a column rename renamed
-                    // a Canyon name in `state`)
+                    // `k.model` has the database's names (in `state` a column rename
+                    // already renamed a Canyon name)
                     let in_db = (k.model.table(&t.name))
                         .and_then(|m| m.foreign_keys.iter().find(|x| x.same_structure(fk)));
                     let actual_name = match in_db {
@@ -1528,8 +1544,8 @@ fn substitute_rebuilds<D: DdlDialect>(
             }
         }
         from.foreign_keys.clear();
-        // The identity the removed ops ask for: on if any adds it (a key moving to another
-        // column drops it from one and adds it to the other)
+        // The identity the removed ops ask for. It's on if any of them adds it (a key that
+        // moves to another column drops it from one and adds it to the other)
         let want = removed
             .iter()
             .any(|(op, _)| matches!(op, Op::AddIdentity { table, .. } if *table == name));
@@ -1559,8 +1575,8 @@ fn substitute_rebuilds<D: DdlDialect>(
     failed.map_or(Ok(()), Err)
 }
 
-/// Generated columns, with the table as the unit (the model doesn't know which columns
-/// one uses): never let through a change the database would refuse.
+/// Generated columns, looked at per table, because the model doesn't know which columns
+/// one uses. Never let through a change the database would refuse.
 fn generated_conflicts<D: DdlDialect>(
     state: &SchemaModel,
     ops: &Ops,
@@ -1569,7 +1585,7 @@ fn generated_conflicts<D: DdlDialect>(
 ) {
     let mut found = Vec::new();
     for (op, _) in blocked {
-        // A rebuild the user hasn't confirmed yet: it would hit the same wall
+        // A rebuild the user hasn't confirmed yet would have the same problem
         if D::needs_rebuild(op)
             && let Some(table) = op.table()
             && let Some(c) =
@@ -1623,7 +1639,7 @@ fn generated_conflicts<D: DdlDialect>(
                 });
             }
             Op::DropColumn { .. } => {}
-            // An UPDATE can't write a generated column on any of the three
+            // On all three backends an UPDATE can't write a generated column
             Op::FillColumn { .. } if c.extra.generated => found.push(Conflict::GeneratedColumn {
                 table,
                 column,
@@ -1651,10 +1667,10 @@ fn generated_conflicts<D: DdlDialect>(
     push_new(out, found);
 }
 
-/// The keys a plan drops and adds back where an add copies the table (MySQL), checked
+/// The keys a plan drops and adds back, where an add copies the table (MySQL), checked
 /// with what `prepare` asked about them (`add_back_prechecks`).
 struct AddedBack<'a> {
-    /// The keys the code adds (not added back).
+    /// The new keys from the code, which aren't added back.
     asked: &'a [(QualifiedName, ForeignKey)],
     old_names: &'a BTreeMap<QualifiedName, QualifiedName>,
     results: &'a PrecheckResults,
@@ -1673,8 +1689,8 @@ impl AddedBack<'_> {
         })
     }
 
-    /// One per table with more rows than `rebuild_confirm_rows` that hasn't been
-    /// confirmed: each add copies it.
+    /// One conflict for each table with more rows than `rebuild_confirm_rows` that isn't
+    /// confirmed, because adding the keys copies it.
     fn large_copies(&self, ops: &Ops) -> Vec<Conflict> {
         let mut tables: Vec<&QualifiedName> = self.keys(ops).map(|(t, _)| t).collect();
         tables.sort();
@@ -1694,7 +1710,8 @@ impl AddedBack<'_> {
             .collect()
     }
 
-    /// Asked under the target's name when the key is added (grants stay with a name).
+    /// Asked with the name the target has when the key is added, because grants stay with
+    /// a name.
     fn no_references(&self, ops: &Ops) -> Vec<Warning> {
         self.keys(ops)
             .filter(|(_, key)| {
@@ -1709,9 +1726,10 @@ impl AddedBack<'_> {
     }
 }
 
-/// Where restating a column writes its default again (MySQL `MODIFY`): a literal default
-/// the new type can't hold stops the type change halfway (1067), and a default the
-/// catalog hides is dropped. Both are known before anything runs.
+/// Where writing a column again also writes its default again (MySQL `MODIFY`). A literal
+/// default the new type can't hold would stop the type change in the middle of the run
+/// (1067), and a default the catalog hides would be dropped. We know both before anything
+/// runs.
 fn default_conflicts(state: &SchemaModel, ops: &Ops, out: &mut Vec<Conflict>) {
     let mut found = Vec::new();
     for (op, _) in ops {
@@ -1720,7 +1738,7 @@ fn default_conflicts(state: &SchemaModel, ops: &Ops, out: &mut Vec<Conflict>) {
             Op::SetNotNull { table, column } | Op::DropNotNull { table, column } => {
                 (table, column, None)
             }
-            // A MODIFY too, but an AUTO_INCREMENT column has no default to lose
+            // These are a MODIFY too, but an AUTO_INCREMENT column has no default to lose
             Op::AddIdentity { .. } | Op::DropIdentity { .. } => continue,
             _ => continue,
         };
@@ -1751,15 +1769,18 @@ fn default_conflicts(state: &SchemaModel, ops: &Ops, out: &mut Vec<Conflict>) {
     push_new(out, found);
 }
 
-/// A literal default MySQL takes for a column of type `ty` in a `MODIFY`, by what it
-/// refuses with 1067 (probed on 8.0.16 and 9.x):
-/// - text: no longer than the length (trailing spaces don't count, MySQL cuts them);
-/// - integer and `bool` (`tinyint(1)`): a number, spaces around it allowed, that rounds
-///   into the range (`'1.5'` and `'1e3'` pass, `''` and `'12abc'` don't);
-/// - date and timestamp: one written `YYYY-MM-DD…` must be a real date (a zero date or
-///   a zero part is left to the session's `sql_mode`), and one with no digit at all is
-///   refused; time: one with no digit is refused. MySQL reads many other
-///   forms (`'20240102'`, `'838:59:59'`): those pass, the database has the last word.
+/// `true` for a literal default MySQL accepts for a column of type `ty` in a `MODIFY`,
+/// based on what it refuses with 1067 (probed on 8.0.16 and 26.7):
+/// - Text: not longer than the length. Trailing spaces don't count, MySQL cuts them.
+/// - Integer and `bool` (`tinyint(1)`): a number, with spaces around it allowed, that
+///   rounds into the range (`'1.5'` and `'1e3'` pass, `''` and `'12abc'` don't).
+/// - Date and timestamp: a value written `YYYY-MM-DD…` must be a real date (a zero date or
+///   a zero part is left to the session's `sql_mode`), and a value without any digit is
+///   refused.
+/// - Time: a value without any digit is refused.
+///
+/// MySQL reads many other forms (`'20240102'`, `'838:59:59'`). Those pass, and the
+/// database has the last word.
 fn literal_fits(value: &str, ty: SqlType) -> bool {
     let range = |min: i128, max: i128| {
         let v = value.trim();
@@ -1787,7 +1808,7 @@ fn literal_fits(value: &str, ty: SqlType) -> bool {
                 b[4] == b'-' && b[7] == b'-' && d.bytes().filter(u8::is_ascii_digit).count() == 8
             });
             match dashed {
-                // A zero date or zero part: the session's `sql_mode` decides
+                // A zero date or a zero part: the session's `sql_mode` decides
                 Some(d)
                     if [&d[..4], &d[5..7], &d[8..]]
                         .iter()
@@ -1806,7 +1827,7 @@ fn literal_fits(value: &str, ty: SqlType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    // Each test is gated by the backends it names: with fewer backends some helpers go unused
+    // Each test only builds with the backends it names, so with fewer backends some helpers aren't used
     #![cfg_attr(
         not(all(feature = "postgres", feature = "mssql", feature = "mysql")),
         allow(dead_code, unused_imports)
@@ -1911,7 +1932,7 @@ mod tests {
         )
         .unwrap_or_else(|c| panic!("{c:?}"))
     }
-    /// `<phase> <describe>` per op, with the order checked.
+    /// `<phase> <describe>` for each op, and checks the order.
     fn lines(plan: &Plan) -> Vec<String> {
         let phases: Vec<u8> = plan.ops.iter().map(|p| p.phase).collect();
         assert!(phases.is_sorted(), "{phases:?}");
@@ -1981,7 +2002,7 @@ mod tests {
     #[cfg(all(feature = "postgres", feature = "mssql"))]
     #[test]
     fn a_dropped_unique_takes_the_foreign_keys_to_it_along() {
-        // Another UNIQUE on `code` stays: the key goes back on it
+        // Another UNIQUE on `code` stays, so the key goes back on it
         let have = models(vec![
             hand_unique(introspected(details(true)), "details_code_hand", &["code"]),
             introspected(entries()),
@@ -2002,7 +2023,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn a_unique_a_foreign_key_still_needs_is_a_conflict() {
-        // `entries` has no entity: its key stays, and nothing else holds `code` unique
+        // `entries` has no entity, so its key stays, and nothing else keeps `code` unique
         let have = models(vec![introspected(details(true)), introspected(entries())]);
         let want = models(vec![details(false)]);
         let err = run::<PgDialect>(
@@ -2056,7 +2077,7 @@ mod tests {
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn sql_server_drops_and_adds_back_a_unique_around_a_column_change() {
-        // A type change on Canyon's unique, NOT NULL on a hand-made one
+        // A type change on Canyon's UNIQUE, and NOT NULL on a hand-made one
         let t = |code: SqlType, nick_null: bool| {
             let t = TableDef::builder("T", "t")
                 .column("id", Int, false)
@@ -2086,7 +2107,7 @@ mod tests {
                 "8 add unique constraint to t (nick)",
             ]
         );
-        // Added back under the names they had
+        // Added back with the names they had
         let names: Vec<_> = (plan.ops.iter())
             .filter_map(|p| match &p.op {
                 Op::AddUnique { key, .. } => key.name.as_ref().map(ToString::to_string),
@@ -2098,7 +2119,7 @@ mod tests {
             names.contains(&"t_code_ukey".to_owned())
                 && names.contains(&"UQ__t__1A2B3C4D".to_owned())
         );
-        // PostgreSQL and MySQL keep the unique through both
+        // PostgreSQL and MySQL keep the UNIQUE through both changes
         for plan in [ok::<PgDialect>(&want, &have), ok::<MySql>(&want, &have)] {
             assert_eq!(
                 lines(&plan),
@@ -2167,7 +2188,7 @@ mod tests {
     #[cfg(all(feature = "postgres", feature = "mssql"))]
     #[test]
     fn a_fill_into_a_column_with_a_unique_is_a_conflict() {
-        // The UPDATE runs while the UNIQUE is there: every NULL row gets one value
+        // The UPDATE runs while the UNIQUE is there, and every NULL row gets the same value
         let t = |nullable: bool| {
             let t = plain("t", &[("id", Int, false), ("code", Int, nullable)]);
             hand_unique(t, "t_code_hand", &["code"])
@@ -2196,7 +2217,7 @@ mod tests {
                 }]
             );
         }
-        // No NULLs, no fill
+        // No NULLs, so no fill
         assert!(run::<PgDialect>(&want, &have, &PrecheckResults::default(), &decisions).is_ok());
     }
 
@@ -2250,7 +2271,7 @@ mod tests {
         );
     }
 
-    /// `t0`'s key moves from `id_old` to `id`; `s1.t1` (no entity) points at `id_old`.
+    /// The key of `t0` moves from `id_old` to `id`, and `s1.t1` (no entity) points to `id_old`.
     fn moved_key(keep_old_column: bool, hand_on_old: bool) -> (SchemaModel, SchemaModel) {
         let t0 = |pk: &str, with_old: bool| {
             let mut b = TableDef::builder("E0", "t0");
@@ -2382,7 +2403,7 @@ mod tests {
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn a_foreign_key_left_with_the_old_type_is_not_cycled() {
-        // `t0.id_old` (the key `s1.t1.id` points at) becomes bigint; `s1.t1` has no entity
+        // `t0.id_old` (the key `s1.t1.id` points to) becomes bigint, and `s1.t1` has no entity
         let (_, have) = moved_key(true, false);
         let want = models(vec![
             TableDef::builder("E0", "t0")
@@ -2414,8 +2435,8 @@ mod tests {
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn a_managed_foreign_key_with_options_is_not_cycled() {
-        // Both sides become bigint: the key between them has to go and come back, and
-        // Canyon would add it back without ON DELETE CASCADE
+        // Both sides become bigint, so the key between them has to be dropped and added
+        // back, and Canyon would add it back without ON DELETE CASCADE
         let mut have_player = introspected(player());
         have_player.foreign_keys[0].extra.options = Some("ON DELETE CASCADE".into());
         let have = models(vec![introspected(league()), have_player]);
@@ -2452,7 +2473,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn a_foreign_key_dropped_for_good_is_not_added_back() {
-        // A managed key the model no longer has: dropped, never added back
+        // A managed key the model doesn't have anymore: dropped, never added back
         let mut have_player = introspected(player());
         have_player.foreign_keys[0].extra.options = Some("ON DELETE CASCADE".into());
         let have = models(vec![introspected(league()), have_player]);
@@ -2468,7 +2489,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn a_managed_foreign_key_to_a_dropped_unique_is_left_to_validation() {
-        // `entries` has an entity: validation says what to do, the planner adds nothing
+        // `entries` has an entity, so the validation says what to do and the planner adds nothing
         let have = models(vec![introspected(details(true)), introspected(entries())]);
         let want = models(vec![details(false), entries()]);
         let conflicts = crate::planning::validate::<PgDialect>(&want, &have);
@@ -2492,7 +2513,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn a_column_rename_renames_canyon_uniques_so_the_name_is_free_again() {
-        // `slug` becomes `handle` (unique kept); a new `slug` gets its own unique
+        // `slug` becomes `handle` and keeps its UNIQUE, and a new `slug` gets its own UNIQUE
         let t = |cols: &[&str]| {
             let mut b = TableDef::builder("T", "t")
                 .column("id", Int, false)
@@ -2531,8 +2552,9 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn a_freed_name_stays_free_when_the_plan_also_cycles_a_key() {
-        // `t.slug` → `handle` frees `t_slug_ukey` for a new `slug`; elsewhere an undeclared
-        // `_ukey` goes and `entries`' key is cycled onto the hand-made unique left
+        // `t.slug` → `handle` frees `t_slug_ukey` for a new `slug`. In another table an
+        // undeclared `_ukey` goes, and the key of `entries` is dropped and added back on
+        // the hand-made UNIQUE that's left
         let t = |cols: &[&str]| {
             let mut b = TableDef::builder("T", "t")
                 .column("id", Int, false)
@@ -2575,7 +2597,7 @@ mod tests {
     #[cfg(feature = "mysql")]
     #[test]
     fn mysql_foreign_keys_on_a_left_prefix_of_a_changing_primary_key() {
-        // `x.da` points at `t(a)`, the left part of the key `(a, b)` that becomes `(a, c)`
+        // `x.da` points to `t(a)`, the left part of the key `(a, b)` that becomes `(a, c)`
         let t = |second: &str| {
             let mut b = TableDef::builder("T", "t");
             for c in ["a", "b", "c"] {
@@ -2596,8 +2618,8 @@ mod tests {
         });
         let have = models(vec![introspected(t("b")), introspected(x)]);
         let want = models(vec![t("c")]);
-        // MySQL 8.4+ refuses to add it back on the left part of `(a, c)` (6125, and the
-        // drop before it can't be rolled back): a conflict, on every version
+        // MySQL 8.4+ refuses to add it back on the left part of `(a, c)` (6125), and the
+        // drop before it can't be rolled back. So it's a conflict on every version
         let allow = Decisions::from_config(true, u64::MAX);
         assert_eq!(
             run::<MySql>(&want, &have, &PrecheckResults::default(), &allow).unwrap_err(),
@@ -2612,8 +2634,8 @@ mod tests {
     #[cfg(feature = "mysql")]
     #[test]
     fn mysql_foreign_keys_on_a_left_prefix_come_back_only_on_a_whole_key() {
-        // `x.da` points at `details(a)` through `(a, b)`; `(a, b)` goes and `(a, c)` is
-        // left: MySQL 8.4+ won't add the key back on the left part of `(a, c)`
+        // `x.da` points to `details(a)` through `(a, b)`. `(a, b)` goes and `(a, c)` is
+        // left, but MySQL 8.4+ won't add the key back on the left part of `(a, c)`
         let details = |b: bool| {
             let mut t = plain(
                 "details",
@@ -2650,9 +2672,9 @@ mod tests {
     #[cfg(feature = "mysql")]
     #[test]
     fn mysql_a_type_change_cycles_a_key_on_a_left_part_only_if_it_comes_back() {
-        // `x.da` points at `details(a)` through `(a, c)` (MySQL 8.0 took it); `a` takes
-        // `x.da`'s type, so the key is dropped and added back: MySQL won't add it back on
-        // the left part of `(a, c)`
+        // `x.da` points to `details(a)` through `(a, c)` (MySQL 8.0 accepted it). `a` gets
+        // the type of `x.da`, so the key is dropped and added back, but MySQL won't add it
+        // back on the left part of `(a, c)`
         let details = |ty: SqlType| {
             let t = plain(
                 "details",
@@ -2682,7 +2704,7 @@ mod tests {
                 },
             }]
         );
-        // The same plan adds a UNIQUE on `a` before the key comes back: it can
+        // The same plan adds a UNIQUE on `a` before the key comes back, so it can come back
         let mut with_unique = details(BigInt);
         with_unique.unique_keys.push(UniqueKey {
             name: None,
@@ -2695,8 +2717,8 @@ mod tests {
     #[cfg(all(feature = "postgres", feature = "mysql"))]
     #[test]
     fn mysql_foreign_keys_come_back_only_on_a_key_in_the_same_order() {
-        // `x (da, db)` points at `details (a, b)`; Canyon's `(a, b)` goes and a hand-made
-        // `(b, a)` is left: PostgreSQL adds the key back on it, MySQL refuses (1822)
+        // `x (da, db)` points to `details (a, b)`. Canyon's `(a, b)` goes and a hand-made
+        // `(b, a)` is left. PostgreSQL adds the key back on it, MySQL refuses (1822)
         let details = |keys: bool| {
             let t = plain(
                 "details",
@@ -2740,8 +2762,8 @@ mod tests {
     #[cfg(feature = "mssql")]
     #[test]
     fn a_rebuild_sees_the_foreign_keys_cycled_before_it() {
-        // `e2` (no entity) points at `code` through a unique index; `code` changes type
-        // (the key is cycled for it) and the table is rebuilt
+        // `e2` (no entity) points to `code` through a unique index. `code` changes type
+        // (the key is dropped and added back for it) and the table is rebuilt
         let keyed = |generated, code: SqlType| {
             TableDef::builder("Details", "details")
                 .column("id", Int, false)
@@ -2785,7 +2807,7 @@ mod tests {
     #[cfg(feature = "mysql")]
     #[test]
     fn mysql_foreign_keys_on_a_left_prefix_of_a_dropped_unique() {
-        // InnoDB lets `x.da` reference `details(a)` through the index `(a, b)`
+        // InnoDB lets `x.da` point to `details(a)` through the index `(a, b)`
         let details = |b: bool, hand_a: bool| {
             let mut t = plain("details", &[("id", Int, false), ("a", Int, false)]);
             if b {
@@ -2821,7 +2843,7 @@ mod tests {
                 referenced_by: q("x"),
             }]
         );
-        // Another unique keeps `a` covered: the key goes round the drop
+        // Another UNIQUE still covers `a`, so the key is dropped and added back around the drop
         let have = models(vec![introspected(details(true, true)), introspected(x)]);
         let want = models(vec![details(false, true)]);
         let plan = run::<MySql>(&want, &have, &found, &allow).unwrap_or_else(|c| panic!("{c:?}"));
@@ -2875,7 +2897,7 @@ mod tests {
                 used: id("details_code_3_ukey"),
             }]
         );
-        // No limit at 9; the smallest free number wins, gaps too
+        // No limit at 9. The smallest free number wins, also in a gap
         let names: Vec<String> = std::iter::once("details_code_ukey".to_owned())
             .chain(
                 (2..=11)
@@ -2892,11 +2914,11 @@ mod tests {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let plan = run::<PgDialect>(&want, &have, &code_names_taken(&names), &d).unwrap();
         assert_eq!(unique_names(&plan), [Some(id("details_code_12_ukey"))]);
-        // The server may spell it in another case (SQL Server, MySQL)
+        // The server may spell it in other case (SQL Server, MySQL)
         let plan =
             run::<MsSql>(&want, &have, &code_names_taken(&["DETAILS_CODE_UKEY"]), &d).unwrap();
         assert_eq!(unique_names(&plan), [Some(id("details_code_2_ukey"))]);
-        // A new table's inline UNIQUE too
+        // The same for the UNIQUE inside a new table
         let fresh = SchemaModel::default();
         let plan = run::<MsSql>(&want, &fresh, &code_names_taken(&taken[..1]), &d).unwrap();
         assert_eq!(unique_names(&plan), [Some(id("details_code_2_ukey"))]);
@@ -2941,7 +2963,7 @@ mod tests {
     #[cfg(feature = "mysql")]
     #[test]
     fn every_name_of_a_series_cut_with_a_hash_taken_is_a_conflict() {
-        // Over the identifier limit with `_2_`: the fixed list of 9 cut names
+        // With `_2_` it goes over the name length limit, so we use the fixed list of 9 cut names
         let table = q(&"t".repeat(60));
         let series = fk_names(&table, &[id("league")]);
         assert!(series.like_pattern().is_none());
@@ -2985,7 +3007,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn a_fallback_name_another_new_key_holds_is_skipped() {
-        // `t` gets keys on `a` and on `a_2`; `t_a_fkey` is taken in the database, and
+        // `t` gets keys on `a` and on `a_2`. `t_a_fkey` is taken in the database, and
         // `t_a_2_fkey` is the other key's own name
         let mut want = plain(
             "t",
@@ -3024,7 +3046,7 @@ mod tests {
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn foreign_key_names_are_per_table_on_postgres_only() {
-        // `other` has a key named `player_league_fkey` already
+        // `other` already has a key named `player_league_fkey`
         let mut other = plain("other", &[("id", Int, false), ("league", Int, true)]);
         other.foreign_keys.push(ForeignKey {
             name: Some(id("player_league_fkey")),
@@ -3099,8 +3121,8 @@ mod tests {
     #[cfg(feature = "mysql")]
     #[test]
     fn a_foreign_key_added_back_under_a_new_name_skips_a_name_the_model_has() {
-        // MySQL renames `player` to `players`; another table's key is called
-        // `players_league_fkey` already (MySQL names keys per database)
+        // MySQL renames `player` to `players`, and a key of another table is already called
+        // `players_league_fkey` (on MySQL key names are per database)
         let mut other = plain("other", &[("id", Int, false), ("league", Int, true)]);
         other.foreign_keys.push(ForeignKey {
             name: Some(id("players_league_fkey")),
@@ -3124,7 +3146,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn a_unique_name_the_plan_frees_first_is_not_taken() {
-        // `old` goes to `details2`, its unique with it; a new `old` wants the old name
+        // `old` goes to `details2` with its UNIQUE, and a new `old` wants the old name
         let mut old = details(true);
         old.name = q("old");
         let have = models(vec![introspected(old.clone())]);
@@ -3136,14 +3158,14 @@ mod tests {
             ..Renames::default()
         };
         let out = diff_of(&want, &have, &renames);
-        // The new table's UNIQUE (the rename asks about `details2_code_ukey`)
+        // The UNIQUE of the new table (the rename asks about `details2_code_ukey`)
         let asked: Vec<Precheck> = (out.changes.iter())
             .filter(|c| matches!(c.op, Op::CreateTable(_)))
             .flat_map(|c| c.prechecks.clone())
             .filter(|p| matches!(p, Precheck::NameTaken { .. }))
             .collect();
         assert_eq!(asked.len(), 1, "{asked:?}");
-        // The database has `old_code_ukey` now: the rename frees it
+        // The database has `old_code_ukey` now, and the rename frees it
         let found = names_found(&[(asked[0].clone(), &["old_code_ukey"])]);
         assert!(finalize::<PgDialect>(out, &found, &Decisions::default(), Vec::new()).is_ok());
     }
@@ -3151,8 +3173,8 @@ mod tests {
     #[cfg(all(feature = "postgres", feature = "mssql"))]
     #[test]
     fn a_name_another_table_holds_stays_taken_for_a_postgres_rename() {
-        // `other` has a key named `players_league_fkey` by hand; the database answers
-        // that name for the renamed table's foreign key
+        // `other` has a hand-made key named `players_league_fkey`, and the database returns
+        // that name for the foreign key of the renamed table
         let mut other = plain("other", &[("id", Int, false), ("league", Int, true)]);
         other.foreign_keys.push(ForeignKey {
             name: Some(id("players_league_fkey")),
@@ -3181,12 +3203,12 @@ mod tests {
                 .unwrap()
         };
         let d = Decisions::default();
-        // PostgreSQL: a foreign key's name is per table, so it's a name the rename
-        // can't take (a CHECK of `player`, say)
+        // PostgreSQL: a foreign key's name is per table, so it's a name the rename can't
+        // take (for example a CHECK of `player`)
         let out = diff_of(&want, &have, &table_renamed());
         let plan = finalize::<PgDialect>(out, &found, &d, Vec::new()).unwrap();
         assert_eq!(taken(plan), [id("players_league_fkey")]);
-        // SQL Server: names per schema, `other`'s key holds it already
+        // SQL Server: names are per schema, and the key of `other` already has it
         let out = diff_of(&want, &have, &table_renamed());
         let plan = finalize::<MsSql>(out, &found, &d, Vec::new()).unwrap();
         assert_eq!(taken(plan), Vec::<Ident>::new());
@@ -3195,8 +3217,8 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn numbered_unique_names_follow_a_rename_and_skip_names_the_database_has() {
-        // `details_code_2_ukey` (its first name was taken when it was added); `details`
-        // becomes `ledger` and the UNIQUE goes, after the rename
+        // `details_code_2_ukey` (its first name was taken when it was added). `details`
+        // becomes `ledger`, and the UNIQUE goes after the rename
         let have = models(vec![hand_unique(
             introspected(details(false)),
             "details_code_2_ukey",
@@ -3229,7 +3251,7 @@ mod tests {
             "{:?}",
             lines(&plan)
         );
-        // The database has `ledger_code_ukey` (an index Canyon can't see): the next number
+        // The database has `ledger_code_ukey` (an index Canyon can't see), so the next number
         let out = diff_of(&want, &have, &renames);
         let found = names_found(&[(asked, &["ledger_code_ukey", "details_code_2_ukey"])]);
         let plan = finalize::<PgDialect>(out, &found, &d, Vec::new()).unwrap();
@@ -3261,7 +3283,7 @@ mod tests {
     #[cfg(feature = "mssql")]
     #[test]
     fn a_sql_server_rebuild_would_lose_a_unique_index_a_foreign_key_uses() {
-        // `entries` points at `code`, unique through an index introspection can't see
+        // `entries` points to `code`, which is unique through an index introspection can't see
         let keyed = |generated| {
             TableDef::builder("Details", "details")
                 .column("id", Int, false)
@@ -3289,7 +3311,7 @@ mod tests {
         );
     }
 
-    // --- phases and order ---
+    // --- Phases and order ---
 
     #[test]
     fn every_op_kind_lands_in_its_phase() {
@@ -3589,7 +3611,7 @@ mod tests {
         );
     }
 
-    // --- risks, prechecks and decisions ---
+    // --- Risks, prechecks and decisions ---
 
     fn with_region(nullable: bool) -> SchemaModel {
         let mut l = league();
@@ -3628,7 +3650,7 @@ mod tests {
         );
         assert!(matches!(&plan.ops[0].op, Op::AddColumn { column, .. } if column.nullable));
 
-        // No rows: the column is added NOT NULL as it is
+        // No rows, so the column is added NOT NULL as it is
         let plan = ok::<PgDialect>(&with_region(false), &actual);
         assert!(
             matches!(&plan.ops[..], [p] if matches!(&p.op, Op::AddColumn { column, .. } if !column.nullable))
@@ -3725,7 +3747,7 @@ mod tests {
             ..Renames::default()
         };
         let d = Decisions::from_config(true, Decisions::DEFAULT_REBUILD_CONFIRM_ROWS);
-        // A real snapshot: the shorter text is the code's intent
+        // A real snapshot, so the shorter text is what the code asks for
         let out = diff(
             &desired,
             &actual,
@@ -3877,7 +3899,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn a_fill_value_for_a_new_foreign_key_must_exist_in_the_target() {
-        // league has rows; the new NOT NULL `team` gets 7 on every row, and `team` exists
+        // `league` has rows, the new NOT NULL `team` gets 7 on every row, and the table `team` exists
         let mut want = league();
         want.columns
             .push(plain("x", &[("team", Int, false)]).columns.remove(0));
@@ -3935,7 +3957,7 @@ mod tests {
             }]
         );
 
-        // The target has 7: added nullable, filled, made NOT NULL, then the key
+        // The target has 7: the column is added nullable, filled, made NOT NULL, then the key
         let plan = run::<PgDialect>(&desired, &actual, &results(&[rows]), &decisions).unwrap();
         let kinds: Vec<&str> = plan.ops.iter().map(|p| p.op.kind()).collect();
         assert_eq!(
@@ -3943,7 +3965,7 @@ mod tests {
             ["AddColumn", "FillColumn", "SetNotNull", "AddForeignKey"]
         );
 
-        // No value yet, or one of another type: nothing to ask, the plan stops anyway
+        // No value yet, or one of another type: nothing to check, the plan stops anyway
         for decisions in [Decisions::default(), {
             let mut d = Decisions::default();
             d.fill_values
@@ -3968,8 +3990,8 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn nulls_filled_under_a_new_foreign_key_must_find_the_value() {
-        // league.team exists, nullable, with NULLs; it becomes NOT NULL with 7 over the
-        // NULLs and gets a key to the existing `team`
+        // `league.team` exists, is nullable and has NULLs. It becomes NOT NULL with 7 in
+        // the NULLs, and gets a key to the table `team` that exists
         let team_col = |nullable| plain("x", &[("team", Int, nullable)]).columns.remove(0);
         let mut have = introspected(league());
         have.columns.push(team_col(true));
@@ -4038,7 +4060,7 @@ mod tests {
         let kinds: Vec<&str> = plan.ops.iter().map(|p| p.op.kind()).collect();
         assert_eq!(kinds, ["FillColumn", "SetNotNull", "AddForeignKey"]);
 
-        // Without a value the NULL rows aren't asked about (the plan stops on them)
+        // Without a value we don't ask about the NULL rows (the plan stops on them anyway)
         let out = diff(
             &desired,
             &actual,
@@ -4058,7 +4080,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn rows_found_for_a_foreign_key_are_orphans() {
-        // Existing column, new target table: `NonNull`
+        // An existing column and a new target table: `NonNull`
         let mut have = introspected(league());
         have.columns
             .push(plain("x", &[("team", Int, true)]).columns.remove(0));
@@ -4092,7 +4114,8 @@ mod tests {
         };
         assert_eq!(err, std::slice::from_ref(&orphans));
 
-        // New NOT NULL column, new target table: `TableHasRows` is both a NOT NULL and an orphan question
+        // New NOT NULL column, new target table: `TableHasRows` answers both the NOT NULL
+        // question and the orphan question
         want.columns.last_mut().unwrap().nullable = false;
         let desired = models(vec![want, team()]);
         let found = results(&[(Precheck::TableHasRows(q("league")), 1)]);
@@ -4169,7 +4192,7 @@ mod tests {
                 columns: vec![id("id")]
             }]
         );
-        // One row can't repeat
+        // One row can't repeat a value
         let plan = run::<PgDialect>(&desired, &actual, &rows(1), &fill).unwrap();
         assert_eq!(
             lines(&plan),
@@ -4215,7 +4238,7 @@ mod tests {
             }]
         );
 
-        // Integers by width, on SetNotNull too
+        // Integers by width, also on SetNotNull
         let mut have = introspected(league());
         have.columns
             .push(plain("x", &[("rank", SmallInt, true)]).columns.remove(0));
@@ -4256,8 +4279,8 @@ mod tests {
         );
     }
 
-    /// `league` with `region` as the database has it (nullable, `native`) and as the
-    /// model wants it (NOT NULL text).
+    /// `league` with `region` as the database has it (nullable, `native`) and as the model
+    /// wants it (NOT NULL text).
     fn other_region(native: NativeType) -> (SchemaModel, SchemaModel) {
         let mut have = introspected(league());
         let mut region = plain("x", &[("region", Int, true)]).columns.remove(0);
@@ -4314,7 +4337,7 @@ mod tests {
                 }]
             );
         }
-        // MySQL `text` has no length
+        // MySQL's `text` has no length
         let (desired, actual) = other_region(NativeType::named("text", "text"));
         let d = fill_and_allow(Param::Text("x".repeat(500)));
         assert!(run::<MySql>(&desired, &actual, &nulls, &d).is_ok());
@@ -4371,7 +4394,7 @@ mod tests {
             ])
         };
         let fill = with_fill("t", "region", Param::Text("eu".into()));
-        // Alone and next to a column that was there already
+        // Alone, and next to a column that was already there
         for columns in [&["region"][..], &["a", "region"]] {
             let (desired, actual) = keyed_on(columns);
             let err = run::<PgDialect>(&desired, &actual, &nulls(2), &fill).unwrap_err();
@@ -4384,7 +4407,7 @@ mod tests {
             );
             assert!(run::<PgDialect>(&desired, &actual, &nulls(1), &fill).is_ok());
         }
-        // No NULLs: nothing is filled and the precheck decides
+        // No NULLs, so nothing is filled and the precheck decides
         let (desired, actual) = keyed_on(&["a", "region"]);
         assert!(run::<PgDialect>(&desired, &actual, &PrecheckResults::default(), &fill).is_ok());
     }
@@ -4479,7 +4502,7 @@ mod tests {
                 Precheck::RowCount(q("t")),
             ]
         );
-        // Nothing can be filled: no count
+        // Nothing can be filled, so no count
         assert_eq!(
             key_prechecks(&keyed(&["a"], None)),
             [Precheck::Duplicates {
@@ -4582,7 +4605,7 @@ mod tests {
         assert!(matches!(&err[..], [Conflict::Internal(_)]), "{err:?}");
     }
 
-    // --- keys around type changes ---
+    // --- Keys around type changes ---
 
     fn widened() -> (SchemaModel, SchemaModel) {
         (
@@ -4768,7 +4791,7 @@ mod tests {
                 columns: vec![id("name")],
             }]
         );
-        // The login can read them: the rebuild goes on and says the masks go
+        // The login can read them, so the rebuild goes on and warns that the masks go away
         let plan = run::<MsSql>(&desired, &actual, &found(&["+name"]), &d).unwrap();
         assert!(
             plan.warnings.contains(&Warning::RebuildDropsMasks {
@@ -4785,7 +4808,7 @@ mod tests {
             "{:?}",
             plan.warnings
         );
-        // No rebuild, no question
+        // No rebuild, so no question
         let prepared = prepare::<PgDialect>(
             &desired,
             &actual,
@@ -4912,8 +4935,8 @@ mod tests {
     #[cfg(feature = "mssql")]
     #[test]
     fn rename_and_rebuild_in_one_plan() {
-        // `player` becomes `gamer` and `league` gets an identity: the FK is dropped by
-        // the names the database has before the rename
+        // `player` becomes `gamer` and `league` gets an identity. The foreign key is dropped
+        // with the names the database has before the rename
         let desired = models(vec![league(), player_with("gamer", Int)]);
         let actual = models(vec![
             introspected(league_with(Int, None)),
@@ -4969,7 +4992,7 @@ mod tests {
     }
 
     /// The warnings of the plan from `actual` to `desired` on `dialect` (`pg`, `mssql` or
-    /// `mysql`; one this build doesn't have panics).
+    /// `mysql`). A dialect this build doesn't have panics.
     fn plan_warnings(
         desired: &SchemaModel,
         actual: &SchemaModel,
@@ -4993,7 +5016,7 @@ mod tests {
     #[cfg(all(feature = "postgres", feature = "mssql", feature = "mysql"))]
     #[test]
     fn a_sql_server_rebuild_warns_that_the_grants_go() {
-        // `player` loses its identity: SQL Server rebuilds it, the others change it in place
+        // `player` loses its identity. SQL Server rebuilds it, the others change it in place
         let named = |name: &str| {
             let mut t = player();
             t.name = q(name);
@@ -5023,7 +5046,7 @@ mod tests {
             warnings("player", Renames::default(), "mssql"),
             [Warning::RebuildDropsGrants { table: q("player") }]
         );
-        // `sp_rename` keeps them, the rebuild after it doesn't: one warning, final name
+        // `sp_rename` keeps them, but the rebuild after it doesn't: one warning, with the final name
         let renamed = Renames {
             tables: vec![(q("player"), q("players"))],
             ..Renames::default()
@@ -5051,8 +5074,8 @@ mod tests {
     #[cfg(feature = "mssql")]
     #[test]
     fn a_rebuild_warns_for_its_own_table_only() {
-        // `league` is rebuilt; `player` is renamed and keeps its grants, or moved and
-        // loses them: one warning per table, the moves first
+        // `league` is rebuilt, and `player` is renamed and keeps its grants, or moved and
+        // loses them. One warning for each table, the moves first
         let actual = models(vec![
             introspected(league_with(Int, None)),
             introspected(player()),
@@ -5087,7 +5110,7 @@ mod tests {
         );
     }
 
-    // --- MySQL identity under a foreign key ---
+    // --- MySQL identity on a column with a foreign key ---
 
     #[cfg(feature = "mysql")]
     #[test]
@@ -5218,7 +5241,7 @@ mod tests {
         );
     }
 
-    // --- generated columns ---
+    // --- Generated columns ---
 
     fn scored(total_nullable: bool) -> TableDef {
         plain(
@@ -5449,7 +5472,7 @@ mod tests {
                 "11 add foreign key players (captain) to players",
             ]
         );
-        // Named by the dialect after the new table, the self-reference against it
+        // The dialect names it after the new table, and the key to itself points to the new table
         for p in &plan.ops {
             if let Op::AddForeignKey { key, .. } = &p.op {
                 assert_eq!(key.name, None);
@@ -5488,8 +5511,8 @@ mod tests {
     #[cfg(all(feature = "postgres", feature = "mysql"))]
     #[test]
     fn mysql_keeps_a_foreign_key_with_options_through_a_table_rename() {
-        // Adding it back would lose `ON DELETE CASCADE`: MySQL keeps it through the
-        // rename, under its old name, on every backend's plan alike
+        // Adding it back would lose `ON DELETE CASCADE`. MySQL keeps it through the rename
+        // with its old name, and the plan is the same on every backend
         let mut have = introspected(player());
         have.foreign_keys[0].extra.options = Some("ON DELETE CASCADE".into());
         for plan in [
@@ -5518,8 +5541,8 @@ mod tests {
             columns: vec![(q("player"), id("league"), id("division"))],
             ..Renames::default()
         };
-        // PostgreSQL and SQL Server rename the key in place (lowering); MySQL keeps its
-        // old name rather than copying the table to add it back
+        // PostgreSQL and SQL Server rename the key in place (in the SQL). MySQL keeps its old
+        // name instead of copying the table to add it back
         for plan in [
             renamed_plan::<MySql>(
                 vec![league(), want.clone()],
@@ -5547,7 +5570,7 @@ mod tests {
     #[cfg(feature = "mssql")]
     #[test]
     fn a_sql_server_rebuild_drops_a_key_by_its_name_before_the_column_rename() {
-        // The column rename renames the key in phase 2; the rebuild drops it in phase 1
+        // The column rename renames the key in phase 2, and the rebuild drops it in phase 1
         let mut want = player();
         want.columns[2].name = id("division");
         want.foreign_keys[0].columns = vec![id("division")];
@@ -5598,7 +5621,7 @@ mod tests {
                 left_on_old_name,
             }]
         };
-        // PostgreSQL keeps them both ways, SQL Server keeps them on `sp_rename`
+        // PostgreSQL keeps them on a rename and on a move, SQL Server keeps them on `sp_rename`
         assert_eq!(warnings("players", renamed(), "pg"), []);
         assert_eq!(warnings("stats.player", moved(), "pg"), []);
         assert_eq!(warnings("stats.players", both(), "pg"), []);
@@ -5612,7 +5635,7 @@ mod tests {
             warnings("stats.players", both(), "mssql"),
             mssql("stats.players")
         );
-        // MySQL leaves them on the old name; a move and a rename is one warning
+        // MySQL leaves them on the old name, and a move plus a rename is one warning
         let mysql = |to| grants(to, true);
         assert_eq!(warnings("players", renamed(), "mysql"), mysql("players"));
         assert_eq!(
@@ -5625,8 +5648,8 @@ mod tests {
         );
     }
 
-    /// `t` as the database has it (defaults set by hand) and as the code wants it, with a
-    /// real snapshot: the narrower types are the code's intent.
+    /// `t` as the database has it (with defaults set by hand) and as the code wants it,
+    /// with a real snapshot, so the narrower types are what the code asks for.
     #[cfg(any(feature = "mysql", feature = "postgres"))]
     fn with_defaults<D: DdlDialect>(
         have: Vec<(&str, SqlType, Option<ColumnDefault>, bool)>,
@@ -5715,7 +5738,8 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn a_default_that_doesnt_fit_is_left_to_the_other_backends() {
-        // PostgreSQL and SQL Server don't write the default again: it fails on insert
+        // PostgreSQL and SQL Server don't write the default again, so it only fails later,
+        // on an insert
         let plan = with_defaults::<PgDialect>(
             vec![
                 ("id", Int, None, false),
@@ -5738,8 +5762,8 @@ mod tests {
             hidden("kept"),
             ("c", long, None, false),
         ];
-        // `a` changes type, `b` only its nullability (a MODIFY too), `kept` doesn't change,
-        // `c` has no hidden default
+        // `a` changes type, `b` only its nullability (also a MODIFY), `kept` doesn't change,
+        // and `c` has no hidden default
         let short = Text { max_len: Some(10) };
         let err = with_defaults::<MySql>(
             have,
@@ -5784,7 +5808,7 @@ mod tests {
                 Vec::new(),
             )
         };
-        // The rename drops the key and adds it back: one copy of `players`
+        // The rename drops the key and adds it back, which copies `players` once
         assert_eq!(
             plan(&d).unwrap_err(),
             [Conflict::LargeKeyCopy {
@@ -5802,7 +5826,7 @@ mod tests {
             }),
             "{warnings:?}"
         );
-        // Under the threshold: no question
+        // Under the threshold, so no question
         let small = Decisions::from_config(false, 100);
         assert!(plan(&small).is_ok());
     }
@@ -5852,7 +5876,7 @@ mod tests {
         assert!(mssql.is_ok(), "{mssql:?}");
     }
 
-    // What MySQL refuses with 1067 in a MODIFY, as probed on 8.0.16 and 9.x
+    // What MySQL refuses with 1067 in a MODIFY, as probed on 8.0.16 and 26.7
     #[test]
     fn literal_defaults_are_checked_like_mysql_does() {
         let ts = Timestamp { precision: 6 };
@@ -5908,12 +5932,12 @@ mod tests {
         );
     }
 
-    // MySQL keeps a dropped key's index under its name: a new key on other columns can't
-    // take the name, one on the same leading columns can (MySQL uses that index)
+    // MySQL keeps the index of a dropped key, with the key's name. A new key on other
+    // columns can't take the name, but one with the same first columns can (MySQL uses that index)
     #[cfg(all(feature = "mysql", feature = "postgres"))]
     #[test]
     fn mysql_a_dropped_keys_index_keeps_its_name() {
-        // `player_league_fkey` by hand on `old_league`; the code wants a key on `league`
+        // A hand-made `player_league_fkey` on `old_league`, and the code wants a key on `league`
         let with = |columns: &[&str], name: Option<&str>| {
             let mut t = plain(
                 "player",
@@ -5964,7 +5988,7 @@ mod tests {
         let plan =
             finalize::<MySql>(out, &found, &d, Vec::new()).unwrap_or_else(|c| panic!("{c:?}"));
         assert_eq!(name_of(plan), Some(id("player_league_2_fkey")));
-        // PostgreSQL drops the index with the key: the name is free again
+        // PostgreSQL drops the index with the key, so the name is free again
         let out = diff_of(&want, &have, &Renames::default());
         let found = names_found(&[(asked(&out), &["player_league_fkey"])]);
         let plan =

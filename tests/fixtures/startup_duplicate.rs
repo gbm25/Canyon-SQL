@@ -1,4 +1,4 @@
-//! An app with `#[canyon_sql::main]` and two entities on one table: startup must stop
+//! An app with `#[canyon_sql::main]` and two entities on one table. The startup must stop
 //! with `InvalidEntities` before it reads any database.
 
 #![allow(dead_code)]

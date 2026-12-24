@@ -11,15 +11,16 @@ const KEYS: [&str; 3] = ["length", "precision", "unique"];
 #[derive(Debug, Clone)]
 pub struct PrimaryKeyOption {
     pub autoincremental: bool,
-    /// The `#[primary_key]` path, for the errors about it.
+    /// The path of `#[primary_key]`, for the errors about it.
     pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct ForeignKeyOption {
-    /// The referenced entity, as written (`League`, `crate::m::League`).
+    /// The entity the key points to, as written (`League`, `crate::m::League`).
     pub entity: syn::Path,
-    /// The referenced field as written (it may be `r#type`); the column name is `field.unraw()`.
+    /// The field the key points to, as written (it may be `r#type`). The column name is
+    /// `field.unraw()`.
     pub field: syn::Ident,
 }
 
@@ -39,7 +40,7 @@ impl ColumnOptions {
             .any(|name| attr.path().is_ident(name))
     }
 
-    /// Canyon's attributes of one field; other attributes are left alone.
+    /// Canyon's attributes of one field. Other attributes are left alone.
     pub fn from_attrs(attrs: &[Attribute]) -> syn::Result<Self> {
         let mut out = Self::default();
         for attr in attrs {
@@ -170,7 +171,7 @@ fn is_key(attr: &Attribute) -> bool {
     attr.path().is_ident("primary_key") || attr.path().is_ident("foreign_key")
 }
 
-/// The closest known key, when it's one or two edits away.
+/// The closest known key, when it's one or two changes away.
 fn suggestion(name: &str) -> Option<&'static str> {
     KEYS.iter()
         .copied()
@@ -180,8 +181,9 @@ fn suggestion(name: &str) -> Option<&'static str> {
         .map(|(k, _)| k)
 }
 
-/// Levenshtein distance, by chars. `canyon_migrations` has its own copy (flag typos):
-/// this crate depends on no other Canyon crate, so there's no common place for it.
+/// Levenshtein distance, counted in chars. `canyon_migrations` has its own copy, for typos
+/// in flags. This crate doesn't depend on any other Canyon crate, so there's no shared
+/// place for it.
 fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();

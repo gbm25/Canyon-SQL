@@ -17,28 +17,28 @@ extern crate canyon_migrations;
 ///
 /// They run when the program starts. Before the body of `main`, `#[canyon_sql::main]`
 /// compares the `#[canyon_entity]` structs of its crate with each datasource that has
-/// migrations enabled and `at_startup` (the default), and applies the difference:
-/// tables, columns, types, primary keys, foreign keys, `unique` columns and schemas.
-/// Renamed tables and columns are found without annotations.
+/// migrations enabled and `at_startup` (the default), and applies the difference: tables,
+/// columns, types, primary keys, foreign keys, `unique` columns and schemas. Renamed
+/// tables and columns are found without annotations.
 ///
 /// - A change that could lose data (unless `allow_destructive = true`), or one Canyon
-///   can't decide on its own, stops the migrations before any change. The program
-///   prints the error and exits with code 1.
-/// - If a statement fails, PostgreSQL and SQL Server roll the whole run back. MySQL
-///   keeps the statements before it, and the next run continues from there.
+///   can't decide on its own, stops the migrations before any change. The program prints
+///   the error and exits with code 1.
+/// - If a statement fails, PostgreSQL and SQL Server roll back the whole run. MySQL keeps
+///   the statements before it, and the next run goes on from there.
 /// - Canyon keeps two tables of its own in each migrated database,
-///   `canyon_schema_snapshot` and `canyon_migration_history`. When the database and
-///   that snapshot are up to date, nothing is written.
-/// - Entities of other crates aren't migrated at startup; Canyon prints a warning that
+///   `canyon_schema_snapshot` and `canyon_migration_history`. When the database and that
+///   snapshot are up to date, nothing is written.
+/// - Entities of other crates aren't migrated at startup, and Canyon prints a warning that
 ///   names them. If the crate of `main` has no `#[canyon_entity]` of its own, the
-///   migrations stop with an error and the program exits with code 1: set
+///   migrations stop with an error and the program exits with code 1. Set
 ///   `migrations = 'disabled'` for that datasource (with `at_startup = false` the
 ///   `--canyon-*` flags still stop on it).
 /// - `#[canyon_tokio_test]` doesn't run migrations.
 ///
-/// To run them on demand, start the program with one of these flags. Canyon does that
-/// step on every datasource with migrations enabled (`at_startup` or not) and exits
-/// before the body of `main`, so the program's own arguments never see the flag:
+/// To run them on demand, start the program with one of these flags. Canyon does that step
+/// on every datasource with migrations enabled (with `at_startup` or not) and exits before
+/// the body of `main`, so the program's own arguments never see the flag:
 ///
 /// | Flag | What it does | Exit code |
 /// |---|---|---|
@@ -112,7 +112,7 @@ extern crate canyon_migrations;
 /// The full guide is in the book: [The migrations](https://github.com/gbm25/canyon-book/blob/main/src/the_migrations.md).
 #[cfg(feature = "migrations")]
 pub mod migrations {
-    // The new engine, no public API promise yet
+    // The new engine, with no promise of a public API yet
     #[doc(hidden)]
     pub use canyon_migrations::api::*;
     #[doc(hidden)]
@@ -127,7 +127,7 @@ pub mod migrations {
 #[doc(hidden)]
 pub use canyon_migrations::registry::Entities;
 
-/// Inert without `migrations`: entity libraries need no `#[cfg]`.
+/// Does nothing without `migrations`, so entity libraries don't need a `#[cfg]`.
 #[cfg(not(feature = "migrations"))]
 #[doc(hidden)]
 #[derive(Clone, Copy)]
@@ -153,7 +153,7 @@ macro_rules! entities {
     };
 }
 
-/// Without `migrations` each type is still named (a typo stays an error), nothing else.
+/// Without `migrations` each type is still named (so a typo is still an error), and that's all.
 #[cfg(not(feature = "migrations"))]
 #[doc(hidden)]
 #[macro_export]

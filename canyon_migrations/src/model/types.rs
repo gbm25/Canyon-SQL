@@ -1,4 +1,4 @@
-//! Native types (as a catalog reports them), logical types and how they compare.
+//! Native types (as a catalog shows them), logical types, and how they compare.
 
 use canyon_core::types::SqlType;
 use serde::{Deserialize, Serialize};
@@ -9,9 +9,9 @@ pub(crate) enum Length {
     Max,
 }
 
-/// SQL text the database itself reported (a column type, a default expression).
+/// SQL text the database itself gave us (a column type, a default expression).
 ///
-/// Only introspection builds it, and it never comes back from a snapshot: deserializing
+/// Only introspection builds it, and it never comes back from a snapshot. Deserializing
 /// one always fails, so no JSON can put SQL text into a statement.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct CatalogSql(String);
@@ -34,14 +34,14 @@ impl<'de> Deserialize<'de> for CatalogSql {
     }
 }
 
-/// A column type as the database reports it.
+/// A column type as the database shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct NativeType {
-    /// Lowercase catalog name: PG `typname`, SQL Server `sys.types.name`, MySQL `DATA_TYPE`.
+    /// The catalog's name, in lowercase: PG `typname`, SQL Server `sys.types.name`, MySQL `DATA_TYPE`.
     pub(crate) name: String,
     pub(crate) length: Option<Length>,
-    /// Fractional-second digits for time types.
+    /// Digits of the fractions of a second, for time types.
     pub(crate) precision: Option<u8>,
     /// The type as DDL text (`character varying(100)`, `nvarchar(max)`, `tinyint(1)`).
     pub(crate) raw: CatalogSql,
@@ -68,14 +68,14 @@ impl NativeType {
     }
 }
 
-/// A column type mapped back to Canyon's types, or kept as-is when Canyon has no mapping.
+/// A column type mapped back to Canyon's types, or kept as it is when Canyon has no mapping.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Logical {
     Known(SqlType),
     Other(NativeType),
 }
 
-/// A type as a message writes it.
+/// A type the way a message writes it.
 pub(crate) fn type_words(ty: &Logical) -> String {
     match ty {
         Logical::Known(t) => sql_type_words(*t),
@@ -94,24 +94,24 @@ pub(crate) fn sql_type_words(ty: SqlType) -> String {
         SqlType::Date => "date".into(),
         SqlType::Time { precision } => format!("time({precision})"),
         SqlType::Timestamp { precision } => format!("timestamp({precision})"),
-        // `SqlType` is `#[non_exhaustive]`: a new variant needs its words here.
+        // `SqlType` is `#[non_exhaustive]`, so a new variant needs its words here
         _ => "an unsupported type".into(),
     }
 }
 
-/// How an existing column relates to what a field needs.
+/// How a column the database has compares to what a field needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Compat {
     Exact,
-    /// Holds every value and the driver reads and writes the field type from it.
+    /// It holds every value, and the driver can read and write the field's type with it.
     Wider,
-    /// The driver handles it, but it can't hold every value. Warning only.
+    /// The driver can use it, but it can't hold every value. Only a warning.
     Narrower,
     Incompatible,
 }
 
-/// Integers only match their exact width: the PostgreSQL and SQL Server drivers refuse
-/// to read or write another width.
+/// Integers only match their exact width, because the PostgreSQL and SQL Server drivers
+/// refuse to read or write another width.
 pub(crate) fn compat(column: &Logical, field: SqlType) -> Compat {
     let Logical::Known(column) = column else {
         return Compat::Incompatible;
@@ -142,7 +142,7 @@ fn precision_compat(column: u8, wanted: u8) -> Compat {
     } else if column > wanted {
         Compat::Wider
     } else if wanted == SqlType::DEFAULT_PRECISION {
-        // The field didn't ask for a precision: respect the column, warn
+        // The field didn't ask for a precision, so we keep the column and only warn
         Compat::Narrower
     } else {
         Compat::Incompatible
@@ -198,10 +198,10 @@ mod tests {
         for (col, field, expected) in [
             (t(6), t(6), Exact),
             (t(7), t(6), Wider),
-            (t(0), t(6), Narrower), // default precision: warn only
+            (t(0), t(6), Narrower), // the default precision, so only a warning
             (t(3), t(3), Exact),
             (t(6), t(3), Wider),
-            (t(0), t(3), Incompatible), // declared precision: the column must hold it
+            (t(0), t(3), Incompatible), // a declared precision, so the column must hold it
             (tm(7), tm(6), Wider),
             (tm(2), tm(6), Narrower),
         ] {

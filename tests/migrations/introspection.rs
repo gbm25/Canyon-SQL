@@ -24,8 +24,8 @@ fn table<'a>(m: &'a SchemaModel, name: &str) -> &'a TableDef {
         .unwrap_or_else(|| panic!("no table {name} in {:?}", m.tables.keys()))
 }
 
-/// Composite PK, composite FK, identity, a default, every canonical type; on PostgreSQL a
-/// partitioned table.
+/// A composite primary key, a composite foreign key, an identity, a default and every
+/// canonical type. On PostgreSQL also a partitioned table.
 fn fixture(db: DatabaseType) -> Vec<&'static str> {
     match Backend::of(db) {
         Backend::Pg => vec![
@@ -36,7 +36,7 @@ fn fixture(db: DatabaseType) -> Vec<&'static str> {
             "CREATE TABLE child (id int PRIMARY KEY, lx int, ly int, l int REFERENCES league(id), \
              FOREIGN KEY (lx, ly) REFERENCES comp(x, y))",
             "CREATE TABLE canyon_migration_history (id int)",
-            // A partitioned table is one table
+            // A partitioned table must read as one table, not one per partition
             "CREATE TABLE part (id int, k int, PRIMARY KEY (id, k)) PARTITION BY LIST (k)",
             "CREATE TABLE part_1 PARTITION OF part FOR VALUES IN (1)",
         ],
@@ -179,8 +179,8 @@ async fn canonical_types_read_back(datasource: &str) -> CanyonResult<()> {
 }
 per_backend!(canonical_types_read_back);
 
-/// `FillColumn` binds every `Param` to a column of its type: the `SetNotNull` after it
-/// only works if the row got its value.
+/// `FillColumn` can bind every kind of `Param` to a column of its type. The `SetNotNull`
+/// after it only works if the row really got its value.
 async fn fill_column_binds_every_param(datasource: &str) -> CanyonResult<()> {
     let day = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
     let at = NaiveTime::from_hms_opt(1, 2, 3).unwrap();
@@ -245,8 +245,8 @@ async fn fill_column_binds_every_param(datasource: &str) -> CanyonResult<()> {
 }
 per_backend!(fill_column_binds_every_param);
 
-// Asked schemas are read too; tables in them keep their schema, references to the
-// default one don't.
+// We read the schemas we ask for too. Their tables keep the schema in their name, but a
+// reference to a table in the default schema has no schema.
 db_test!(reads_other_schemas, async |db| {
     let s1 = Ident::from_catalog(&db.schema("s1"));
     let missing = Ident::from_catalog(&db.schema("nope"));
@@ -254,7 +254,7 @@ db_test!(reads_other_schemas, async |db| {
     db.conn()
         .execute("CREATE TABLE league (id int PRIMARY KEY)", &[])
         .await?;
-    // MySQL resolves an unqualified REFERENCES in the child's database
+    // On MySQL a REFERENCES without database points to the child's database, so we name ours
     let league = match db.backend() {
         Backend::Mysql => format!("`{}`.league", db.name()),
         _ => "league".to_owned(),
@@ -283,8 +283,9 @@ db_test!(reads_other_schemas, async |db| {
     assert!(table(&catalog.model, "league").name.schema.is_none());
     assert_eq!(catalog.existing_schemas, [s1]);
 
-    // Not asked for, but its foreign key points into the default schema: the key
-    // comes with its column only, no primary key, nothing else to diff
+    // We don't ask for `s1` now, but its table has a foreign key into the default schema.
+    // So we read that table with only the key and its column: no primary key, nothing
+    // else to compare
     let only_default = read_model(db).await;
     let outside = (only_default.table(&child_name))
         .unwrap_or_else(|| panic!("no {child_name} in {:?}", only_default.tables.keys()));
@@ -297,7 +298,7 @@ db_test!(reads_other_schemas, async |db| {
     Ok(())
 });
 
-/// Collation, comment, ON UPDATE and a generated column as each backend has them.
+/// A collation, a comment, an ON UPDATE and a generated column, as each backend writes them.
 fn extras_fixture(db: DatabaseType) -> &'static str {
     match Backend::of(db) {
         Backend::Pg => {
@@ -318,8 +319,8 @@ fn extras_fixture(db: DatabaseType) -> &'static str {
     }
 }
 
-// Statements that write a column again keep what Canyon doesn't manage, and a generated
-// column is never written again where that would break it.
+// When a statement writes a column again, it keeps what Canyon doesn't manage. And we
+// never write a generated column again where that would break it.
 db_test!(restating_keeps_column_extras, async |db| {
     db.conn().execute(extras_fixture(db.db_type()), &[]).await?;
     let before = read(db, &[]).await;
@@ -392,7 +393,7 @@ db_test!(restating_keeps_column_extras, async |db| {
     Ok(())
 });
 
-// Column shapes legacy MySQL tables have, written again by type and nullability changes.
+// Columns like the ones old MySQL tables have, written again by type and nullability changes.
 db_test_on!(mysql_restates_legacy_columns, mysql, async |db| {
     db.conn()
         .execute(
@@ -479,7 +480,7 @@ db_test_on!(mysql_restates_legacy_columns, mysql, async |db| {
     }
     assert!(col("f").nullable);
 
-    // The defaults still give the same values
+    // The defaults still give the same values as before
     db.conn().execute("INSERT INTO t () VALUES ()", &[]).await?;
     let row: Vec<(String, String, String, i64)> = db
         .conn()
@@ -503,8 +504,8 @@ db_test_on!(mysql_restates_legacy_columns, mysql, async |db| {
     Ok(())
 });
 
-// A SQL Server rebuild keeps the collation of text columns, drops it from a column that
-// stops being text, and copies the rows.
+// A SQL Server rebuild keeps the collation of the text columns, drops it from a column
+// that isn't text anymore, and copies the rows.
 db_test_on!(mssql_rebuild_keeps_collations, mssql, async |db| {
     db.conn()
         .execute(

@@ -1,5 +1,5 @@
-//! What `#[canyon_entity]` generates: the desired tables of real entities, read through
-//! `resolve`. Nothing here touches a database.
+//! What `#[canyon_entity]` generates: the tables real entities ask for, read through
+//! `resolve`. Nothing here needs a database.
 
 #[cfg(feature = "postgres")]
 use crate::crud::hex_arch_example::LeagueHex;
@@ -95,7 +95,7 @@ fn expected() -> Vec<TableDef> {
 #[test]
 fn the_crud_models_as_a_list() {
     let resolved = resolve(None, &[ENTITIES]).unwrap();
-    // sorted by table name
+    // Sorted by table name
     assert_eq!(resolved.tables, expected());
 }
 
@@ -117,13 +117,14 @@ fn the_own_crate_has_the_crud_models_and_league_hex() {
         find("league_hex"),
         &league_columns("league_hex", <LeagueHex as EntitySchema>::PATH)
     );
-    // the `maps_to` adapters map `league`: no table of their own (else a duplicate)
+    // The `maps_to` adapters map `league`, so they have no table of their own. Otherwise
+    // `league` would be there twice
     let leagues = resolved
         .tables
         .iter()
         .filter(|t| t.name.to_string() == "league");
     assert_eq!(leagues.count(), 1);
-    // `entity_lib` is linked (the tests below name it): its entities aren't the own crate's
+    // `entity_lib` is linked because the tests below use it, but its entities aren't from this crate
     assert_eq!(
         resolved.unlisted,
         [
@@ -134,7 +135,7 @@ fn the_own_crate_has_the_crud_models_and_league_hex() {
     );
 }
 
-/// Entities of another crate, schemas included, through the crate's `ENTITIES` const.
+/// The entities of another crate, with their schemas, through the crate's `ENTITIES` const.
 #[test]
 fn another_crates_entities_as_a_list() {
     let resolved = resolve(None, &[entity_lib::ENTITIES]).unwrap();
@@ -161,7 +162,7 @@ fn another_crates_entities_as_a_list() {
             .build()
             .unwrap(),
     ];
-    // sorted by name, the default schema first
+    // Sorted by name, the default schema first
     let tables = resolved.tables;
     assert_eq!(tables, expected);
     assert_eq!(
@@ -181,7 +182,7 @@ fn another_crates_entities_as_a_list() {
         <entity_lib::LibChild as EntitySchema>::PATH,
         "entity_lib::LibChild"
     );
-    // the crate's own registrations aren't in a list's set
+    // The registrations of this crate aren't in the set of a list
     assert!(
         !resolved
             .unlisted
@@ -190,7 +191,7 @@ fn another_crates_entities_as_a_list() {
     );
 }
 
-/// A struct reached twice (two lists, or registered and listed) is one table.
+/// A struct we get twice (from two lists, or registered and listed) is only one table.
 #[test]
 fn a_list_given_twice_is_one_set() {
     let once = resolve(None, &[entity_lib::ENTITIES]).unwrap();
@@ -200,8 +201,8 @@ fn a_list_given_twice_is_one_set() {
     assert_eq!(once.tables, own.tables);
 }
 
-/// The queries and the migrations name the same table (`EntityRuntimeInfo` comes from
-/// the derives, `EntitySchema` from `#[canyon_entity]`).
+/// The queries and the migrations use the same table name. `EntityRuntimeInfo` comes from
+/// the derives, `EntitySchema` from `#[canyon_entity]`.
 #[test]
 fn both_table_consts_agree() {
     fn same<E: EntityRuntimeInfo + EntitySchema>() {
@@ -219,10 +220,10 @@ fn both_table_consts_agree() {
     assert_eq!(<Archived as EntitySchema>::TABLE, "archive.archived_rows");
 }
 
-/// The three readers of `#[canyon_entity]` name the same table: the `<Entity>Table`
-/// enum (`Fields`), the queries (`EntityRuntimeInfo`, the derives) and the migrations
-/// (`EntitySchema`, the attribute macro). `DbName` has no schema yet: a join on it
-/// misses the entity's schema.
+/// The three places that read `#[canyon_entity]` use the same table name: the
+/// `<Entity>Table` enum (`Fields`), the queries (`EntityRuntimeInfo`, from the derives)
+/// and the migrations (`EntitySchema`, from the attribute macro). `DbName` has no schema
+/// yet, so a join on it doesn't use the entity's schema.
 #[test]
 fn every_reader_names_the_same_table() {
     fn same<E: EntityRuntimeInfo + EntitySchema>(db_name: impl EntityTable, want: &str) {
@@ -276,8 +277,8 @@ struct FullPathInSchema {
     id: i32,
 }
 
-/// Names that are Rust or SQL keywords, a hand-set key, and foreign keys to the entity
-/// itself (written both ways).
+/// Names that are Rust or SQL keywords, a key without autoincrement, and foreign keys to
+/// the entity itself (written with `Self` and with the struct name).
 #[allow(dead_code)]
 #[canyon_entity]
 struct EdgeNames {
@@ -296,7 +297,7 @@ struct EdgeNames {
 
 #[test]
 fn keywords_hand_set_keys_and_self_references() {
-    // the entity is the struct's path (rename identity)
+    // The entity is the struct's path, which is how we follow renames
     let expected = TableDef::builder(<EdgeNames as EntitySchema>::PATH, "edge_names")
         .column("order", SqlType::Int, false)
         .primary_key(None)
@@ -315,8 +316,8 @@ fn keywords_hand_set_keys_and_self_references() {
     assert_eq!(pk.generated, None);
 }
 
-/// The CRUD model `tournament_entries` references `external_id` of both parents: the `unique`
-/// on those fields makes them valid targets, also on a database that has nothing yet.
+/// The CRUD model `tournament_entries` points to `external_id` of both parents. The
+/// `unique` on those fields makes them valid targets, also on an empty database.
 #[test]
 fn the_tournament_parents_have_a_unique_external_id() {
     use canyon_migrations::model::SchemaModel;

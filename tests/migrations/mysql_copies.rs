@@ -1,5 +1,5 @@
-//! MySQL statements that restate a column or copy a table: the default a type change
-//! writes again, the default MySQL 8.0.16 hides, the names an index of the table holds,
+//! MySQL statements that write a column again or copy a table: the default a type change
+//! writes again, the default MySQL 8.0.16 hides, a key name an index already uses, and
 //! the foreign keys a plan drops and adds back.
 
 use crate::support::db_test_on;
@@ -28,7 +28,7 @@ async fn run(
     .await
 }
 
-/// `t (id INT pk, s <s>, n <n>)`, both nullable.
+/// `t (id INT pk, s <s>, n <n>)`, with `s` and `n` nullable.
 fn t(s: SqlType, n: SqlType) -> TableDef {
     TableDef::builder("T", "t")
         .column("id", INT, false)
@@ -47,8 +47,8 @@ async fn column_default(db: &TestDb, table: &str, column: &str) -> CanyonResult<
     Ok(texts(db, &sql).await?.into_iter().next().flatten())
 }
 
-// MODIFY writes the default again, and the smaller type can't hold it (1067 halfway
-// through the plan): the plan stops before anything runs
+// MODIFY writes the default again, and the smaller type can't hold it. MySQL would fail
+// with 1067 in the middle of the run, so the plan stops before anything runs
 db_test_on!(
     mysql_a_default_the_new_type_cant_hold_stops_the_plan,
     mysql,
@@ -74,7 +74,7 @@ db_test_on!(
             .await
             .expect_err("conflicts");
         assert!(matches!(err, MigrationError::Conflicts(_)), "{err}");
-        // Defaults that fit: the run keeps them
+        // Defaults that fit the new type: the run keeps them
         exec(
             db,
             &[
@@ -95,8 +95,9 @@ db_test_on!(
     }
 );
 
-// MySQL 8.0.16 shows no expression default on `longtext` (`EXTRA` says
-// `DEFAULT_GENERATED`); a MODIFY without it drops it. Newer servers show it and keep it
+// MySQL 8.0.16 doesn't show an expression default on `longtext`, `EXTRA` only says
+// `DEFAULT_GENERATED`. A MODIFY without the default drops it. Newer servers show it, so
+// we can write it again and keep it
 db_test_on!(
     mysql_a_hidden_default_stops_a_change_that_would_drop_it,
     mysql,
@@ -142,7 +143,7 @@ fn league() -> TableDef {
         .unwrap()
 }
 
-/// `<table> (id pk, name, league → league.id)`, the key only `with_key`.
+/// `<table> (id pk, name, league)`. With `with_key`, `league` has a foreign key to `league.id`.
 fn player(table: &str, with_key: bool) -> TableDef {
     let b = TableDef::builder("Player", table)
         .column("id", INT, false)
@@ -157,9 +158,9 @@ fn player(table: &str, with_key: bool) -> TableDef {
     b.build().unwrap()
 }
 
-// A foreign key named like an index of its table that doesn't start with its columns
-// fails (1061): the name is taken and the key gets the next one. An index on its own
-// columns is the one MySQL uses for it: the name stays
+// An index with the name we want for a foreign key, on other columns: adding the key
+// would fail (1061), so the key gets the next free name. If the index starts with the
+// key's columns, MySQL uses it for the key and the name stays
 db_test_on!(
     mysql_an_index_holding_a_new_keys_name_moves_it_to_the_next,
     mysql,
@@ -190,7 +191,7 @@ db_test_on!(
     }
 );
 
-/// `player` with a key to `league` and one to itself (`captain`).
+/// `player` with a foreign key to `league` and one to itself (`captain`).
 fn two_keys(table: &'static str) -> TableDef {
     TableDef::builder("Player", table)
         .column("id", INT, false)
@@ -203,8 +204,8 @@ fn two_keys(table: &'static str) -> TableDef {
         .unwrap()
 }
 
-// Every ADD FOREIGN KEY copies the table: a renamed table gets its keys back in one
-// statement, one copy
+// Every ADD FOREIGN KEY copies the table, so a renamed table gets its keys back in one
+// statement and is copied only once
 db_test_on!(
     mysql_a_renamed_table_gets_its_keys_back_in_one_statement,
     mysql,
@@ -233,8 +234,8 @@ db_test_on!(
     }
 );
 
-// A big table asks before its keys are added back: each add copies it. The count is
-// today's (MySQL caches it for a day unless the session asks for a fresh one)
+// On a big table we ask before adding its keys back, because each add copies it. The row
+// count must be fresh: MySQL keeps it for a day unless the session asks for a new one
 db_test_on!(
     mysql_a_big_table_asks_before_its_keys_are_added_back,
     mysql,
@@ -259,7 +260,7 @@ db_test_on!(
             panic!("{conflicts:?}");
         };
         assert_eq!(*table, q("players"));
-        // Under the threshold: it runs, the key is back
+        // Under the threshold it runs, and the key is back
         s.rebuild_confirm_rows = 1000;
         run(db, &s, &want, None).await?;
         assert_eq!(fk_names(db, "players").await, ["players_league_fkey"]);
@@ -267,8 +268,8 @@ db_test_on!(
     }
 );
 
-// The keys after the first one in a grouped ALTER have no statement of their own, but
-// they ran with it: a failure after them lists them as run, and each has its history row
+// In a grouped ALTER only the first key has the statement, but the others ran with it.
+// A failure after it lists all of them as run, and each one has its history row
 db_test_on!(
     mysql_keys_added_in_one_statement_count_as_run,
     mysql,
@@ -276,7 +277,7 @@ db_test_on!(
         let s = settings(5);
         run(db, &s, &[league(), two_keys("player")], None).await?;
         let want = [league(), two_keys("players")];
-        // Two drops, the rename, the grouped add: fail right after it
+        // Two drops, the rename and the grouped add, then we fail on purpose
         let err = run_models_with(
             &target(db, s),
             &want,

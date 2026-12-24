@@ -1,12 +1,12 @@
-//! The flags of `#[canyon_sql::main]`: which step a program's arguments ask for.
+//! The flags of `#[canyon_sql::main]`: which step the program's arguments ask for.
 
 use crate::planning::conflict::ANSWER_FLAG;
 
-/// The step a `#[canyon_sql::main]` flag asks for, done instead of the app's body.
+/// The step a `#[canyon_sql::main]` flag asks for. It runs instead of the app's body.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnDemand {
-    /// `--canyon-plan`: [`plan`](super::plan), printed.
+    /// `--canyon-plan`: runs [`plan`](super::plan) and prints it.
     Plan,
     /// `--canyon-run`: [`run`](super::run).
     Run,
@@ -33,14 +33,15 @@ const FLAGS: [(&str, OnDemand, &str); 3] = [
     ),
 ];
 
-/// Every argument starting with this is Canyon's: a typo is an error, not the app's.
+/// Every argument that starts with this is Canyon's, so a typo is an error and isn't
+/// left to the app.
 const FLAG_PREFIX: &str = "--canyon-";
 
-/// The step asked for in `args` (the program's arguments without its name). Arguments
-/// after `--` are the app's. Repeating a flag is fine.
+/// The step `args` asks for (the program's arguments without its name). Arguments after
+/// `--` belong to the app. Giving the same flag twice is fine.
 ///
 /// # Errors
-/// The message to print: an unknown `--canyon-` argument, or two different flags.
+/// The message to print for an unknown `--canyon-` argument, or for two different flags.
 #[doc(hidden)]
 pub fn __on_demand_flag<I>(args: I) -> Result<Option<OnDemand>, String>
 where
@@ -56,7 +57,8 @@ where
         if !raw.as_encoded_bytes().starts_with(FLAG_PREFIX.as_bytes()) {
             continue;
         }
-        // Not UTF-8 can't be a flag, but it has Canyon's prefix: an error, like a typo
+        // An argument that isn't UTF-8 can't be a flag, but it has Canyon's prefix, so
+        // it's an error like a typo
         let known = (raw.to_str()).and_then(|arg| FLAGS.iter().find(|(flag, ..)| *flag == arg));
         let Some(&(flag, step, _)) = known else {
             return Err(unknown_flag(&raw.to_string_lossy()));
@@ -71,8 +73,8 @@ where
     Ok(found.map(|(_, step)| step))
 }
 
-/// The message for an unknown `--canyon-` argument: the flag it's close to, or every flag
-/// with what it does.
+/// The message for an unknown `--canyon-` argument: the flag it looks like, or else every
+/// flag with what it does.
 fn unknown_flag(arg: &str) -> String {
     use std::fmt::Write as _;
     let lower = arg.to_lowercase();
@@ -92,9 +94,9 @@ fn unknown_flag(arg: &str) -> String {
     out
 }
 
-/// Levenshtein distance, by chars. `canyon_entities` has its own copy (`canyon_column`
-/// option typos): it depends on no Canyon crate and is only a dev-dependency here, so
-/// neither crate can hold a shared copy.
+/// Levenshtein distance, counted in chars. `canyon_entities` has its own copy, for typos
+/// in `canyon_column` options. It doesn't depend on any Canyon crate and it's only a
+/// dev-dependency here, so neither crate can hold a copy for both.
 fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
@@ -214,7 +216,7 @@ mod tests {
             error.starts_with("Unknown flag `--canyon-\u{fffd}`."),
             "{error}"
         );
-        // Without the prefix it's the app's
+        // Without the prefix it belongs to the app
         let args = [OsStr::from_bytes(b"\xff"), OsStr::new("--canyon-run")];
         assert_eq!(__on_demand_flag(args), Ok(Some(OnDemand::Run)));
     }

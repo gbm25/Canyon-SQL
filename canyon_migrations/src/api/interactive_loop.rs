@@ -1,17 +1,17 @@
 //! The loop of `interactive_models` around the questions and answers of `interactive`:
-//! ask, turn the answers into decisions, plan again, until nothing is left to ask.
+//! ask, turn the answers into decisions, plan again, and repeat until nothing is left to ask.
 
 use crate::interactive::{Answer, Flow, Prompt, Question, apply_answer, questions, still_open};
 use crate::memory::Declined;
 use crate::planning::Decisions;
 use crate::runner::Staged;
 
-/// Answers to one question that can't be used before `interactive_models` stops.
+/// How many answers to one question we can't use before `interactive_models` stops.
 const MAX_TRIES: usize = 5;
 
-/// Every datasource's questions, by datasource index; only the rename ones when there
-/// are any. `Err` when any datasource has a conflict no answer fixes: then nothing is
-/// asked anywhere.
+/// The questions of every datasource, with the datasource's index. If there are rename
+/// questions, only those. `Err` when any datasource has a conflict that no answer fixes,
+/// and then nothing is asked anywhere.
 pub(super) fn collect_questions(
     staged: &[Staged],
     decisions: &[Decisions],
@@ -34,9 +34,9 @@ pub(super) fn collect_questions(
     if unfixable {
         return Err(());
     }
-    // A rename answer changes the rest of the plan (the old name isn't dropped, the new
-    // one isn't added, so its NOT NULL conflict may go away): ask those first, and the
-    // others on the plan made with them
+    // A rename answer changes the rest of the plan. The old name isn't dropped and the new
+    // one isn't added, so a NOT NULL conflict on it may go away. We ask the renames first,
+    // and the other questions on the plan made with those answers
     if out.iter().any(|(_, q)| is_rename(q)) {
         out.retain(|(_, q)| is_rename(q));
     }
@@ -56,7 +56,7 @@ fn already_tightened(question: &Question, d: &Decisions) -> bool {
 }
 
 pub(super) enum Asked {
-    /// An answer (or an earlier one) changed the decisions.
+    /// An answer, now or earlier, changed the decisions.
     Progress,
     Nothing,
     /// The user didn't confirm an op, gave no usable answer, or the prompt failed.
@@ -74,7 +74,7 @@ pub(super) async fn ask_all(
     let mut progress = false;
     for (i, question) in asked {
         let (d, declined) = (&mut decisions[i], &mut declined[i]);
-        // An earlier answer may have settled it, or taken one of its options
+        // An earlier answer may have settled it, or used one of its options
         let Some(question) = still_open(&question, d) else {
             progress = true;
             continue;
@@ -86,13 +86,13 @@ pub(super) async fn ask_all(
                 return Asked::Stop;
             }
             tries += 1;
-            // A failed prompt isn't the user's abort: the conflicts stay
+            // A failed prompt isn't an abort by the user, so the conflicts stay
             let Some(answer) = ask(prompt, reason.take(), &question).await else {
                 return Asked::Stop;
             };
             match apply_answer(&question, &answer, d, declined) {
                 Ok(Flow::Abort) => return Asked::Abort,
-                // The conflict stays: nothing else can make the plan go through
+                // The conflict stays, nothing else can make the plan go through
                 Ok(Flow::Continue)
                     if matches!((&question, &answer), (Question::Confirm { .. }, Answer::No)) =>
                 {
@@ -113,8 +113,8 @@ pub(super) async fn ask_all(
     }
 }
 
-/// Asks on a blocking thread: the prompt moves there and comes back with the answer.
-/// `None` when the prompt failed: one that panicked is gone, and asks nothing more.
+/// Asks on a blocking thread. The prompt moves there and comes back with the answer.
+/// `None` when the prompt failed. A prompt that panicked is gone, so nothing more is asked.
 async fn ask(
     prompt: &mut Option<Box<dyn Prompt + Send>>,
     reason: Option<String>,
@@ -151,7 +151,7 @@ mod tests {
     use canyon_core::types::SqlType;
     use std::sync::{Arc, Mutex};
 
-    /// Answers in order (then stops); remembers what it was asked and told.
+    /// Gives the answers in order, then aborts. It keeps what it was asked and told.
     struct Scripted {
         answers: std::vec::IntoIter<Answer>,
         log: Log,
@@ -231,7 +231,7 @@ mod tests {
         (outcome, d, declined, log)
     }
 
-    // A current-thread runtime: asking must not need `block_in_place`
+    // A current-thread runtime, because asking must not need `block_in_place`
     #[tokio::test(flavor = "current_thread")]
     async fn a_yes_is_recorded() {
         let (outcome, d, _, log) = run(vec![confirm()], vec![Answer::Yes]).await;
@@ -327,7 +327,7 @@ mod tests {
             removed: column(removed),
             added: vec![column("c")],
         };
-        // `a` takes `c`; `b` has nothing left and is settled without asking
+        // `a` takes `c`, so `b` has nothing left and is settled without asking
         let (outcome, d, _, log) =
             run(vec![rename("a"), rename("b")], vec![Answer::Choose(0)]).await;
         assert!(matches!(outcome, Asked::Progress));

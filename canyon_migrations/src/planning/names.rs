@@ -1,16 +1,17 @@
-//! Names that differ only in case, on a server that takes them as one name: the names
-//! read from the database get the spelling the entities use, before anything is planned.
-//! On those servers `player` and `Player` are the same table, so a plan between them has
-//! nothing to do; the planner itself never compares names ignoring case.
+//! Names that only differ in case, on a server that takes them as one name. Before
+//! anything is planned, the names read from the database get the spelling the entities
+//! use. On those servers `player` and `Player` are the same table, so a plan between them
+//! has nothing to do. The planner itself never compares names ignoring case.
 
 use crate::model::{Case, Ident, NameRules, QualifiedName, SchemaModel, fold};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Where the server ignores case, gives `model`'s schemas, tables and columns the spelling
-/// of the first of `spellings` that has them, and does the same for `schemas` (the
-/// existing ones). Only a name no spelling has exactly, with one match in that spelling,
-/// changes. Foreign key targets and the columns of every key follow. Default-schema
-/// tables have no schema on both sides (`normalise` the spellings first).
+/// Where the server ignores case, gives the schemas, tables and columns of `model` the
+/// spelling of the first of `spellings` that has them, and does the same for `schemas`
+/// (the ones that exist). A name only changes when no spelling has it exactly, and that
+/// spelling has only one match for it. Foreign key targets and the columns of every key
+/// follow. Tables of the default schema have no schema on both sides (`normalise` the
+/// spellings first).
 pub(crate) fn line_up(
     model: &mut SchemaModel,
     schemas: &mut [Ident],
@@ -61,7 +62,7 @@ impl Key for Ident {
     }
 }
 
-/// One spelling's names by their folded key, each once.
+/// The names of one spelling, by their folded key, each one once.
 struct Folded<'a, T: Key>(BTreeMap<T::Key, BTreeSet<&'a T>>);
 
 impl<'a, T: Key + Ord> Folded<'a, T> {
@@ -74,8 +75,9 @@ impl<'a, T: Key + Ord> Folded<'a, T> {
     }
 }
 
-/// The name `name` matches ignoring case, from the first spelling that has one: `None`
-/// when a spelling has `name` as it is, or the first one with a match has several.
+/// The name that matches `name` ignoring case, from the first spelling that has one.
+/// `None` when a spelling has `name` exactly, or when the first spelling with a match has
+/// several.
 fn spelled<'a, T: Key + Ord>(name: &T, spellings: &[Folded<'a, T>]) -> Option<&'a T> {
     let key = name.key();
     let mut found = spellings.iter().filter_map(|f| f.0.get(&key));
@@ -89,9 +91,9 @@ fn spelled<'a, T: Key + Ord>(name: &T, spellings: &[Folded<'a, T>]) -> Option<&'
     }
 }
 
-/// A spelling's tables and the tables its foreign keys point at (another crate's
-/// entities, tables that aren't entities). A target written like one of its tables in
-/// another case is left out: the table's spelling wins, and validation reports the key.
+/// The tables of a spelling, and the tables its foreign keys point to (entities of
+/// another crate, tables that aren't entities). A target written like one of its tables
+/// but in other case is left out: the table's spelling wins, and validation reports the key.
 fn tables_of(s: &SchemaModel) -> impl Iterator<Item = &QualifiedName> {
     let own: BTreeSet<_> = s.tables.keys().map(Key::key).collect();
     let targets = (s.tables.values())
@@ -107,7 +109,7 @@ fn schemas_of(s: &SchemaModel) -> impl Iterator<Item = &Ident> {
 fn line_up_tables(model: &mut SchemaModel, spellings: &[Folded<QualifiedName>]) {
     let renames: BTreeMap<QualifiedName, QualifiedName> = (model.tables.keys())
         .filter_map(|n| spelled(n, spellings).map(|to| (n.clone(), to.clone())))
-        // Never onto a table the database has under that name already
+        // Never onto a name the database already has for another table
         .filter(|(_, to)| !model.tables.contains_key(to))
         .collect();
     let tables = std::mem::take(&mut model.tables);
@@ -128,7 +130,7 @@ fn line_up_tables(model: &mut SchemaModel, spellings: &[Folded<QualifiedName>]) 
 }
 
 /// The columns a spelling knows for `table`: its own when it has the table, and the ones
-/// its foreign keys point at.
+/// its foreign keys point to.
 fn columns_of<'a>(s: &'a SchemaModel, table: &QualifiedName) -> impl Iterator<Item = &'a Ident> {
     let own = (s.table(table).into_iter()).flat_map(|t| t.columns.iter().map(|c| &c.name));
     let targets = (s.tables.values())
@@ -138,15 +140,15 @@ fn columns_of<'a>(s: &'a SchemaModel, table: &QualifiedName) -> impl Iterator<It
     own.chain(targets)
 }
 
-/// `name` respelled when `changes` renames it.
+/// Gives `name` its new spelling when `changes` has one for it.
 fn respell(name: &mut Ident, changes: &[(Ident, Ident)]) {
     if let Some((_, to)) = changes.iter().find(|(from, _)| from == name) {
         name.clone_from(to);
     }
 }
 
-/// Column renames per table, then applied to the table's own keys and to every foreign
-/// key that points at it.
+/// Finds the new spelling of the columns of each table, then applies it to the table's
+/// own keys and to every foreign key that points to it.
 fn line_up_columns(model: &mut SchemaModel, spellings: &[&SchemaModel]) {
     let mut renamed: BTreeMap<QualifiedName, Vec<(Ident, Ident)>> = BTreeMap::new();
     for t in model.tables.values_mut() {
@@ -194,7 +196,7 @@ mod tests {
         columns: Case::Ignored,
     };
 
-    /// `name` (`id` key) with a `team` column pointing at `team_table`.`team_key`.
+    /// `name` (`id` key) with a `team` column pointing to `team_table`.`team_key`.
     fn player(name: &str, team_table: &str, team_key: &str) -> TableDef {
         TableDef::builder("Player", name)
             .column("id", SqlType::Int, false)
@@ -279,7 +281,8 @@ mod tests {
     #[test]
     fn a_name_two_tables_match_stays() {
         let mut actual = db(vec![team("team", "id")]);
-        // Only on an exact server, but a spelling may come from one
+        // Two tables like these only exist on an exact server, but a spelling (a snapshot)
+        // may come from one
         let desired = models(vec![team("Team", "id"), team("TEAM", "id")]);
         line_up(&mut actual, &mut [], &[&desired], IGNORED);
         assert_eq!(names(&actual), ["team"]);
@@ -296,7 +299,7 @@ mod tests {
         assert_eq!(t.unique_keys[0].columns, [id("id")]);
         let p = actual.table(&q("player")).unwrap();
         assert_eq!(p.foreign_keys[0].ref_columns, [id("id")]);
-        // Its own name stays: only the columns change
+        // The UNIQUE keeps its own name, only the columns change
         assert_eq!(t.unique_keys[0].name, Some(id("team_ID_ukey")));
     }
 
@@ -358,7 +361,7 @@ mod tests {
 
     #[test]
     fn a_foreign_key_target_that_is_no_entity_takes_its_spelling() {
-        // `team` belongs to no entity of this run: only `player`'s key names it
+        // `team` has no entity in this run, only the key of `player` names it
         let mut actual = db(vec![player("player", "team", "ID"), team("team", "ID")]);
         let desired = models(vec![player("player", "Team", "id")]);
         line_up(&mut actual, &mut [], &[&desired], IGNORED);
@@ -372,7 +375,7 @@ mod tests {
 
     #[test]
     fn a_table_wins_over_a_key_target_written_otherwise() {
-        // `Team` is an entity; `player`'s key writes it `team`
+        // `Team` is an entity, and the key of `player` writes it `team`
         let mut actual = db(vec![team("team", "id"), player("player", "team", "id")]);
         let desired = models(vec![team("Team", "id"), player("player", "team", "id")]);
         line_up(&mut actual, &mut [], &[&desired], IGNORED);

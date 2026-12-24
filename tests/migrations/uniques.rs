@@ -1,8 +1,7 @@
 //! UNIQUE constraints on the three databases: foreign keys to a unique column, the
-//! uniques Canyon makes and drops, the hand-made ones it keeps, and the cases the
-//! planner refuses before anything runs. Each test sets up its tables by hand (or
-//! through a first run), plans, checks the ops or the conflicts, runs, and reads the
-//! database back.
+//! UNIQUEs Canyon makes and drops, the hand-made ones it keeps, and the cases the planner
+//! refuses before anything runs. Each test sets up its tables by hand or with a first
+//! run, plans, checks the ops or the conflicts, runs, and reads the database back.
 
 use crate::support::migrations::plans::*;
 use crate::support::migrations::*;
@@ -19,11 +18,11 @@ use canyon_sql::CanyonResult;
 use canyon_sql::connection::DbConnection;
 use canyon_sql::migrations::{MigrationError, plan_models};
 
-// ---- the harness
+// ---- The harness
 
-/// Runs `statements` in one session where MySQL 8.4+ still takes a foreign key to a
-/// key that isn't unique or to its left part (`restrict_fk_on_non_standard_key`, error
-/// 6125 otherwise). 8.0 has no such setting and always takes them.
+/// Runs `statements` in one session where MySQL 8.4+ still accepts a foreign key to a key
+/// that isn't unique, or to the left part of a key (`restrict_fk_on_non_standard_key`,
+/// otherwise error 6125). 8.0 doesn't have that setting and always accepts them.
 #[cfg(feature = "mysql")]
 async fn exec_loose_fks(db: &TestDb, statements: &[&str]) -> CanyonResult<()> {
     let session = db.conn().acquire().await?;
@@ -34,7 +33,7 @@ async fn exec_loose_fks(db: &TestDb, statements: &[&str]) -> CanyonResult<()> {
     Ok(())
 }
 
-/// The plan's ops (Canyon's own tables left out), or its conflicts.
+/// The ops of the plan, without Canyon's own tables, or its conflicts.
 async fn plan(
     db: &TestDb,
     desired: &[TableDef],
@@ -43,7 +42,7 @@ async fn plan(
     plan_on(db.conn(), db, desired, d).await
 }
 
-/// The plan's warnings.
+/// The warnings of the plan.
 async fn plan_warnings(
     db: &TestDb,
     desired: &[TableDef],
@@ -102,7 +101,7 @@ fn uq(name: &str, columns: &[&str]) -> (String, Vec<String>) {
     )
 }
 
-/// The name of the only UNIQUE of `table` (hand-made ones have the database's name).
+/// The name of the only UNIQUE of `table`. A hand-made one has the name the database gave it.
 async fn only_unique(db: &TestDb, table: &str) -> String {
     let found = uniques(db, table).await;
     assert_eq!(found.len(), 1, "{table}: {found:?}");
@@ -155,7 +154,7 @@ fn entries(fk: bool) -> TableDef {
 const HAND_DETAILS: &str =
     "CREATE TABLE details (id INT NOT NULL PRIMARY KEY, external_id BIGINT NOT NULL UNIQUE)";
 
-// ---- a foreign key to a UNIQUE made by hand
+// ---- A foreign key to a UNIQUE made by hand
 
 db_test!(fk_to_a_hand_made_unique, async |db| {
     exec(db, &[HAND_DETAILS]).await?;
@@ -166,7 +165,7 @@ db_test!(fk_to_a_hand_made_unique, async |db| {
         Backend::Mysql => assert_eq!(hand, "external_id"),
     }
     let d = decisions(false);
-    // (a) `details` belongs to no entity
+    // (a) `details` has no entity
     applies(
         db,
         &[entries(true)],
@@ -177,7 +176,7 @@ db_test!(fk_to_a_hand_made_unique, async |db| {
         ],
     )
     .await?;
-    // (b) `details` is an entity now, its field not marked `unique`: the hand-made one stays
+    // (b) `details` is an entity now, but its field isn't marked `unique`. The hand-made UNIQUE stays
     applies(db, &[details(false), entries(true)], &d, &[]).await?;
     assert_eq!(uniques(db, "details").await, [uq(&hand, &["external_id"])]);
     let entries_t = read(db, &[]).await;
@@ -194,7 +193,7 @@ db_test!(fk_to_a_hand_made_unique, async |db| {
     Ok(())
 });
 
-// ---- the same without the UNIQUE
+// ---- The same without the UNIQUE
 
 db_test!(fk_to_a_plain_column_is_refused, async |db| {
     exec(
@@ -210,7 +209,7 @@ db_test!(fk_to_a_plain_column_is_refused, async |db| {
     Ok(())
 });
 
-// ---- a foreign key of another type than its target
+// ---- A foreign key with a different type than its target
 
 db_test!(fk_type_mismatch_names_both_types, async |db| {
     exec(db, &[HAND_DETAILS]).await?;
@@ -234,9 +233,9 @@ db_test!(fk_type_mismatch_names_both_types, async |db| {
         target_column: id("external_id"),
         target_type: ShownType::new("bigint", Some(BIG), false),
     })];
-    // The target read from the database (test-only: in an app a foreign key always points
-    // at an entity, here one of another crate that isn't in the run), then the target's
-    // entity in the same run
+    // First with the target read from the database, then with the target's entity in the
+    // same run. The first case only happens in a test: in an app a foreign key always
+    // points to an entity. Here it's like an entity of another crate that isn't in the run
     refuses(db, std::slice::from_ref(&entries_int), &d, &want).await?;
     refuses(db, &[details(false), entries_int], &d, &want).await?;
     let text = want[0].to_string();
@@ -250,7 +249,7 @@ db_test!(fk_type_mismatch_names_both_types, async |db| {
     Ok(())
 });
 
-// ---- Canyon makes the UNIQUE; it reads back equal
+// ---- Canyon makes the UNIQUE, and it reads back the same
 
 db_test!(declared_unique_from_empty, async |db| {
     let d = decisions(false);
@@ -278,7 +277,7 @@ db_test!(declared_unique_from_empty, async |db| {
         uniques_in(&catalog, "details"),
         [uq("details_external_id_ukey", &["external_id"])]
     );
-    // Round trip: the table reads back as the desired one, names aside
+    // The table reads back like the desired one, except for the names
     let mut back = catalog.model.table(&q("details")).unwrap().clone();
     for u in &mut back.unique_keys {
         u.name = None;
@@ -295,7 +294,7 @@ db_test!(declared_unique_from_empty, async |db| {
     }
     assert_eq!(back.primary_key, desired[0].primary_key);
     assert_eq!(back.unique_keys, desired[0].unique_keys);
-    // The UNIQUE and the FK are real
+    // The UNIQUE and the foreign key really work
     exec(
         db,
         &["INSERT INTO details (id, external_id) VALUES (1, 10)"],
@@ -307,7 +306,7 @@ db_test!(declared_unique_from_empty, async |db| {
     Ok(())
 });
 
-// ---- rows that share a value block a new UNIQUE
+// ---- Rows with the same value block a new UNIQUE
 
 db_test!(declared_unique_on_duplicates, async |db| {
     exec(
@@ -343,7 +342,7 @@ db_test!(declared_unique_on_duplicates, async |db| {
     Ok(())
 });
 
-// ---- NULLs never collide on PostgreSQL and MySQL; SQL Server takes one
+// ---- NULLs never collide on PostgreSQL and MySQL, SQL Server only takes one
 
 fn q_table() -> TableDef {
     b("Q", "q")
@@ -382,7 +381,7 @@ db_test!(nullable_unique_and_nulls, async |db| {
     Ok(())
 });
 
-// ---- a Canyon UNIQUE no longer declared is dropped
+// ---- A UNIQUE made by Canyon that's no longer declared is dropped
 
 db_test!(canyon_unique_undeclared_is_dropped, async |db| {
     let d = decisions(false);
@@ -425,7 +424,7 @@ db_test!(canyon_unique_dropped_with_its_foreign_key, async |db| {
     Ok(())
 });
 
-// ---- type and nullability changes on UNIQUE columns
+// ---- Type and nullability changes on UNIQUE columns
 
 db_test!(changes_on_unique_columns, async |db| {
     exec(
@@ -451,7 +450,8 @@ db_test!(changes_on_unique_columns, async |db| {
         "7 change type of t.code to bigint",
         "7 make t.nick NOT NULL",
     ];
-    // SQL Server refuses ALTER COLUMN on a column a UNIQUE uses (5074): drop, change, add back
+    // SQL Server refuses ALTER COLUMN on a column a UNIQUE uses (5074), so we drop the
+    // UNIQUE, change the column and add it back
     let cycled = [
         "6 drop unique constraint t_code_ukey of t",
         "6 drop unique constraint uq_t_nick of t",
@@ -477,9 +477,9 @@ db_test!(changes_on_unique_columns, async |db| {
     Ok(())
 });
 
-// ---- a dropped UNIQUE takes the foreign key along; it comes back on the other one
+// ---- A dropped UNIQUE takes its foreign key with it, and the key comes back on the other UNIQUE
 
-// Two statements: PostgreSQL keeps only the first of two equal UNIQUEs in one CREATE TABLE
+// Two statements, because PostgreSQL only keeps the first of two equal UNIQUEs in one CREATE TABLE
 const DETAILS_TWO_UNIQUES: [&str; 2] = [
     "CREATE TABLE details (id INT NOT NULL PRIMARY KEY, code BIGINT NOT NULL, \
      CONSTRAINT details_code_ukey UNIQUE (code))",
@@ -546,7 +546,7 @@ db_test!(dropped_unique_cycles_the_foreign_key, async |db| {
     Ok(())
 });
 
-// ---- a foreign key Canyon doesn't manage still needs the UNIQUE
+// ---- A foreign key Canyon doesn't manage still needs the UNIQUE
 
 db_test!(unique_an_unmanaged_fk_needs, async |db| {
     let d = decisions(false);
@@ -573,7 +573,7 @@ db_test!(unique_an_unmanaged_fk_needs, async |db| {
     Ok(())
 });
 
-// ---- MySQL backs a foreign key with the UNIQUE on its own column
+// ---- MySQL uses the UNIQUE on a foreign key's own column as the key's index
 
 db_test!(unique_on_a_foreign_key_column, async |db| {
     exec(
@@ -620,7 +620,7 @@ db_test!(unique_on_a_foreign_key_column, async |db| {
     Ok(())
 });
 
-// ---- the UNIQUEs on a dropped column go first, whoever made them
+// ---- The UNIQUEs on a dropped column go first, whoever made them
 
 db_test!(drop_column_with_uniques, async |db| {
     exec(
@@ -654,7 +654,7 @@ db_test!(drop_column_with_uniques, async |db| {
     Ok(())
 });
 
-// ---- a table rename takes Canyon's UNIQUE name along, so the old one is free
+// ---- A table rename also renames Canyon's UNIQUE, so the old name is free
 
 db_test!(table_rename_renames_the_unique, async |db| {
     let d = decisions(false);
@@ -672,7 +672,7 @@ db_test!(table_rename_renames_the_unique, async |db| {
         &["2 rename table details to details2"],
     )
     .await?;
-    // The SQL with its parameters (SQL Server binds the names of `sp_rename`)
+    // The SQL with its parameters, because on SQL Server the names for `sp_rename` are bound
     let sql: Vec<String> = (ops[0].statements.iter())
         .map(|s| format!("{} {:?}", s.sql, s.params))
         .collect();
@@ -690,7 +690,7 @@ db_test!(table_rename_renames_the_unique, async |db| {
         uniques(db, "details2").await,
         [uq("details2_external_id_ukey", &["external_id"])]
     );
-    // The old name is free for a new table
+    // A new table can use the old name
     applies(
         db,
         &[renamed, details_on("NewDetails", "details")],
@@ -716,7 +716,7 @@ fn details_on(entity: &str, table: &str) -> TableDef {
         .unwrap()
 }
 
-// ---- a SQL Server rebuild adds every UNIQUE back before the foreign keys
+// ---- A SQL Server rebuild adds every UNIQUE back before the foreign keys
 
 db_test!(rebuild_keeps_the_uniques, async |db| {
     exec(
@@ -773,7 +773,7 @@ db_test!(rebuild_keeps_the_uniques, async |db| {
     Ok(())
 });
 
-// ---- a rebuild would lose a unique *index* a foreign key uses
+// ---- A rebuild would lose a unique *index* that a foreign key uses
 
 db_test!(rebuild_would_lose_a_unique_index, async |db| {
     exec(
@@ -807,7 +807,7 @@ db_test!(rebuild_would_lose_a_unique_index, async |db| {
             )
             .await?
         }
-        // No rebuild there: the index stays
+        // The other backends don't rebuild, so the index stays
         _ => {
             applies(db, &[d2], &d, &["9 make d2.id generated by the database"]).await?;
         }
@@ -815,7 +815,7 @@ db_test!(rebuild_would_lose_a_unique_index, async |db| {
     Ok(())
 });
 
-// ---- the same with a type change that cycles the FKs first (SQL Server)
+// ---- The same with a type change, where the foreign keys are dropped and added back first (SQL Server)
 
 db_test_on!(
     rebuild_after_cycled_keys_would_lose_a_unique_index,
@@ -847,8 +847,8 @@ db_test_on!(
                     columns: vec![id("code")],
                     referenced_by: q("e"),
                 },
-                // `e.dc` stays INT, and SQL Server takes a foreign key only between equal
-                // types
+                // `e.dc` stays INT, and SQL Server only accepts a foreign key between
+                // columns of the same type
                 Conflict::ForeignKeyNotRestorable {
                     table: q("e"),
                     name: id("e_dc_fkey"),
@@ -864,7 +864,7 @@ db_test_on!(
     }
 );
 
-// ---- MySQL prefix and functional uniques aren't plain ones
+// ---- MySQL prefix and functional unique indexes aren't plain UNIQUEs
 
 db_test_on!(mysql_prefix_and_functional_uniques, mysql, async |db| {
     exec(
@@ -877,7 +877,7 @@ db_test_on!(mysql_prefix_and_functional_uniques, mysql, async |db| {
         ],
     )
     .await?;
-    // Read with no decode error; only the plain one is a UNIQUE
+    // They're read without errors, and only the plain one counts as a UNIQUE
     assert_eq!(uniques(db, "p").await, [uq("p_code_idx", &["code"])]);
     let p = |unique_s: bool| {
         let t = b("P", "p")
@@ -898,7 +898,7 @@ db_test_on!(mysql_prefix_and_functional_uniques, mysql, async |db| {
     };
     let d = decisions(false);
     refuses(db, &[p(false), r("s")], &d, &[not_key("r", "pv", "p")]).await?;
-    // The plain unique index is a target
+    // The plain unique index can be the target of a foreign key
     applies(
         db,
         &[p(false), r("code")],
@@ -906,7 +906,7 @@ db_test_on!(mysql_prefix_and_functional_uniques, mysql, async |db| {
         &["3 create table r", "11 add foreign key r (pv) to p"],
     )
     .await?;
-    // The prefix unique has Canyon's name: a declared `unique` on `s` takes the next
+    // The prefix index already has Canyon's name, so a declared `unique` on `s` gets the next one
     applies(
         db,
         &[p(true), r("code")],
@@ -921,7 +921,7 @@ db_test_on!(mysql_prefix_and_functional_uniques, mysql, async |db| {
     Ok(())
 });
 
-// ---- a deferrable UNIQUE is no target (PostgreSQL)
+// ---- A deferrable UNIQUE can't be a target (PostgreSQL)
 
 db_test_on!(pg_deferrable_unique, postgres, async |db| {
     exec(
@@ -943,8 +943,8 @@ db_test_on!(pg_deferrable_unique, postgres, async |db| {
         .unwrap();
     let d = decisions(false);
     refuses(db, &[d3, e3], &d, &[not_key("e3", "code", "d3")]).await?;
-    // Declared now: the name Canyon would give is the deferrable one's, so it takes
-    // the next
+    // Now it's declared. The deferrable UNIQUE has the name Canyon would give, so it gets
+    // the next one
     applies(
         db,
         &[details_code("D3", "d3", true)],
@@ -956,11 +956,11 @@ db_test_on!(pg_deferrable_unique, postgres, async |db| {
     Ok(())
 });
 
-// ---- a fill value would repeat in a UNIQUE column
+// ---- A fill value would repeat in a UNIQUE column
 
 db_test!(fill_into_a_unique_column, async |db| {
     let second = match db.backend() {
-        // SQL Server holds one NULL only
+        // SQL Server only allows one NULL
         Backend::Mssql => "INSERT INTO t (id, code) VALUES (2, 5)",
         _ => "INSERT INTO t (id, code) VALUES (2, NULL)",
     };
@@ -994,7 +994,7 @@ db_test!(fill_into_a_unique_column, async |db| {
     .await
 });
 
-// ---- a new NOT NULL unique column filled with one value
+// ---- A new NOT NULL unique column filled with one value
 
 db_test!(new_unique_column_with_a_fill, async |db| {
     exec(
@@ -1041,7 +1041,7 @@ db_test!(new_unique_column_with_a_fill, async |db| {
     Ok(())
 });
 
-// ---- uniques read in key order; what PostgreSQL adds to them
+// ---- UNIQUEs are read in the key's column order, and what PostgreSQL adds to them is ignored
 
 db_test!(uniques_read_in_key_order, async |db| {
     exec(
@@ -1077,10 +1077,10 @@ db_test!(uniques_read_in_key_order, async |db| {
     Ok(())
 });
 
-// ---- the CRUD tables made by hand (`external_id BIGINT NOT NULL UNIQUE`) and their entities
+// ---- The CRUD tables made by hand (`external_id BIGINT NOT NULL UNIQUE`) and their entities
 
 fn crud_tables(db: &TestDb) -> &'static [&'static str] {
-    // `tests/crud/foreign_key_operations.rs`, without the schema
+    // Like `tests/crud/foreign_key_operations.rs`, without the schema
     match db.backend() {
         Backend::Pg => &[
             "CREATE TABLE tournament_details (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, external_id BIGINT NOT NULL UNIQUE, description TEXT NOT NULL)",
@@ -1114,7 +1114,7 @@ db_test!(crud_tables_adopt_the_hand_made_uniques, async |db| {
         .filter(|t| t.name.to_string().starts_with("tournament_"))
         .collect();
     assert_eq!(desired.len(), 3);
-    // MySQL's TEXT reads as a type Canyon doesn't make: changing it needs a confirmation
+    // MySQL's TEXT reads as a type Canyon doesn't create, so changing it needs a confirmation
     let d = decisions(true);
     let ops = match plan(db, &desired, &d).await? {
         Ok(ops) => shown(&ops),
@@ -1135,7 +1135,7 @@ db_test!(crud_tables_adopt_the_hand_made_uniques, async |db| {
     Ok(())
 });
 
-// ---- a hand-made UNIQUE on a table renamed in this run
+// ---- A hand-made UNIQUE on a table renamed in this run
 
 db_test!(hand_made_unique_on_a_renamed_table, async |db| {
     let d = decisions(false);
@@ -1159,8 +1159,8 @@ db_test!(hand_made_unique_on_a_renamed_table, async |db| {
         ],
     )
     .await?;
-    // The foreign key target is checked on the table after this run's rename: the
-    // hand-made unique still backs it
+    // We check the foreign key's target on the table as it is after the rename, and the
+    // hand-made UNIQUE is still there for it
     applies(
         db,
         &[
@@ -1175,7 +1175,7 @@ db_test!(hand_made_unique_on_a_renamed_table, async |db| {
         uniques(db, "details2").await,
         [uq("details_code_hand", &["code"])]
     );
-    // Marked `unique`: the hand-made one is adopted, no second UNIQUE
+    // Marked `unique`: Canyon takes the hand-made one as its own, no second UNIQUE
     applies(
         db,
         &[
@@ -1194,9 +1194,9 @@ db_test!(hand_made_unique_on_a_renamed_table, async |db| {
     Ok(())
 });
 
-// ---- a primary key an unmanaged foreign key needs
+// ---- A primary key that a foreign key Canyon doesn't manage needs
 
-/// Destructive ops allowed; `t0.id_old` wasn't renamed to `id`.
+/// Destructive ops allowed, and `t0.id_old` wasn't renamed to `id`.
 fn not_renamed() -> Decisions {
     let mut d = decisions(true);
     d.column_renames.insert((q("t0"), id("id_old")), None);
@@ -1256,7 +1256,7 @@ db_test!(primary_key_moves_onto_a_unique_left_behind, async |db| {
     Ok(())
 });
 
-// ---- the same in another schema: the FK is on a table of a schema the model doesn't name
+// ---- The same in another schema: the foreign key is on a table in a schema the model doesn't use
 
 db_test!(primary_key_an_fk_in_another_schema_needs, async |db| {
     let s1 = db.schema("s1");
@@ -1266,8 +1266,8 @@ db_test!(primary_key_an_fk_in_another_schema_needs, async |db| {
          CONSTRAINT t1_r_fkey FOREIGN KEY (r) REFERENCES {parent} (id_old))"
     );
     exec(db, &[T0, &create_schema, &child]).await?;
-    // Canyon reads the foreign keys into the model from any schema: the plan stops
-    // before anything runs (MySQL used to add `t0.id`, then fail on the key, 1553)
+    // Canyon reads the foreign keys into the model from any schema, so the plan stops
+    // before anything runs. Before, MySQL added `t0.id` and then failed on the key (1553)
     refuses(
         db,
         &[t0(false)],
@@ -1282,7 +1282,7 @@ db_test!(primary_key_an_fk_in_another_schema_needs, async |db| {
     let t0_now = read(db, &[]).await.model;
     let t0_now = t0_now.table(&q("t0")).expect("t0");
     assert!(t0_now.column("id").is_none(), "nothing added to t0");
-    // Only the key's column of `s1.t1` is read, and it stays where it was
+    // We only read the key's column of `s1.t1`, and the table stays where it was
     let t1 = read(db, &[])
         .await
         .model
@@ -1298,8 +1298,8 @@ db_test!(primary_key_an_fk_in_another_schema_needs, async |db| {
     Ok(())
 });
 
-// A key left on those columns: the foreign key of `s1` is dropped and added back in its
-// own schema, under its own name
+// Another key stays on those columns, so the foreign key of `s1` is dropped and added
+// back in its own schema, with its own name
 db_test!(primary_key_moves_with_an_fk_in_another_schema, async |db| {
     let s1 = db.schema("s1");
     let (create_schema, parent) = other_schema(db, &s1);
@@ -1347,8 +1347,8 @@ db_test!(primary_key_moves_with_an_fk_in_another_schema, async |db| {
     Ok(())
 });
 
-// The same cycle, but the key has ON DELETE CASCADE, which Canyon doesn't write: the plan
-// stops instead of adding it back without it
+// The same drop and add back, but the key has ON DELETE CASCADE, which Canyon doesn't
+// write. The plan stops instead of adding it back without it
 db_test!(
     an_fk_with_options_in_another_schema_isnt_cycled,
     async |db| {
@@ -1385,9 +1385,10 @@ db_test!(
     }
 );
 
-// A foreign key of an entity, given ON DELETE CASCADE by hand. Canyon doesn't model the
-// option: a change that needs the key dropped and added back stops (Canyon would add it
-// back without it), one that doesn't touch the key applies and the option stays
+// A foreign key of an entity, with ON DELETE CASCADE added by hand. Canyon doesn't model
+// the option. A change that needs to drop and add back the key stops, because Canyon
+// would add it back without the option. A change that doesn't touch the key applies, and
+// the option stays
 const CASCADE_T1: &str = "CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, r INT NULL, \
     CONSTRAINT t1_r_fkey FOREIGN KEY (r) REFERENCES t0 (id_old) ON DELETE CASCADE)";
 
@@ -1463,8 +1464,8 @@ db_test!(
     }
 );
 
-// `t0.id_old` becomes BIGINT and the foreign key of `s1` stays INT: Canyon can't change a
-// table without an entity, and the database wouldn't take the key back (MySQL 3780)
+// `t0.id_old` becomes BIGINT and the foreign key of `s1` stays INT. Canyon can't change a
+// table without an entity, and the database wouldn't accept the key back (MySQL 3780)
 db_test!(an_fk_in_another_schema_blocks_a_type_change, async |db| {
     let s1 = db.schema("s1");
     let (create_schema, parent) = other_schema(db, &s1);
@@ -1496,7 +1497,7 @@ db_test!(an_fk_in_another_schema_blocks_a_type_change, async |db| {
     .await
 });
 
-// ---- a column rename renames Canyon's UNIQUE, so its old name is free
+// ---- A column rename renames Canyon's UNIQUE, so its old name is free
 
 db_test!(column_rename_renames_the_unique, async |db| {
     let d = decisions(false);
@@ -1564,7 +1565,7 @@ db_test!(unique_name_taken_outside_the_model, async |db| {
         ],
     )
     .await?;
-    // The name taken by something the model can't see: the UNIQUE gets the next one
+    // Something the model can't see has the name, so the UNIQUE gets the next one
     let next = async |ops: &[&str]| -> CanyonResult<()> {
         let report = applies(db, &declared(), &d, ops).await;
         report?;
@@ -1573,7 +1574,7 @@ db_test!(unique_name_taken_outside_the_model, async |db| {
     };
     match db.backend() {
         Backend::Pg => {
-            // An index name is a relation name in the schema
+            // An index name is a relation name of the schema, like a table's
             exec(db, &["CREATE INDEX details_code_ukey ON o (x)"]).await?;
             let warnings = plan_warnings(db, &declared(), &d).await?;
             assert_eq!(
@@ -1609,7 +1610,7 @@ db_test!(unique_name_taken_outside_the_model, async |db| {
             assert_eq!(only_unique(db, "details").await, "details_code_ukey");
         }
         Backend::Mysql => {
-            // Index names are per table
+            // Index names only need to be unique per table
             exec(db, &["CREATE INDEX details_code_ukey ON o (x)"]).await?;
             applies(
                 db,
@@ -1624,7 +1625,7 @@ db_test!(unique_name_taken_outside_the_model, async |db| {
     Ok(())
 });
 
-// ---- a foreign key whose name is taken gets the next free one
+// ---- A foreign key whose name is taken gets the next free one
 
 db_test!(foreign_key_name_taken_outside_the_model, async |db| {
     let d = decisions(false);
@@ -1638,13 +1639,13 @@ db_test!(foreign_key_name_taken_outside_the_model, async |db| {
     )
     .await?;
     let taken = match db.backend() {
-        // Constraint names are per table on PostgreSQL
+        // On PostgreSQL constraint names only need to be unique per table
         Backend::Pg => {
             "ALTER TABLE entries ADD CONSTRAINT entries_details_fkey CHECK (details > 0)"
         }
-        // Any object of the schema
+        // Any object of the schema takes the name
         Backend::Mssql => "ALTER TABLE o ADD CONSTRAINT entries_details_fkey CHECK (x > 0)",
-        // Foreign key names are per database on MySQL
+        // On MySQL foreign key names must be unique in the whole database
         Backend::Mysql => {
             "ALTER TABLE o ADD CONSTRAINT entries_details_fkey FOREIGN KEY (x) REFERENCES details (id)"
         }
@@ -1663,8 +1664,8 @@ db_test!(foreign_key_name_taken_outside_the_model, async |db| {
         .build()
         .unwrap();
     let desired = [details, entries];
-    // A foreign key isn't an index on PostgreSQL and SQL Server: an index of its name
-    // doesn't take it
+    // On PostgreSQL and SQL Server a foreign key isn't an index, so an index with the
+    // same name doesn't take the name
     let index = match db.backend() {
         Backend::Pg => Some((
             "CREATE INDEX entries_details_fkey ON o (x)",
@@ -1702,7 +1703,7 @@ db_test!(foreign_key_name_taken_outside_the_model, async |db| {
     Ok(())
 });
 
-// ---- no limit at the ninth name: the smallest free number wins
+// ---- No limit after the ninth name: the smallest free number wins
 
 db_test!(key_names_past_the_ninth, async |db| {
     let d = decisions(false);
@@ -1715,8 +1716,8 @@ db_test!(key_names_past_the_ninth, async |db| {
         ],
     )
     .await?;
-    // `entries_details_fkey` and `_2_` to `_11_` taken by objects outside the model; on
-    // MySQL and SQL Server one of them in capitals
+    // Objects outside the model take `entries_details_fkey` and `_2_` to `_11_`. On MySQL
+    // and SQL Server one of them is in capitals
     for n in 1..=11 {
         let name = match n {
             1 => "entries_details_fkey".to_owned(),
@@ -1749,7 +1750,7 @@ db_test!(key_names_past_the_ninth, async |db| {
             .build()
             .unwrap(),
     ];
-    // SQL Server with an exact collation: the name in capitals leaves `_7_` free
+    // On SQL Server with an exact collation, the name in capitals leaves `_7_` free
     let exact = db.backend() == Backend::Mssql && read(db, &[]).await.names.tables == Case::Exact;
     let used = if exact {
         "entries_details_7_fkey"
@@ -1775,8 +1776,8 @@ db_test!(key_names_past_the_ninth, async |db| {
     Ok(())
 });
 
-// ---- a numbered name follows a rename like the first one: the new table's first
-// ---- name, or the next free number (MySQL: foreign keys keep their names)
+// ---- A numbered name follows a rename like an unnumbered one: it becomes the first name
+// ---- for the new table, or the next free number (on MySQL foreign keys keep their names)
 
 db_test!(numbered_names_follow_renames, async |db| {
     let d = decisions(false);
@@ -1789,7 +1790,7 @@ db_test!(numbered_names_follow_renames, async |db| {
         ],
     )
     .await?;
-    // Objects outside the model holding the names `table` would give the keys
+    // Objects outside the model that have the names `table` would give the keys
     let takers = |table: &str| -> Vec<String> {
         let (fk, uk) = (
             format!("{table}_details_fkey"),
@@ -1842,7 +1843,7 @@ db_test!(numbered_names_follow_renames, async |db| {
         [uq("entries_code_2_ukey", &["code"])]
     );
 
-    // The new table's first names are taken too: the next free number
+    // The first names for the new table are taken too, so the keys get the next free number
     run_sql(takers("entry_lines")).await?;
     applies(
         db,
@@ -1876,7 +1877,7 @@ db_test!(numbered_names_follow_renames, async |db| {
     Ok(())
 });
 
-// ---- MySQL names an unnamed UNIQUE after its column, even one ending in `_ukey`
+// ---- MySQL names a UNIQUE without a name after its column, also when the column ends in `_ukey`
 
 db_test_on!(mysql_unique_named_like_its_column, mysql, async |db| {
     exec(
@@ -1896,7 +1897,7 @@ db_test_on!(mysql_unique_named_like_its_column, mysql, async |db| {
     Ok(())
 });
 
-// ---- MySQL foreign keys on the left part of a dropped UNIQUE
+// ---- MySQL foreign keys on the left part of a UNIQUE that's dropped
 
 db_test_on!(mysql_fk_on_a_left_prefix_of_a_unique, mysql, async |db| {
     exec_loose_fks(
@@ -1947,9 +1948,9 @@ db_test_on!(mysql_fk_on_a_left_prefix_of_a_unique, mysql, async |db| {
     Ok(())
 });
 
-// ---- the name a column rename freed, taken by a new UNIQUE in a run that also
-// cycles a foreign key. One run can't do both: the resolver pairs columns by name first,
-// so `slug` can't be renamed while the model still has a `slug`
+// ---- A new UNIQUE takes the name a column rename freed, in a run that also drops and
+// adds back a foreign key. The rename needs its own run: renames match columns by name
+// first, so `slug` can't be renamed while the model still has a `slug`
 
 db_test!(freed_name_reused_while_a_key_is_cycled, async |db| {
     let d = decisions(false);
@@ -2012,8 +2013,9 @@ db_test!(freed_name_reused_while_a_key_is_cycled, async |db| {
 });
 
 // ---- MySQL foreign keys on the left part of a primary key that changes.
-// MySQL 8.4+ won't add such a key back (6125) and the drop before it can't be rolled
-// back, so the plan stops first on every version; with a whole key on `a` it goes round
+// MySQL 8.4+ won't add such a key back (6125), and the drop before it can't be rolled
+// back, so the plan stops first on every version. With a whole key on `a`, the key is
+// dropped and added back
 
 db_test_on!(
     mysql_fk_on_a_left_prefix_of_a_primary_key,
@@ -2069,8 +2071,8 @@ db_test_on!(
     }
 );
 
-// ---- SQL Server UNIQUE options. `IGNORE_DUP_KEY` is still a key a foreign key
-// can use; a disabled one isn't (1776), so introspection leaves it out
+// ---- SQL Server UNIQUE options. A foreign key can still use a key with `IGNORE_DUP_KEY`,
+// but not a disabled one (1776), so introspection leaves that one out
 
 db_test_on!(mssql_unique_options, mssql, async |db| {
     exec(
@@ -2107,7 +2109,7 @@ db_test_on!(mssql_unique_options, mssql, async |db| {
     Ok(())
 });
 
-// ---- DuplicateUniqueName: two declared uniques Canyon would give one name
+// ---- DuplicateUniqueName: two declared UNIQUEs that would get the same name
 
 db_test!(two_uniques_one_name, async |db| {
     let t = |entity: &str, table: &str, column: &str| {
@@ -2132,8 +2134,8 @@ db_test!(two_uniques_one_name, async |db| {
     .await
 });
 
-// ---- The CRUD models on a database with nothing: the FKs to `external_id` need the
-// `unique` on it (with only the database's UNIQUEs this stopped with `ForeignKeyNotKey`)
+// ---- The CRUD models on an empty database. The foreign keys to `external_id` need the
+// `unique` on it. When we only had the database's UNIQUEs, this stopped with `ForeignKeyNotKey`
 
 db_test!(crud_models_on_an_empty_database, async |db| {
     let resolved = canyon_sql::migrations::resolve(None, &[crate::tests_models::ENTITIES]).unwrap();
@@ -2167,7 +2169,7 @@ db_test!(crud_models_on_an_empty_database, async |db| {
             &["external_id"]
         )]
     );
-    // The snapshot keeps them
+    // The snapshot has them
     let json: String = db
         .conn()
         .query_one_for("SELECT model FROM canyon_schema_snapshot", &[])
@@ -2197,7 +2199,8 @@ db_test!(crud_models_on_an_empty_database, async |db| {
     Ok(())
 });
 
-// ---- A unique on a table in another schema: made, read back, its FK across schemas
+// ---- A UNIQUE on a table in another schema: we make it, read it back, and use it for a
+// ---- foreign key across schemas
 
 db_test!(unique_in_another_schema, async |db| {
     let s1 = db.schema("s1");
@@ -2238,7 +2241,7 @@ db_test!(unique_in_another_schema, async |db| {
         uniques_in(&catalog, &target),
         [uq("details_external_id_ukey", &["external_id"])]
     );
-    // Undeclared: dropped there too
+    // Not declared anymore, so it's dropped there too
     let plain = b("Details", "details")
         .schema(&s1)
         .column("id", INT, false)

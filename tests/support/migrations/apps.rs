@@ -1,5 +1,5 @@
-//! The apps in `tests/fixtures/` with `#[canyon_sql::main]`, each run from a temp dir
-//! (outside the repo) whose `canyon.toml` points at one throwaway database.
+//! Runs the apps in `tests/fixtures/` that use `#[canyon_sql::main]`. Each one runs from
+//! a temp dir outside the repo, with a `canyon.toml` that points at one throwaway database.
 
 use super::read;
 use crate::support::test_db::TestDb;
@@ -16,8 +16,8 @@ pub(crate) const ENABLED: &str = "'enabled'";
 
 pub(crate) const NOT_AT_STARTUP: &str = "{ enabled = true, at_startup = false }";
 
-/// The `[[canyon_sql.datasources]]` block of `datasource` in `tests/canyon.toml` (the
-/// file `test.sh` points at the local servers), without its header.
+/// The `[[canyon_sql.datasources]]` block of `datasource` in `tests/canyon.toml`, without
+/// its header. `test.sh` rewrites that file to point at the local servers.
 pub(crate) fn datasource_block(datasource: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("canyon.toml");
     let config = std::fs::read_to_string(&path).expect("tests/canyon.toml is readable");
@@ -28,8 +28,8 @@ pub(crate) fn datasource_block(datasource: &str) -> String {
         .to_owned()
 }
 
-/// A config with `datasource` pointed at `db_name` and the given `migrations` value;
-/// `port` replaces the host and port with `127.0.0.1:port`.
+/// A config with `datasource` pointing at `db_name`, with the given `migrations` value.
+/// If `port` is given, the host and port become `127.0.0.1:port`.
 pub(crate) fn startup_toml(
     datasource: &str,
     db_name: &str,
@@ -56,7 +56,7 @@ pub(crate) fn startup_toml(
     out
 }
 
-/// A temp dir with a `canyon.toml`, removed on drop.
+/// A temp dir with a `canyon.toml`. It's removed when dropped.
 pub(crate) struct AppDir(pub(crate) PathBuf);
 
 impl AppDir {
@@ -103,7 +103,7 @@ impl AppDir {
             .stderr(Stdio::piped());
         let mut child = command.spawn().expect("the app starts");
         let mut stdin = child.stdin.take().expect("a piped stdin");
-        // An app that stopped before reading closes the pipe: its output tells why
+        // If the app stopped before reading, the write fails. We ignore it, its output tells why
         let _ = stdin.write_all(input.as_bytes()).await;
         drop(stdin);
         let output = timeout(Duration::from_secs(120), child.wait_with_output())
@@ -114,7 +114,7 @@ impl AppDir {
     }
 
     async fn output(&self, mut command: Command) -> App {
-        // tokio's `output` inherits stdin: no app may wait on the test's input
+        // tokio's `output` gives the app our stdin, so we close it and no app waits on the test's input
         command
             .current_dir(&self.0)
             .kill_on_drop(true)
@@ -153,7 +153,8 @@ impl App {
         assert_eq!(self.stdout().trim(), stdout, "stderr: {}", self.stderr());
     }
 
-    /// Exit code 1, `message` on stderr, no panic, the body never ran.
+    /// Checks the app exited with code 1, with `message` on stderr and no panic, and that
+    /// the body of `main` never ran (it would print to stdout).
     pub(crate) fn assert_failed(&self, message: &str) {
         let stderr = self.stderr();
         assert_eq!(self.code(), Some(1), "stderr: {stderr}");
@@ -163,7 +164,7 @@ impl App {
     }
 }
 
-/// Nothing at all in the database, not even Canyon's tables.
+/// Checks the database is empty, not even Canyon's tables are there.
 pub(crate) async fn assert_untouched(db: &TestDb) {
     let catalog = read(db, &[]).await;
     assert!(catalog.model.tables.is_empty(), "{:?}", catalog.model);

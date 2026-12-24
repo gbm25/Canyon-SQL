@@ -1,5 +1,5 @@
-//! MySQL catalog: `information_schema`. A schema is a database; the default one is the
-//! connection's.
+//! The MySQL catalog: `information_schema`. A schema is a database, and the default one is
+//! the connection's database.
 
 use super::{InnodbForeignKey, IntrospectError, KeyKind, RawColumn, RawKey, Reader, Session};
 use super::{bind_list, bind_rows, key, schema_filter, version};
@@ -33,9 +33,11 @@ const KEYS: &str = "SELECT k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, tc.C
       CASE WHEN rc.UPDATE_RULE NOT IN ('NO ACTION', 'RESTRICT') THEN CONCAT('ON UPDATE ', rc.UPDATE_RULE) END, \
       CASE WHEN rc.DELETE_RULE NOT IN ('NO ACTION', 'RESTRICT') THEN CONCAT('ON DELETE ', rc.DELETE_RULE) END), \
       '') END";
-// InnoDB's RESTRICT is NO ACTION, what a key Canyon writes gets: neither is an option.
-// The right to alter a table: the current user's grants, named `'user'@'host'` as the
-// privilege views do. Only direct grants are there: a right from a role reads as missing
+// In InnoDB RESTRICT is the same as NO ACTION, which is what a key Canyon writes gets, so
+// neither counts as an option.
+// The right to alter a table: the current user's grants, named `'user'@'host'` like the
+// privilege views name them. Those views only have direct grants, so a right that comes
+// from a role looks missing
 const ALTERABLE: &str = ", (EXISTS (SELECT 1 FROM information_schema.USER_PRIVILEGES p \
       WHERE p.GRANTEE = g.grantee AND p.PRIVILEGE_TYPE = 'ALTER') \
     OR EXISTS (SELECT 1 FROM information_schema.SCHEMA_PRIVILEGES p \
@@ -55,9 +57,10 @@ const KEYS_FROM: &str = " FROM information_schema.KEY_COLUMN_USAGE k \
       AND tc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
     LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc ON rc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
       AND rc.TABLE_NAME = k.TABLE_NAME AND rc.CONSTRAINT_NAME = k.CONSTRAINT_NAME";
-// Constraints are joined by name: a UNIQUE key may share its name with a foreign key, so a
-// foreign key only takes the rows that reference something. A UNIQUE here is any unique
-// index; one on a prefix (`s(10)`) or an expression doesn't read as plain columns: left out
+// Constraints are joined by name, and a UNIQUE key may have the same name as a foreign key,
+// so a foreign key only takes the rows that point to something. A UNIQUE here is any
+// unique index. One on a prefix (`s(10)`) or an expression isn't plain columns, so we leave
+// it out
 const KEYS_TAIL: &str = " AND tc.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'FOREIGN KEY', 'UNIQUE') \
     AND (tc.CONSTRAINT_TYPE = 'FOREIGN KEY') = (k.REFERENCED_TABLE_NAME IS NOT NULL) \
     AND (tc.CONSTRAINT_TYPE <> 'UNIQUE' OR NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS s \
@@ -66,21 +69,21 @@ const KEYS_TAIL: &str = " AND tc.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'FOREIGN KEY
       AND (s.SUB_PART IS NOT NULL OR s.EXPRESSION IS NOT NULL))) \
     ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
 
-// InnoDB's own list of foreign keys, every one on the server whatever the login's rights
-// (newer servers ask for PROCESS). Names are `db/name`, written as they are: unlike
-// `INNODB_TABLES`, no `@002d` escapes (checked on 8.0.16 and 26.7)
+// InnoDB's own list of foreign keys: every key on the server, whatever the login's rights
+// (newer servers need PROCESS for it). Names are `db/name`, written as they are. Unlike
+// `INNODB_TABLES`, there are no `@002d` escapes (checked on 8.0.16 and 26.7)
 const HIDDEN_KEYS: &str = "SELECT f.ID, f.FOR_NAME, f.REF_NAME, c.FOR_COL_NAME, c.REF_COL_NAME \
     FROM information_schema.INNODB_FOREIGN f \
     JOIN information_schema.INNODB_FOREIGN_COLS c ON c.ID = f.ID \
     WHERE f.REF_NAME IN ";
 const HIDDEN_KEYS_TAIL: &str = " ORDER BY f.ID, c.POS";
 
-/// `db/table` as `INNODB_FOREIGN` names it.
+/// `db/table`, the way `INNODB_FOREIGN` names it.
 pub(super) fn innodb_name(schema: &str, table: &str) -> String {
     format!("{schema}/{table}")
 }
 
-/// The foreign keys `INNODB_FOREIGN` has into the tables named `names` (from
+/// The foreign keys that `INNODB_FOREIGN` has into the tables in `names` (made with
 /// [`innodb_name`]).
 pub(super) fn hidden_keys_query(w: &mut DdlWriter<MySql>, names: &[String]) {
     w.raw(HIDDEN_KEYS);
@@ -88,9 +91,9 @@ pub(super) fn hidden_keys_query(w: &mut DdlWriter<MySql>, names: &[String]) {
     w.raw(HIDDEN_KEYS_TAIL);
 }
 
-/// `db/name` split at the first `/`, the default schema as `None`. A database name with
-/// a `/` is split wrong (the name can't tell): only for the table that has the key, so
-/// the key shows under another name and still stops the plan.
+/// `db/name` split at the first `/`, with the default schema as `None`. A database name
+/// with a `/` is split wrong, because the name alone can't tell. That only happens for the
+/// table that has the key, so the key shows with a wrong name but still stops the plan.
 fn split_innodb(
     value: &str,
     default_schema: &str,
@@ -104,20 +107,20 @@ fn split_innodb(
     Some((schema, Ident::from_catalog(name)))
 }
 
-/// What the rows of `INNODB_FOREIGN` are read against.
+/// What we compare the rows of `INNODB_FOREIGN` with.
 pub(super) struct HiddenLookup<'a> {
     pub(super) default_schema: &'a str,
-    /// The tables asked about, by the name bound in the query ([`innodb_name`]).
+    /// The tables we asked about, with the name bound in the query ([`innodb_name`]).
     pub(super) asked: &'a [(String, QualifiedName)],
-    /// The `db/name` of every foreign key the catalog shows: not hidden.
+    /// The `db/name` of every foreign key the catalog shows. Those aren't hidden.
     pub(super) seen: &'a [String],
-    /// How the server compares names: on `lower_case_table_names` 1 and 2 InnoDB keeps
+    /// How the server compares names. With `lower_case_table_names` 1 and 2 InnoDB keeps
     /// them in lower case, while `asked` and `seen` have the entities' spelling.
     pub(super) names: NameRules,
 }
 
-/// One key per `ID`, its columns in order, the ones the catalog shows left out. A key
-/// whose names don't split, or that points at a table not asked about, is left out too.
+/// One key per `ID`, with its columns in order, without the keys the catalog shows. A key
+/// whose names don't split, or that points to a table we didn't ask about, is left out too.
 pub(super) fn hidden_keys(
     result: &CanyonRows,
     lookup: &HiddenLookup<'_>,
@@ -137,7 +140,8 @@ pub(super) fn hidden_keys(
     Ok(group_hidden(rows, lookup))
 }
 
-/// Rows of `ID, FOR_NAME, REF_NAME, FOR_COL_NAME, REF_COL_NAME`, a key's rows together.
+/// Groups rows of `ID, FOR_NAME, REF_NAME, FOR_COL_NAME, REF_COL_NAME` into keys. The rows
+/// of a key come one after the other.
 fn group_hidden(rows: Vec<[String; 5]>, lookup: &HiddenLookup<'_>) -> Vec<InnodbForeignKey> {
     let mut keys: Vec<InnodbForeignKey> = Vec::new();
     let mut last: Option<(String, bool)> = None;
@@ -190,7 +194,7 @@ fn rows<'a>(rows: &'a CanyonRows, stage: &'static str) -> Result<&'a [Row], Intr
         .map_err(|e| IntrospectError::decode(stage, e))
 }
 
-/// A nullable value by position; `Row::get` would panic on a value it can't convert.
+/// A nullable value by position. `Row::get` would panic on a value it can't convert.
 fn opt<T: FromValue>(
     row: &Row,
     stage: &'static str,
@@ -211,7 +215,7 @@ fn required<T: FromValue>(row: &Row, stage: &'static str, i: usize) -> Result<T,
 }
 
 /// `COLUMN_DEFAULT` is SQL only when `EXTRA` says `DEFAULT_GENERATED`, or for a `bit`
-/// value (`b'1'`); otherwise it's the value itself, unquoted.
+/// value (`b'1'`). Otherwise it's the value itself, without quotes.
 fn default_of(
     value: Option<String>,
     extra: &str,
@@ -239,9 +243,9 @@ fn default_of(
     }))
 }
 
-/// An expression default as SQL. MySQL 8 shows its quotes backslash-escaped
-/// (`concat(_utf8mb4\'a\')`): undone only when that's there, and the result has to end
-/// outside any quoted text, or text from inside a string would become SQL.
+/// An expression default as SQL. MySQL 8 shows its quotes escaped with a backslash
+/// (`concat(_utf8mb4\'a\')`). We only undo that when it's there, and the result must end
+/// outside any quoted text, otherwise text from inside a string would become SQL.
 fn expression(value: String) -> Result<CatalogSql, IntrospectError> {
     let sql = if value.contains("\\'") {
         let mut out = String::with_capacity(value.len());
@@ -267,7 +271,8 @@ fn expression(value: String) -> Result<CatalogSql, IntrospectError> {
     }
 }
 
-/// Every `'…'`, `"…"` and `` `…` `` closes (doubled quotes and backslash escapes inside).
+/// `true` if every `'…'`, `"…"` and `` `…` `` is closed (with doubled quotes and backslash
+/// escapes inside).
 fn quotes_balanced(sql: &str) -> bool {
     let mut open: Option<char> = None;
     let mut chars = sql.chars().peekable();
@@ -375,10 +380,10 @@ impl Reader for MysqlReader {
         w.raw(KEYS_TAIL);
     }
 
-    // `information_schema` spans the whole server. `REFERENTIAL_CONSTRAINTS` is looked up
-    // by the referenced table, then the key's columns by its name: 0.9 ms with 100 other
-    // databases and 2000 keys on the server, where filtering `KEY_COLUMN_USAGE` on the
-    // referenced table scans every key (20 ms)
+    // `information_schema` covers the whole server. We look up `REFERENTIAL_CONSTRAINTS` by
+    // the referenced table first, then the key's columns by its name. That takes 0.9 ms
+    // with 100 other databases and 2000 keys on the server. Filtering `KEY_COLUMN_USAGE` on
+    // the referenced table scans every key instead (20 ms)
     fn incoming_keys_query(w: &mut DdlWriter<MySql>, schemas: &[String], tables: &[(&str, &str)]) {
         w.raw("SELECT STRAIGHT_JOIN ")
             .raw(&KEYS["SELECT ".len()..])
@@ -510,7 +515,7 @@ mod tests {
 
     #[test]
     fn escaped_expressions_are_unescaped() {
-        // As MySQL shows `DEFAULT (concat('a','b'))` and `DEFAULT ('it''s')`
+        // How MySQL shows `DEFAULT (concat('a','b'))` and `DEFAULT ('it''s')`
         assert_eq!(
             default(
                 r"concat(_utf8mb4\'a\',_utf8mb4\'b\')",
@@ -531,13 +536,13 @@ mod tests {
 
     #[test]
     fn expressions_that_would_end_a_string_early_are_refused() {
-        // Not escaped: kept as it is
+        // Not escaped, so it's kept as it is
         assert_eq!(
             default("concat('a','b')", "DEFAULT_GENERATED", "varchar"),
             expr("concat('a','b')")
         );
-        // Unescaping these would leave a quote open, so text from inside a string would
-        // become SQL: refused
+        // Unescaping these would leave a quote open, and text from inside a string would
+        // become SQL, so they're refused
         for value in [r"_utf8mb4'a\'b'", r"concat(\'a)"] {
             assert!(
                 default_of(Some(value.into()), "DEFAULT_GENERATED", "varchar").is_err(),
@@ -563,8 +568,8 @@ mod tests {
         assert_eq!(read(""), None);
     }
 
-    /// `UNIQUE` rows are read, prefix and functional ones left out: they don't read as
-    /// plain columns.
+    /// `UNIQUE` rows are read, but prefix and functional ones are left out, because they
+    /// aren't plain columns.
     #[test]
     fn keys_include_plain_uniques_only() {
         let mut w = DdlWriter::<MySql>::new();
@@ -671,7 +676,7 @@ mod tests {
     #[test]
     fn hidden_keys_match_names_that_only_differ_in_case_where_mysql_ignores_it() {
         let row = |fk: &str, from: &str, to: &str| [fk, from, to, "team", "id"].map(str::to_owned);
-        // lower_case_table_names 1: InnoDB has every name in lower case
+        // With lower_case_table_names 1 InnoDB has every name in lower case
         let rows = vec![
             row("app/player_team_fkey", "app/player", "app/team"),
             row("stats/seen_fkey", "stats/daily", "app/team"),
@@ -702,7 +707,7 @@ mod tests {
                 ref_columns: vec![Ident::from_catalog("id")],
             }]
         );
-        // Exact names (0): `seen_fkey` is another key, and both point at `team`, not `Team`
+        // Exact names (0): `seen_fkey` is a different key, and both point to `team`, not `Team`
         let asked_exact = [("app/Team".to_owned(), asked[0].1.clone())];
         let exact = HiddenLookup {
             asked: &asked_exact,
@@ -719,17 +724,17 @@ mod tests {
         let rows = vec![
             row("s1/t1_r_fkey", "s1/t1", "app/t0", "a", "x"),
             row("s1/t1_r_fkey", "s1/t1", "app/t0", "b", "y"),
-            // A name that doesn't split: left out, its second row too
+            // A name that doesn't split is left out, and its second row too
             row("t2_fkey", "t2", "app/t0", "a", "x"),
             row("t2_fkey", "t2", "app/t0", "b", "y"),
             row("app/t3_fkey", "app/t3", "app/t0", "r", "x"),
-            // Other characters are written as they are; a `/` in a name goes with it
+            // Other characters are written as they are, and a `/` in a name stays with it
             row("s-1/k-ey", "s-1/a/b-c", "app/t0", "r-1", "x"),
-            // The catalog shows it: left out
+            // The catalog shows it, so it's left out
             row("s1/seen_fkey", "s1/t1", "app/t0", "a", "x"),
-            // Into a table not asked about: left out
+            // It points to a table we didn't ask about, so it's left out
             row("s1/t4_fkey", "s1/t4", "app/zz", "a", "x"),
-            // Into a database whose name has a `/`: read by the name asked for
+            // It points into a database whose name has a `/`, and we read it by the name we asked for
             row("s1/t5_fkey", "s1/t5", "a/b/t9", "a", "x"),
         ];
         let t9 = QualifiedName {

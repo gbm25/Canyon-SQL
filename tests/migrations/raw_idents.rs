@@ -1,5 +1,5 @@
-//! A field named with a raw identifier (`r#type`): the migrations make the column `type`,
-//! and the CRUD queries, the field enums and the row mapping use that name too.
+//! A field with a raw name like `r#type`. The migrations create the column `type`, and the
+//! CRUD queries, the field enums and the row mapping use that name too.
 
 use crate::support::migrations::*;
 use crate::support::per_backend;

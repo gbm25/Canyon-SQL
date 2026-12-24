@@ -1,4 +1,4 @@
-//! Every way a migration run can fail, with the text the user reads.
+//! Every way a migration run can fail, with the text the user sees.
 
 use crate::dialect::LowerError;
 use crate::introspect::IntrospectError;
@@ -9,18 +9,18 @@ use crate::report::DatasourceReport;
 use canyon_core::error::CanyonError;
 use std::fmt;
 
-/// What a failed run without a transaction (MySQL) kept: MySQL can't roll back DDL, and
-/// Canyon doesn't try to undo or finish it. The next run plans from what's there.
+/// What a failed run without a transaction (MySQL) left behind. MySQL can't roll back DDL,
+/// and Canyon doesn't try to undo or finish it. The next run plans from what's there.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Kept {
-    /// The ops that ran every statement before the failure, in order, as the history
-    /// names them.
+    /// The ops that ran all their statements before the failure, in order, with the names
+    /// the history uses.
     pub ran: Vec<String>,
-    /// An op that ran some of its statements, not all (on MySQL a rename runs its
-    /// `RENAME` and then one `RENAME INDEX` per UNIQUE that follows it).
+    /// An op that ran some of its statements, but not all. On MySQL a rename runs its
+    /// `RENAME` and then one `RENAME INDEX` for each UNIQUE that follows it.
     pub partly_ran: Option<PartlyRan>,
-    /// The foreign keys the run dropped to make a change and didn't get to add back.
+    /// The foreign keys the run dropped to make a change and didn't add back.
     pub missing_keys: Vec<MissingKey>,
 }
 
@@ -38,11 +38,11 @@ impl Kept {
     }
 }
 
-/// An op of a failed run that ran only its first statements.
+/// An op of a failed run that only ran its first statements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PartlyRan {
-    /// The op, as the history names it.
+    /// The op, with the name the history uses.
     pub op: String,
     /// How many of its statements ran.
     pub statements: usize,
@@ -54,19 +54,19 @@ impl PartlyRan {
     }
 }
 
-/// A foreign key a failed MySQL run dropped to make a change and didn't get to add back.
-/// MySQL can't roll back DDL, and Canyon doesn't add it back after a failure: the error
-/// lists it with the SQL that does. A key the plan drops for good isn't one of these.
+/// A foreign key a failed MySQL run dropped to make a change and didn't add back. MySQL
+/// can't roll back DDL, and Canyon doesn't add it back after a failure, so the error lists
+/// it with the SQL that adds it back. A key the plan drops for good isn't one of these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MissingKey {
-    /// Its table, with the names the statements that ran left it.
+    /// Its table, with the names it has after the statements that ran.
     pub table: QualifiedName,
-    /// Its name: the one the plan gives it when a rename that ran changed its table or
-    /// columns.
+    /// Its name. When a rename that ran changed its table or columns, the name the plan
+    /// gives it.
     pub name: Ident,
-    /// The SQL that adds it back, against the database as the run left it. Empty when
-    /// Canyon can't write it.
+    /// The SQL that adds it back, for the database as the run left it. Empty when Canyon
+    /// can't write it.
     pub statements: Vec<String>,
     /// Who adds it back.
     pub add_back: AddBack,
@@ -76,12 +76,12 @@ pub struct MissingKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AddBack {
-    /// Its table has an entity: the next run adds it back.
+    /// Its table has an entity, so the next run adds it back.
     NextRun,
-    /// Its table has no entity: only this run would have added it back. Add it by hand.
+    /// Its table has no entity, so only this run would have added it back. Add it by hand.
     ByHand,
-    /// Canyon couldn't follow the ops that ran (a bug): it may be one the plan drops for
-    /// good. Check it by hand.
+    /// Canyon couldn't follow the ops that ran (a bug), so it may be a key the plan drops
+    /// for good. Check it by hand.
     Unknown,
 }
 
@@ -126,9 +126,9 @@ impl fmt::Display for MissingKey {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum MigrationError {
-    /// Per datasource. Nothing was applied.
+    /// The conflicts of each datasource. Nothing was applied.
     Conflicts(Vec<(String, Vec<Conflict>)>),
-    // Boxed: the driver errors are large, and every `Result` carries this type
+    // Boxed, because the driver errors are large and every `Result` carries this type
     Database {
         datasource: String,
         stage: &'static str,
@@ -153,12 +153,12 @@ pub enum MigrationError {
         source: Box<CanyonError>,
         /// The plan ran inside a transaction (false for MySQL).
         transactional: bool,
-        /// The transaction was rolled back. Only meaningful when `transactional`.
+        /// The transaction was rolled back. Only means something when `transactional`.
         rolled_back: bool,
-        /// Without a transaction (MySQL): what ran and the foreign keys it left dropped.
+        /// Without a transaction (MySQL): what ran, and the foreign keys it left dropped.
         /// `None` in a transaction.
         kept: Option<Box<Kept>>,
-        /// The plan's warnings. The message shows them when what ran stays (no
+        /// The warnings of the plan. The message shows them when what ran stays (no
         /// transaction, or the rollback failed).
         warnings: Vec<Warning>,
     },
@@ -166,15 +166,15 @@ pub enum MigrationError {
         datasource: String,
         source: LowerError,
     },
-    /// The plan ran but its COMMIT failed: whether the database kept it isn't known.
+    /// The plan ran but its COMMIT failed, so we don't know if the database kept it.
     Commit {
         datasource: String,
         source: Box<CanyonError>,
     },
-    /// A datasource `canyon.toml` sets up in a way the run can't use: no name, a name the
-    /// history can't store, no connection, or the same database as another datasource.
+    /// A datasource in `canyon.toml` the run can't use: no name, a name the history can't
+    /// store, no connection, or the same database as another datasource.
     Config { datasource: String, detail: String },
-    /// A datasource would migrate, but the entity set is empty. Nothing was read.
+    /// A datasource would migrate, but there are no entities. Nothing was read.
     NoEntities { datasource: String },
     /// The entities can't make a model (two on one table, a bad table). Nothing was read.
     InvalidEntities(Vec<ModelError>),
@@ -184,10 +184,10 @@ pub enum MigrationError {
         source: Box<CanyonError>,
     },
     /// The user aborted `--canyon-interactive` (`a`, or the input is closed), or stopped
-    /// with no conflict left. Nothing ran.
+    /// when no conflict was left. Nothing ran.
     Aborted,
-    /// A datasource failed after others were applied: those stay applied, there is no
-    /// transaction across databases. The ones after the failed one were not attempted.
+    /// A datasource failed after others were applied. Those stay applied, because there's
+    /// no transaction across databases. The ones after the failed one weren't tried.
     PartlyApplied {
         applied: Vec<DatasourceReport>,
         not_attempted: Vec<String>,
@@ -283,7 +283,7 @@ impl fmt::Display for MigrationError {
                     missing_keys,
                 }) = kept.as_deref()
                 {
-                    // No server code: MySQL never refused it, the connection may have failed
+                    // No server code, so MySQL never refused it, and the connection may have failed
                     if server_code(&**source).is_none() {
                         write!(
                             f,
@@ -311,7 +311,7 @@ impl fmt::Display for MigrationError {
                         )?;
                         for key in missing_keys {
                             write!(f, "\n    - {key}")?;
-                            // Its statement, or one that adds it with other keys (MySQL)
+                            // Its own statement, or one that adds it with other keys (MySQL)
                             let in_failed = |s: &String| {
                                 s == statement
                                     || s.split_once(" ADD CONSTRAINT ")
@@ -374,7 +374,7 @@ impl fmt::Display for MigrationError {
                 error,
             } => {
                 write!(f, "{error}")?;
-                // A datasource with nothing to run changed nothing worth naming
+                // A datasource with nothing to run changed nothing worth listing
                 let done: Vec<String> = (applied.iter())
                     .filter(|r| r.statements > 0)
                     .map(|r| {
@@ -443,7 +443,7 @@ fn lower_advice(error: &LowerError) -> &'static str {
     }
 }
 
-/// One closing "." less, so the message can add its own.
+/// Without the last ".", so the message can add its own.
 fn trim_stop(text: &str) -> &str {
     text.strip_suffix('.').unwrap_or(text)
 }
@@ -451,7 +451,7 @@ fn trim_stop(text: &str) -> &str {
 pub(crate) use canyon_core::error::error_chain as chain;
 
 /// What the history table keeps of a failed statement: Canyon's own message and the
-/// database's error code, never the server's text (it can quote row values). Only
+/// database's error code, never the server's text (it can have row values in it). Only
 /// Canyon's message when the database didn't answer with an error.
 pub(crate) fn history_error(error: &(dyn std::error::Error + 'static)) -> String {
     let own = error.to_string();
@@ -488,7 +488,7 @@ impl std::fmt::Display for ServerCode {
     }
 }
 
-/// The code of the first server error down the chain.
+/// The code of the first server error in the chain.
 pub(crate) fn server_code(error: &(dyn std::error::Error + 'static)) -> Option<ServerCode> {
     let mut next = Some(error);
     while let Some(e) = next {
@@ -523,7 +523,7 @@ mod tests {
     use canyon_core::error::{ConfigurationError, QueryError};
     use std::error::Error;
 
-    /// An error with a reason further down its chain.
+    /// An error with a reason further down in its chain.
     fn driver_error() -> CanyonError {
         ConfigurationError::Read {
             path: "canyon.toml".into(),
@@ -586,7 +586,7 @@ mod tests {
                 transactional: true,
                 rolled_back: true,
                 kept: None,
-                // Rolled back: nothing ran, so they aren't shown
+                // Rolled back, so nothing ran and they aren't shown
                 warnings: vec![Warning::GrantsDontFollow {
                     from: q("player"),
                     to: q("players"),
@@ -670,7 +670,7 @@ mod tests {
                 ))),
                 warnings: Vec::new(),
             },
-            // Two keys in one statement (MySQL groups a table's adds): both are marked
+            // Two keys in one statement (MySQL adds a table's keys in one statement), so both are marked
             MigrationError::Apply {
                 datasource: "mysql_docker".into(),
                 op: "add foreign key t2 (r) to t0".into(),
@@ -772,7 +772,7 @@ mod tests {
             );
             assert_eq!(error.source().is_some(), has_source, "{error:?}");
         }
-        // The driver's reason, two levels down, reaches the message once.
+        // The driver's reason, two levels down, shows up in the message once.
         let text = all()[6].to_string();
         assert_eq!(text.matches("permission denied").count(), 1, "{text}");
     }

@@ -1,7 +1,7 @@
-//! Migrations run by a login with fewer rights than the test's own: what each database
-//! lets that login see and do, and what the plan and the run make of it. Every test
-//! makes its logins (and roles) with [`as_login`], which drops them after, also when
-//! the test fails.
+//! Migrations run by a login with fewer rights than the test's own login. We check what
+//! each database lets that login see and do, and what the plan and the run do with it.
+//! Every test makes its logins and roles with [`as_login`], which drops them at the end,
+//! also when the test fails.
 
 use crate::support::migrations::plans::*;
 use crate::support::migrations::*;
@@ -23,9 +23,9 @@ use std::panic::AssertUnwindSafe;
 /// The password of every login these tests make.
 const PASSWORD: &str = "Canyon-test-pass-1";
 
-/// A login (or role) name for this test's server, tagged `tag`: like a test database's
-/// name, so the stale sweep finds it. MySQL names take 32 characters at most, so there
-/// it's `cna_<hex>`, the shape the sweep looks for.
+/// A login or role name for this test's server, with `tag` in it. It's named like a test
+/// database, so the stale sweep finds it. A MySQL name takes 32 characters at most, so
+/// there it's `cna_<hex>`, which is what the sweep looks for on MySQL.
 fn principal(db: &TestDb, tag: &str) -> String {
     let name = match db.backend() {
         Backend::Mysql => format!("cna_{:08x}", random_suffix()),
@@ -39,17 +39,17 @@ fn principal(db: &TestDb, tag: &str) -> String {
     name
 }
 
-/// A MySQL role, made as a locked account: Canyon sends every statement as a prepared
-/// one, and `CREATE ROLE`, `DROP ROLE` and `SET DEFAULT ROLE` aren't preparable (1295).
-/// MySQL grants any account as a role; this one can't log in. The password is only
-/// there so `password_last_changed` gives the stale sweep its creation time.
+/// A MySQL role, made as a locked account. Canyon sends every statement as a prepared
+/// statement, and `CREATE ROLE`, `DROP ROLE` and `SET DEFAULT ROLE` can't be prepared
+/// (1295). MySQL can grant any account as a role, and this one can't log in. The password
+/// is only there so `password_last_changed` gives the stale sweep its creation time.
 fn mysql_role(role: &str) -> String {
     format!("CREATE USER '{role}'@'%' IDENTIFIED BY '{PASSWORD}' ACCOUNT LOCK")
 }
 
-/// A login to make, the statements that give it its rights (run in order by the test's
-/// own login), and the ones that take them away and drop it (all run, also after a
-/// failed setup).
+/// A login to make, the statements that give it its rights, and the ones that take them
+/// away and drop it. The test's own login runs the setup in order. The teardown always
+/// runs completely, also after a failed setup.
 struct Grants {
     user: String,
     setup: Vec<String>,
@@ -57,8 +57,9 @@ struct Grants {
 }
 
 impl Grants {
-    /// Every right on the test's database (PostgreSQL: on `public`, and owner of `t0`)
-    /// and none on `s1`: a login that can't see `s1`'s tables on SQL Server and MySQL.
+    /// A login with every right on the test database and none on `s1`. On PostgreSQL
+    /// that means the rights on `public` and owning `t0`. On SQL Server and MySQL this
+    /// login can't see the tables in `s1`.
     fn own_database_only(db: &TestDb) -> Self {
         let user = principal(db, "login");
         let p = PASSWORD;
@@ -69,7 +70,8 @@ impl Grants {
                     format!("GRANT ALL ON SCHEMA public TO \"{user}\""),
                     format!("ALTER TABLE t0 OWNER TO \"{user}\""),
                 ],
-                // `t0` goes back to the test's login: dropping it would hit `s1.t1`'s key
+                // We give `t0` back to the test's login first. If we drop it with the role,
+                // the foreign key from `s1.t1` stops the drop
                 vec![
                     format!("REASSIGN OWNED BY \"{user}\" TO CURRENT_USER"),
                     format!("DROP OWNED BY \"{user}\""),
@@ -103,9 +105,9 @@ impl Grants {
         }
     }
 
-    /// [`Self::own_database_only`], plus what lets the login see `s1.t1` but not alter
-    /// it (PostgreSQL: USAGE on `s1`; SQL Server: VIEW DEFINITION on `s1`; MySQL: SELECT
-    /// on `s1.t1`).
+    /// [`Self::own_database_only`], plus the right to see `s1.t1` but not to alter it.
+    /// On PostgreSQL that's USAGE on `s1`, on SQL Server VIEW DEFINITION on `s1`, and on
+    /// MySQL SELECT on `s1.t1`.
     fn no_alter(db: &TestDb, s1: &str) -> Self {
         let mut grants = Self::own_database_only(db);
         let user = &grants.user;
@@ -118,9 +120,10 @@ impl Grants {
         grants
     }
 
-    /// [`Self::own_database_only`], plus a role with every right on `s1` (PostgreSQL:
-    /// owner of `s1.t1`, USAGE on `s1`; SQL Server: ALTER and VIEW DEFINITION on `s1`;
-    /// MySQL: ALL on `s1`, the login's default role), the login in it.
+    /// [`Self::own_database_only`], plus a role with every right on `s1`, and the login is
+    /// a member of it. On PostgreSQL the role owns `s1.t1` and has USAGE on `s1`. On SQL
+    /// Server it has ALTER and VIEW DEFINITION on `s1`. On MySQL it has ALL on `s1` and is
+    /// the login's default role.
     fn s1_through_role(db: &TestDb, s1: &str) -> Self {
         let mut grants = Self::own_database_only(db);
         let user = grants.user.clone();
@@ -139,7 +142,7 @@ impl Grants {
                     format!("DROP ROLE \"{role}\""),
                 ],
             ),
-            // A database role: it goes with the test's database too
+            // A database role, so it also goes away with the test database
             Backend::Mssql => (
                 vec![
                     format!("CREATE ROLE [{role}]"),
@@ -159,14 +162,14 @@ impl Grants {
             ),
         };
         grants.setup.extend(setup);
-        // The role after the login: PostgreSQL drops the login's grants first, SQL
-        // Server a role with members
+        // We drop the role after the login. PostgreSQL drops the login's grants first, and
+        // SQL Server can't drop a role that still has members
         grants.teardown.extend(teardown);
         grants
     }
 
-    /// MySQL: a login with no right of its own, whose role has ALL on the test's
-    /// database (its default role).
+    /// MySQL: a login with no rights of its own. Its default role has ALL on the test
+    /// database.
     #[cfg(feature = "mysql")]
     fn own_database_through_role(db: &TestDb) -> Self {
         let user = principal(db, "login");
@@ -188,8 +191,8 @@ impl Grants {
         }
     }
 
-    /// A login with `SELECT` on `player` only (PostgreSQL: and `USAGE` on `s1`, the
-    /// schema the table moves to, so only the table's own grant decides).
+    /// A login with only `SELECT` on `player`. On PostgreSQL it also has `USAGE` on `s1`,
+    /// the schema the table moves to, so only the grant on the table decides.
     fn select_on_player(db: &TestDb, s1: &str) -> Self {
         let user = principal(db, "login");
         let p = PASSWORD;
@@ -237,9 +240,9 @@ impl Grants {
     }
 }
 
-/// Drops a SQL Server user and its login, ending the login's sessions first. A closed or
-/// killed session can still be logging out for a moment (error 15434 on `DROP LOGIN`):
-/// kill and try again, for up to 5 s.
+/// Drops a SQL Server user and its login, ending the login's sessions first. A session we
+/// closed or killed can still be logging out for a moment (error 15434 on `DROP LOGIN`),
+/// so we kill and try again for up to 5 s.
 fn mssql_teardown(user: &str) -> Vec<String> {
     vec![
         format!("DROP USER [{user}]"),
@@ -260,9 +263,9 @@ fn mssql_teardown(user: &str) -> Vec<String> {
     ]
 }
 
-/// Makes the login `grants` describes, runs `body` connected to the test's database as
-/// it, and runs the teardown after, also when `body` fails or panics. Dropping this
-/// future before it ends skips the teardown and leaves the logins to `sweep_stale`.
+/// Makes the login `grants` describes and runs `body` connected to the test database as
+/// that login. Then runs the teardown, also when `body` fails or panics. If this future is
+/// dropped before it ends, the teardown doesn't run and the logins wait for `sweep_stale`.
 async fn as_login(
     db: &TestDb,
     grants: &Grants,
@@ -287,7 +290,7 @@ async fn as_login(
         }
         Err(e) => Ok(Err(e)),
     };
-    // Best effort, every statement: a failed setup leaves part of it
+    // We try every statement, because a failed setup leaves only part of it
     let mut cleanup = Ok(());
     for sql in &grants.teardown {
         if let Err(e) = db.conn().execute(sql, &[]).await {
@@ -301,17 +304,17 @@ async fn as_login(
     }
 }
 
-/// The database's error code is in `err`'s text, as the drivers print it (SQL Server
-/// `(code: N,`, MySQL `(N)`).
+/// `true` if the text of `err` has the database's error `code`, the way the drivers print
+/// it: `(code: N,` on SQL Server and `(N)` on MySQL.
 fn has_code(err: &(dyn Error + 'static), code: u32) -> bool {
     let text = canyon_sql::core::error_chain(err);
     text.contains(&format!("(code: {code},")) || text.contains(&format!("({code})"))
 }
 
-// ---- a foreign key on a table the login can't see
+// ---- A foreign key on a table the login can't see
 
-/// `t0 (id_old INT PK, c0)` and `s1.t1 (id, r → t0 (id_old))`, the key named `t1_r_fkey`,
-/// plus a UNIQUE on `id_old` when `unique`. Returns `s1`.
+/// `t0 (id_old INT PK, c0)` and `s1.t1 (id, r → t0 (id_old))`, with the key named
+/// `t1_r_fkey`. With `unique`, also a UNIQUE on `id_old`. Returns `s1`.
 async fn fk_from_s1(db: &TestDb, unique: bool) -> CanyonResult<String> {
     let s1 = db.schema("s1");
     let (create_schema, parent) = other_schema(db, &s1);
@@ -322,13 +325,14 @@ async fn fk_from_s1(db: &TestDb, unique: bool) -> CanyonResult<String> {
     let hand = "ALTER TABLE t0 ADD CONSTRAINT t0_id_old_hand UNIQUE (id_old)";
     let hand: &[&str] = if unique { &[hand] } else { &[] };
     exec(db, &[T0]).await?;
-    // The UNIQUE before the key: SQL Server binds a foreign key to an index when it's made
+    // The UNIQUE goes before the key, because SQL Server ties a foreign key to an index
+    // when the key is made
     exec(db, hand).await?;
     exec(db, &[&create_schema, &child]).await.map(|()| s1)
 }
 
-/// The key of `t1` still holds: a row of `t1` needs its `t0` row (with a value for
-/// `t0.id` when the run left that column).
+/// Checks the key of `t1` still works: a row of `t1` needs its row in `t0`. If the run
+/// left a `t0.id` column, we give it a value too.
 async fn key_holds(db: &TestDb, t1: &str) -> CanyonResult<()> {
     let model = read(db, &[]).await.model;
     let with_id = (model.table(&q("t0"))).is_some_and(|t| t.column("id").is_some());
@@ -343,18 +347,19 @@ async fn key_holds(db: &TestDb, t1: &str) -> CanyonResult<()> {
     Ok(())
 }
 
-// A UNIQUE keeps `id_old` a key, so moving the primary key cycles `s1.t1`'s key when it's
-// seen. PostgreSQL shows it to any login and the plan stops; SQL Server and MySQL hide
-// it and the plan doesn't touch it. The key still holds after the run: MySQL uses the
-// UNIQUE's index for it once the primary key is gone, and SQL Server bound it to the
-// UNIQUE when it was made (`fk_from_s1` makes the UNIQUE first)
+// A UNIQUE keeps `id_old` a key. Moving the primary key means dropping and adding back
+// the key of `s1.t1`, if we can see it. PostgreSQL shows it to any login, and the plan
+// stops because the login can't alter `s1.t1`. SQL Server and MySQL hide it, so the plan
+// doesn't touch it. The key still works after the run: MySQL uses the UNIQUE's index for
+// it once the primary key is gone, and SQL Server tied it to the UNIQUE when it was made
+// (`fk_from_s1` makes the UNIQUE first)
 db_test!(an_fk_the_login_cant_see_with_a_unique_left, async |db| {
     let s1 = fk_from_s1(db, true).await?;
     let t1 = format!("{s1}.t1");
     let d = decisions(true);
     as_login(db, &Grants::own_database_only(db), async |conn| {
         match db.backend() {
-            // The catalogs show the key, `has_schema_privilege(s1, 'USAGE')` is false
+            // The catalogs show the key, but `has_schema_privilege(s1, 'USAGE')` is false
             Backend::Pg => {
                 let no_alter = Conflict::ForeignKeyNotRestorable {
                     table: q(&t1),
@@ -380,10 +385,10 @@ db_test!(an_fk_the_login_cant_see_with_a_unique_left, async |db| {
     key_holds(db, &t1).await
 });
 
-// Without the UNIQUE, the key of `s1.t1` needs t0's primary key. PostgreSQL sees it and
-// the plan stops. MySQL hides it from the privilege views, but `INNODB_FOREIGN` shows it
-// to a login with PROCESS: the plan stops too. SQL Server doesn't show it, and the run
-// fails on the primary key and rolls back
+// Without the UNIQUE, the key of `s1.t1` needs the primary key of `t0`. PostgreSQL shows
+// it and the plan stops. MySQL hides it in the normal views, but `INNODB_FOREIGN` shows
+// it to a login with PROCESS, so the plan stops too. SQL Server doesn't show it, so the
+// run fails when it drops the primary key, and everything is rolled back
 db_test!(an_fk_the_login_cant_see_on_the_key_that_goes, async |db| {
     let s1 = fk_from_s1(db, false).await?;
     let t1 = format!("{s1}.t1");
@@ -391,7 +396,7 @@ db_test!(an_fk_the_login_cant_see_on_the_key_that_goes, async |db| {
     let before = read(db, &[]).await;
     let rows_before = canyon_rows(db, &before).await?;
     let grants = match db.backend() {
-        // `Grants::and` exists on MySQL builds only
+        // `Grants::and` only exists when MySQL is enabled
         #[cfg(feature = "mysql")]
         Backend::Mysql => {
             Grants::own_database_only(db).and(|u| format!("GRANT PROCESS ON *.* TO '{u}'@'%'"))
@@ -437,7 +442,7 @@ db_test!(an_fk_the_login_cant_see_on_the_key_that_goes, async |db| {
         else {
             panic!("not an apply error: {err}");
         };
-        // 3725: the constraint is referenced. Everything is rolled back
+        // 3725: the constraint is referenced. Everything was rolled back
         assert_eq!(op, "drop primary key of t0");
         assert!(has_code(&err, 3725), "{err}");
         assert!(*transactional && *rolled_back, "{err}");
@@ -455,8 +460,7 @@ db_test!(an_fk_the_login_cant_see_on_the_key_that_goes, async |db| {
     key_holds(db, &t1).await
 });
 
-/// The conflict for the key `t1_r_fkey` of `t1` (the login can't see it) on `column` of
-/// `table`.
+/// The conflict for the hidden key `t1_r_fkey` of `t1`, which points to `column` of `table`.
 fn hidden_key(t1: &str, table: &str, column: &str) -> Conflict {
     Conflict::HiddenForeignKey {
         table: q(table),
@@ -466,13 +470,13 @@ fn hidden_key(t1: &str, table: &str, column: &str) -> Conflict {
     }
 }
 
-// ---- a foreign key on a table the login sees but may not alter
+// ---- A foreign key on a table the login can see but can't alter
 
 db_test!(no_right_to_alter_an_fk_in_another_schema, async |db| {
     let s1 = fk_from_s1(db, true).await?;
     let t1 = q(&format!("{s1}.t1"));
     let d = decisions(true);
-    // The database's own login may: the plan cycles the key
+    // The test's own login can alter it, so the plan drops and adds back the key
     let ops = plan_on(db.conn(), db, &[t0(true)], &d).await?;
     assert!(ops.is_ok(), "{ops:?}");
     as_login(db, &Grants::no_alter(db, &s1), async |conn| {
@@ -486,12 +490,13 @@ db_test!(no_right_to_alter_an_fk_in_another_schema, async |db| {
     .await
 });
 
-// ---- rights through a role
+// ---- Rights that come from a role
 
-// PostgreSQL: the login is in the role that owns `s1.t1` (`pg_has_role` is true). SQL
-// Server: in a database role with ALTER and VIEW DEFINITION on `s1` (`HAS_PERMS_BY_NAME`
-// is 1). Both cycle the key and apply. MySQL: the role's rights on the other database
-// don't show in the privilege views, so the plan stops on a run that would work
+// PostgreSQL: the login is a member of the role that owns `s1.t1` (`pg_has_role` is
+// true). SQL Server: it's in a database role with ALTER and VIEW DEFINITION on `s1`
+// (`HAS_PERMS_BY_NAME` is 1). On both the plan drops and adds back the key, and it applies.
+// MySQL: the privilege views don't show the role's rights on the other database, so the
+// plan stops, even though the run would work
 db_test!(rights_on_another_schema_through_a_role, async |db| {
     let s1 = fk_from_s1(db, true).await?;
     let t1 = format!("{s1}.t1");
@@ -521,9 +526,10 @@ db_test!(rights_on_another_schema_through_a_role, async |db| {
     key_holds(db, &t1).await
 });
 
-// MySQL: every right on the app's own database comes through the login's default role.
-// A table there without an entity isn't checked: its key is cycled and the run
-// applies
+// MySQL: every right on the app's own database comes from the login's default role.
+// Canyon only checks the right to alter for keys that come from other databases, so the
+// key of `t1`, a table without entity in the same database, isn't checked. The plan
+// drops and adds back the key, and the run applies
 db_test_on!(
     mysql_own_database_rights_through_a_role,
     mysql,
@@ -557,7 +563,7 @@ db_test_on!(
     }
 );
 
-// ---- MySQL: `INNODB_FOREIGN` lists the keys the privilege views hide (roadmap P17)
+// ---- MySQL: `INNODB_FOREIGN` lists the keys the privilege views hide
 
 /// `(major, minor, patch)` of the server's `VERSION()`.
 #[cfg(feature = "mysql")]
@@ -568,15 +574,16 @@ async fn mysql_version(db: &TestDb) -> CanyonResult<(u32, u32, u32)> {
     Ok((next(), next(), next()))
 }
 
-/// The newest MySQL seen to show `INNODB_FOREIGN` without PROCESS. Only 8.0.16 and 26.7
-/// were checked: a server in between that fails here moves this boundary, it isn't a
+/// The newest MySQL we saw showing `INNODB_FOREIGN` without PROCESS. We only checked
+/// 8.0.16 and 26.7. If a version in between fails here, move this limit, it isn't a
 /// regression.
 #[cfg(feature = "mysql")]
 const NO_PROCESS_UP_TO: (u32, u32, u32) = (8, 0, 16);
 
-// A login with every right on its database and none on `s1`: `REFERENTIAL_CONSTRAINTS`
-// doesn't show `s1.t1`'s key, `INNODB_FOREIGN` and `INNODB_FOREIGN_COLS` do. 8.0.16 shows
-// them to any login, later versions only with PROCESS (1227 without; seen on 26.7)
+// A login with every right on its database and none on `s1`. `REFERENTIAL_CONSTRAINTS`
+// doesn't show the key of `s1.t1`, but `INNODB_FOREIGN` and `INNODB_FOREIGN_COLS` do.
+// 8.0.16 shows them to any login, later versions only with PROCESS (without it 1227, seen
+// on 26.7)
 db_test_on!(mysql_innodb_foreign_lists_hidden_fks, mysql, async |db| {
     let s1 = fk_from_s1(db, false).await?;
     let version = mysql_version(db).await?;
@@ -620,10 +627,10 @@ db_test_on!(mysql_innodb_foreign_lists_hidden_fks, mysql, async |db| {
     Ok(())
 });
 
-// ---- MySQL: a run that breaks a key the login can't see (roadmap P17)
+// ---- MySQL: a run that breaks a key the login can't see
 
-/// `t0 (id_old BIGINT PK, c0)` and `t2 (id PK, r BIGINT → t0 (id_old))`: `id_old` and
-/// `r` change from `INT`, so the plan cycles `t2`'s key around the type change.
+/// `t0 (id_old BIGINT PK, c0)` and `t2 (id PK, r BIGINT → t0 (id_old))`. `id_old` and `r`
+/// were `INT`, so the plan drops the key of `t2` before the type change and adds it back after.
 #[cfg(feature = "mysql")]
 fn wider_keys() -> [canyon_migrations::model::TableDef; 2] {
     use canyon_migrations::model::TableDef;
@@ -644,10 +651,11 @@ fn wider_keys() -> [canyon_migrations::model::TableDef; 2] {
     [t0, t2]
 }
 
-// `s1.t1`'s key to `t0.id_old` is hidden, and `id_old` changes type. A login that can
-// read `INNODB_FOREIGN` (any on 8.0.16, with PROCESS on newer) stops at the plan.
-// Without it, the run fails halfway at the type change (3780) after it dropped `t2`'s
-// key: the key stays dropped, and the error lists it with the SQL that adds it back
+// The key from `s1.t1` to `t0.id_old` is hidden, and `id_old` changes type. A login that
+// can read `INNODB_FOREIGN` (any login on 8.0.16, one with PROCESS on newer versions)
+// stops at the plan. Without it, the run fails at the type change (3780), after it
+// dropped the key of `t2`. That key stays dropped, and the error lists it with the SQL
+// that adds it back
 db_test_on!(mysql_a_type_change_under_a_hidden_fk, mysql, async |db| {
     let s1 = fk_from_s1(db, false).await?;
     let t1 = format!("{s1}.t1");
@@ -731,7 +739,7 @@ db_test_on!(mysql_a_type_change_under_a_hidden_fk, mysql, async |db| {
     ];
     let ran: Vec<Option<String>> = ran.iter().map(|r| Some((*r).to_owned())).collect();
     assert_eq!(history, ran, "the history says what ran");
-    // The SQL in the error brings the database back to how it was
+    // The SQL in the error puts the database back how it was
     let add_back: Vec<&str> = add_back.iter().map(String::as_str).collect();
     exec(db, &add_back).await?;
     assert_eq!(read(db, &[]).await.model, before.model, "as before");
@@ -743,8 +751,8 @@ db_test_on!(mysql_a_type_change_under_a_hidden_fk, mysql, async |db| {
     Ok(())
 });
 
-// Any MySQL: a run that fails (on purpose) after it dropped `t2`'s key leaves it dropped
-// and lists it; the next run plans the rest and adds it back
+// Any MySQL: a run that fails on purpose after it dropped the key of `t2` leaves it
+// dropped and lists it. The next run plans the rest and adds it back
 db_test_on!(
     mysql_a_failed_run_lists_the_keys_it_dropped,
     mysql,
@@ -773,7 +781,7 @@ db_test_on!(
             "planned ops"
         );
         let before = read(db, &[]).await;
-        // Canyon's two tables, then the drop
+        // Canyon's two tables, then the drop, then we fail on purpose
         let err = run_failing_on(db.conn(), &desired, &d, 3)
             .await
             .expect_err("a forced failure");
@@ -806,9 +814,9 @@ db_test_on!(
     }
 );
 
-// The forced failure comes after `t0.id_old` became BIGINT and before `t2.r` did: `t2`'s
-// key is listed with its SQL, which MySQL refuses until `t2.r` changes too (3780). Since
-// `t2` has an entity, the next run changes `t2.r` and adds the key
+// We fail on purpose after `t0.id_old` became BIGINT and before `t2.r` did. The key of
+// `t2` is listed with its SQL, but MySQL refuses that SQL until `t2.r` changes too (3780).
+// `t2` has an entity, so the next run changes `t2.r` and adds the key
 db_test_on!(
     mysql_a_key_whose_sql_fails_now_comes_back_on_the_next_run,
     mysql,
@@ -824,7 +832,7 @@ db_test_on!(
         .await?;
         let desired = wider_keys();
         let d = decisions(true);
-        // Canyon's two tables, the drop, `t0.id_old`
+        // Canyon's two tables, the drop and `t0.id_old`, then we fail on purpose
         let err = run_failing_on(db.conn(), &desired, &d, 4)
             .await
             .expect_err("a forced failure");
@@ -863,9 +871,10 @@ db_test_on!(
     }
 );
 
-// MySQL: `t1` has no entity, and its key is cycled around `t0`'s new primary key. A run
-// that fails (on purpose) after the drop lists the key for adding back by hand: the next
-// run plans nothing for it. Its SQL brings the database back to how it was
+// MySQL: `t1` has no entity, and the plan drops its key and adds it back around the new
+// primary key of `t0`. A run that fails on purpose after the drop lists the key to add
+// back by hand, because the next run plans nothing for it. Its SQL puts the database back
+// how it was
 db_test_on!(
     mysql_a_key_without_an_entity_left_dropped_is_added_by_hand,
     mysql,
@@ -889,7 +898,7 @@ db_test_on!(
             "11 add foreign key t1 (r) to t0",
         ];
         let before = read(db, &[]).await;
-        // Canyon's two tables, then the drop
+        // Canyon's two tables, then the drop, then we fail on purpose
         let err = run_failing_on(db.conn(), &[t0(true)], &d, 3)
             .await
             .expect_err("a forced failure");
@@ -903,7 +912,7 @@ db_test_on!(
             ),
             "{err}"
         );
-        // The next run doesn't know about it
+        // The next run doesn't know about the key
         let planned = plan_on(db.conn(), db, &[t0(true)], &d).await?;
         assert_eq!(
             planned.map(|ops| shown(&ops)),
@@ -920,10 +929,11 @@ db_test_on!(
     }
 );
 
-// MySQL: dropping the primary key a foreign key uses when only a UNIQUE that starts with
-// its columns is left. 8.0.16 takes it (the key moves to that index), 26.7 refuses it
-// (1553), as it refuses a new key to such a prefix (6125). Canyon counts only a whole
-// key (`planning/hidden.rs` `serves`). Only 8.0.16 and 26.7 were checked
+// MySQL: we drop the primary key a foreign key uses, and the only key left is a UNIQUE
+// that starts with the key's columns. 8.0.16 accepts it and the foreign key moves to that
+// index. 26.7 refuses it (1553), like it refuses a new foreign key to such a prefix (6125).
+// Canyon only counts a whole key (`planning/hidden.rs` `serves`). We only checked 8.0.16
+// and 26.7
 db_test_on!(
     mysql_a_prefix_unique_doesnt_keep_a_key_on_new_servers,
     mysql,
@@ -953,9 +963,9 @@ db_test_on!(
     }
 );
 
-// ---- MySQL: names with other characters, warnings, keys dropped for good
+// ---- MySQL: names with unusual characters, warnings, keys dropped for good
 
-/// The plan's warnings for `desired`, as `conn` sees the database (MySQL).
+/// The warnings of the plan for `desired`, as `conn` sees the database (MySQL).
 #[cfg(feature = "mysql")]
 async fn mysql_warnings(
     conn: &DatabaseConnector,
@@ -971,8 +981,8 @@ async fn mysql_warnings(
     Ok(staged.warnings().to_vec())
 }
 
-/// `t0 (id_old, c0)` as `T0` makes it, plus `c1` when `c1`, or with `id_old` a
-/// `BIGINT` when `wider`.
+/// `t0 (id_old, c0)` like `T0` makes it. With `c1` it also has a `c1` column, and with
+/// `wider` `id_old` is a `BIGINT`.
 #[cfg(feature = "mysql")]
 fn t0_as(wider: bool, c1: bool) -> canyon_migrations::model::TableDef {
     use canyon_migrations::model::TableDef;
@@ -985,9 +995,9 @@ fn t0_as(wider: bool, c1: bool) -> canyon_migrations::model::TableDef {
     t.build().unwrap()
 }
 
-// The database's name has a `-` (the test's tag), and so has the hidden table's.
-// `INNODB_FOREIGN` writes them as they are (no `@002d`, also for `résumé`): both hidden
-// keys stop the plan
+// The database name has a `-` (from the test's tag), and so does the hidden table's name.
+// `INNODB_FOREIGN` writes them as they are (no `@002d`, also for `résumé`), and both
+// hidden keys stop the plan
 #[cfg(feature = "mysql")]
 async fn mysql_hidden_keys_with_other_characters(datasource: &str) -> CanyonResult<()> {
     use canyon_migrations::model::Ident;
@@ -1010,7 +1020,7 @@ async fn mysql_hidden_keys_with_other_characters(datasource: &str) -> CanyonResu
             table: q("t0"),
             columns: vec![id("id_old")],
             name: id(key),
-            // Names Canyon's entities can't have: as the catalog gives them
+            // Names an entity can't have, so we take them as the catalog gives them
             referenced_by: canyon_migrations::model::QualifiedName {
                 schema: Some(Ident::from_catalog(&s1)),
                 name: Ident::from_catalog(table),
@@ -1031,10 +1041,10 @@ async fn mysql_hidden_keys_with_other_characters(datasource: &str) -> CanyonResu
 }
 on_backend!(mysql_hidden_keys_with_other_characters, mysql);
 
-// Names in capitals: entity `Team` with the key `Id`, a hidden key into it. With
-// lower_case_table_names 1 / 2 InnoDB keeps `team` while Canyon plans with `Team`, and the
-// key column the entity now spells `id` is `Id` in the database (column names ignore
-// case on every MySQL). The hidden key still stops a plan that breaks it
+// Names in capitals: entity `Team` with the key `Id`, and a hidden key into it. With
+// lower_case_table_names 1 or 2 InnoDB keeps `team` while Canyon plans with `Team`. The
+// entity now writes the key column `id`, but the database has `Id` (every MySQL ignores
+// case in column names). The hidden key must still stop a plan that breaks it
 #[cfg(feature = "mysql")]
 async fn mysql_hidden_keys_with_names_in_capitals(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "hidden_case", async |db| {
@@ -1057,9 +1067,9 @@ async fn mysql_hidden_keys_with_names_in_capitals(datasource: &str) -> CanyonRes
         );
         let create_schema = format!("CREATE DATABASE IF NOT EXISTS `{s1}`");
         exec(db, &[&create_schema, &t1]).await?;
-        // Only the case changes: nothing to do, and the key isn't touched
+        // Only the case changes, so there's nothing to do and the key isn't touched
         let same = [team("id", SqlType::Int)];
-        // A wider key breaks it
+        // A wider key column breaks the hidden key
         let wider = [team("id", SqlType::BigInt)];
         let want = [Conflict::HiddenForeignKey {
             table: q("Team"),
@@ -1080,9 +1090,10 @@ async fn mysql_hidden_keys_with_names_in_capitals(datasource: &str) -> CanyonRes
 }
 on_backend!(mysql_hidden_keys_with_names_in_capitals, mysql);
 
-// A login without PROCESS on a server that asks for it: a change that could break a key
-// into `t0` gets a warning that the hidden keys weren't checked; a change that can't
-// doesn't. On 8.0.16 any login reads `INNODB_FOREIGN`: the conflict instead
+// A login without PROCESS, on a server that needs it. A change that could break a key
+// into `t0` gets a warning that we couldn't check the hidden keys. A change that can't
+// break one gets no warning. On 8.0.16 any login can read `INNODB_FOREIGN`, so there we
+// get the conflict instead
 db_test_on!(
     mysql_no_process_warns_when_a_key_could_break,
     mysql,
@@ -1125,9 +1136,9 @@ db_test_on!(
     }
 );
 
-// `t2`'s entity no longer has its foreign key: the plan drops it for good. A run that
-// fails (on purpose) after the drop leaves it dropped and doesn't list it (the plan wanted
-// it gone); the next run does the rest
+// The entity of `t2` doesn't have its foreign key anymore, so the plan drops it for good.
+// A run that fails on purpose after the drop leaves it dropped and doesn't list it,
+// because the plan wanted it gone. The next run does the rest
 db_test_on!(
     mysql_a_failed_run_leaves_a_key_the_plan_drops_dropped,
     mysql,
@@ -1161,7 +1172,7 @@ db_test_on!(
             Ok(owned(&want)),
             "planned ops"
         );
-        // Canyon's two tables, then the drop
+        // Canyon's two tables, then the drop, then we fail on purpose
         let err = run_failing_on(db.conn(), &desired, &d, 3)
             .await
             .expect_err("a forced failure");
@@ -1187,18 +1198,18 @@ db_test_on!(
     }
 );
 
-// ---- grants on a renamed or moved table
+// ---- Grants on a renamed or moved table
 
-/// The login can still read `table`.
+/// `true` if the login can still read `table`.
 async fn reads(conn: &DatabaseConnector, table: &str) -> bool {
     conn.execute(&format!("SELECT COUNT(*) FROM {table}"), &[])
         .await
         .is_ok()
 }
 
-// PostgreSQL keeps the grants through both. SQL Server keeps them through `sp_rename`
-// and drops them on `ALTER SCHEMA … TRANSFER`. MySQL's `RENAME TABLE` leaves them on the
-// old name, both times. The plan warns exactly where they go
+// PostgreSQL keeps the grants on a rename and on a move. SQL Server keeps them on
+// `sp_rename` and drops them on `ALTER SCHEMA … TRANSFER`. On MySQL `RENAME TABLE` leaves
+// them on the old name, for a rename and for a move. The plan warns exactly where they're lost
 db_test!(grants_after_a_rename_or_a_move, async |db| {
     let s1 = db.schema("s1");
     let (create_schema, _) = other_schema(db, &s1);
@@ -1247,7 +1258,7 @@ db_test!(grants_after_a_rename_or_a_move, async |db| {
             );
             let left = texts(db, &sql).await?;
             assert_eq!(left, [Some("player".to_owned())], "left on the old name");
-            // So the move has a grant to lose
+            // We grant it again, so the move has a grant to lose
             let again = format!("GRANT SELECT ON `{}`.players TO '{user}'@'%'", db.name());
             exec(db, &[&again]).await?;
             assert!(reads(conn, "players").await, "granted again");
@@ -1271,9 +1282,9 @@ db_test!(grants_after_a_rename_or_a_move, async |db| {
     .await
 });
 
-// ---- grants on a rebuilt table
+// ---- Grants on a rebuilt table
 
-/// `player (id INT PK, name)`, its key generated by the database when `identity`.
+/// `player (id INT PK, name)`. With `identity`, the database generates the key.
 fn player_table(name: &str, identity: bool) -> TableDef {
     TableDef::builder("Player", name)
         .column("id", SqlType::Int, false)
@@ -1283,9 +1294,9 @@ fn player_table(name: &str, identity: bool) -> TableDef {
         .unwrap()
 }
 
-// A new identity is a rebuild on SQL Server only: the new table has none of the old
-// one's permissions. The others change the column in place and keep them. With a rename
-// in the same run, one warning under the final name
+// Only SQL Server rebuilds the table for a new identity, and the new table has none of
+// the old one's permissions. The others change the column in place and keep them. With a
+// rename in the same run, there's only one warning, under the final name
 db_test!(grants_after_a_rebuild, async |db| {
     let s1 = db.schema("s1");
     let (create_schema, _) = other_schema(db, &s1);
@@ -1311,7 +1322,7 @@ db_test!(grants_after_a_rebuild, async |db| {
         };
         assert_eq!(warnings, &want, "identity added");
         if mssql {
-            // So the next rebuild has a grant to lose
+            // We grant it again, so the next rebuild has a grant to lose
             exec(db, &[&format!("GRANT SELECT ON player TO [{user}]")]).await?;
             assert!(reads(conn, "player").await, "granted again");
         }
@@ -1334,15 +1345,14 @@ db_test!(grants_after_a_rebuild, async |db| {
     .await
 });
 
-/// What each catalog query of [`mssql_what_a_rebuild_loses`] found, by its label.
+/// What each catalog query of [`mssql_what_a_rebuild_loses`] found, with its label.
 #[cfg(feature = "mssql")]
 type Found<'a> = Vec<(&'a str, Vec<Option<String>>)>;
 
-// What a SQL Server rebuild leaves behind. Canyon makes the new table from what it
-// manages (columns, defaults, primary key, UNIQUE constraints, foreign keys), so a
-// hand-made index, a trigger, a CHECK, a UNIQUE's options (`DESC`), a column mask, the
-// comments (extended properties) and every GRANT and DENY go with the old table.
-// Keeping them is roadmap P20
+// What a SQL Server rebuild loses. Canyon makes the new table from what it manages:
+// columns, defaults, primary key, UNIQUE constraints and foreign keys. So a hand-made
+// index, a trigger, a CHECK, the options of a UNIQUE (`DESC`), a column mask, the comments
+// (extended properties) and every GRANT and DENY go away with the old table
 db_test_on!(mssql_what_a_rebuild_loses, mssql, async |db| {
     let d = decisions(false);
     run_on(db.conn(), &[player_table("player", false)], &d).await?;
@@ -1360,7 +1370,7 @@ db_test_on!(mssql_what_a_rebuild_loses, mssql, async |db| {
                  UNIQUE NONCLUSTERED (name DESC)",
             "ALTER TABLE player ADD CONSTRAINT player_name_check CHECK (name <> N'')",
             "ALTER TABLE player ALTER COLUMN name ADD MASKED WITH (FUNCTION = 'default()')",
-            // Alone in its batch
+            // CREATE TRIGGER must be alone in its batch, so we wrap it in EXEC
             "EXEC('CREATE TRIGGER player_touch ON player AFTER INSERT AS SET NOCOUNT ON')",
             "EXEC sp_addextendedproperty N'MS_Description', N'the players', \
                  N'SCHEMA', N'dbo', N'TABLE', N'player'",
@@ -1461,7 +1471,7 @@ db_test_on!(mssql_what_a_rebuild_loses, mssql, async |db| {
             "after the rebuild"
         );
         assert!(!reads(conn, "player").await, "the grant is gone");
-        // The rows and the key stay
+        // The rows stay
         let rows = texts(db, "SELECT name FROM player").await?;
         assert_eq!(rows, some(&["a"]), "rows");
         Ok(())
@@ -1470,8 +1480,8 @@ db_test_on!(mssql_what_a_rebuild_loses, mssql, async |db| {
 });
 
 // A login without `UNMASK` reads a masked column as the mask, and a rebuild copies the
-// rows with a plain `INSERT … SELECT`: the new table would get the masked values for
-// good. The plan stops before anything runs
+// rows with a plain `INSERT … SELECT`. The new table would keep the masked values for
+// good, so the plan stops before anything runs
 db_test_on!(
     mssql_a_rebuild_stops_when_the_login_cant_unmask,
     mssql,
@@ -1507,8 +1517,9 @@ db_test_on!(
     }
 );
 
-// A login that can read the real values rebuilds the table: `UNMASK` on the database
-// (every version), or on 2022 and later on the column, the table or the schema
+// A login that can read the real values rebuilds the table. That's `UNMASK` on the
+// database (every version), or from 2022 on also `UNMASK` on the column, the table or
+// the schema
 db_test_on!(
     mssql_a_rebuild_goes_on_when_the_login_can_unmask,
     mssql,
@@ -1565,7 +1576,7 @@ db_test_on!(
             );
             exec(db, &["DROP TABLE player"]).await?;
         }
-        // A denied column stops it even with `UNMASK` on the database (2022 and later)
+        // From 2022 on, a DENY on the column stops it even with `UNMASK` on the database
         if major >= 16 {
             run_on(db.conn(), &[player_table("player", false)], &d).await?;
             exec(
@@ -1598,7 +1609,7 @@ db_test_on!(
     }
 );
 
-/// Each of `v`, as the rows [`texts`] returns.
+/// `v` in the shape [`texts`] returns.
 #[cfg(feature = "mssql")]
 fn some(v: &[&str]) -> Vec<Option<String>> {
     v.iter().map(|s| Some((*s).to_owned())).collect()
@@ -1622,9 +1633,9 @@ fn referencing(table: &str) -> TableDef {
         .unwrap()
 }
 
-/// A login that may read the test's tables and, on MySQL, alter them but not hold
-/// `REFERENCES` on them; `references` adds it on `league` alone: `"league"` for a table
-/// grant, `"league (id)"` for a column grant.
+/// A login that can read the test's tables, and on MySQL alter them, but has no
+/// `REFERENCES` on them. `references` gives it `REFERENCES` on `league` only: `"league"`
+/// for a table grant, `"league (id)"` for a column grant.
 fn without_references(db: &TestDb, references: Option<&str>) -> Grants {
     let user = principal(db, "noref");
     let p = PASSWORD;
@@ -1673,7 +1684,7 @@ fn without_references(db: &TestDb, references: Option<&str>) -> Grants {
     }
 }
 
-/// The plan's warnings about `REFERENCES`, planned through `conn`.
+/// The warnings of the plan about `REFERENCES`, planned through `conn`.
 async fn references_warnings(
     conn: &DatabaseConnector,
     desired: &[TableDef],
@@ -1688,9 +1699,10 @@ async fn references_warnings(
         .collect())
 }
 
-// MySQL renames a table's keys by dropping them and adding them back, and the add needs
-// REFERENCES on the target. The privilege views show only direct grants: none seen is a
-// warning (a role may still give it). The other two rename keys in place and never ask
+// On MySQL a table rename drops the table's keys and adds them back, and the add needs
+// REFERENCES on the target. The privilege views only show direct grants, so if we see
+// none we warn (a role could still give it). The other two backends rename keys in place
+// and never check it
 db_test!(
     a_key_added_back_needs_references_on_its_target,
     async |db| {
@@ -1713,7 +1725,7 @@ db_test!(
                     target: q("league"),
                 }]
             );
-            // It was right: the add fails, the key stays dropped
+            // The warning was right: the add fails and the key stays dropped
             let err = run_on(conn, &want, &renamed)
                 .await
                 .expect_err("no REFERENCES");
@@ -1726,7 +1738,7 @@ db_test!(
         if db.backend() != Backend::Mysql {
             return Ok(());
         }
-        // A column grant shows: no warning (planned only)
+        // We see a column grant, so no warning (we only plan here)
         as_login(
             db,
             &without_references(db, Some("league (id)")),
@@ -1736,7 +1748,7 @@ db_test!(
             },
         )
         .await?;
-        // A table grant shows: no warning, the run adds the key back
+        // We see a table grant, so no warning, and the run adds the key back
         as_login(db, &without_references(db, Some("league")), async |conn| {
             assert_eq!(references_warnings(conn, &want, &renamed).await?, []);
             run_on(conn, &want, &renamed).await?;

@@ -1,4 +1,5 @@
-//! Neutral schema changes, the statements a dialect turns them into, and what a dialect may look at.
+//! Schema changes that don't depend on a backend, the statements a dialect turns them
+//! into, and what a dialect can look at while doing it.
 
 use crate::model::{
     ColumnDef, ForeignKey, Ident, PrimaryKey, QualifiedName, SchemaModel, TableDef, UniqueKey,
@@ -15,25 +16,27 @@ pub enum Op {
     },
     CreateTable(TableDef),
     /// A new name in the same schema (`MoveTable` changes the schema). The keys Canyon
-    /// named after the table get the names of the new one (see `names_taken`).
+    /// named after the table get names for the new one (see `names_taken`). On MySQL a
+    /// foreign key can't be renamed, so the planner drops it and adds it back instead.
     RenameTable {
         from: QualifiedName,
         to: Ident,
         /// Names the database has that the model doesn't (an index, a CHECK, another
-        /// object of the schema) and a key renamed with the table could take: a key
-        /// skips them for the next free number. Filled by the planner.
+        /// object of the schema) and that a key renamed with the table could take. The
+        /// key skips them and takes the next free number. The planner fills it.
         names_taken: Vec<Ident>,
     },
     AddColumn {
         table: QualifiedName,
         column: ColumnDef,
     },
-    /// The keys Canyon named after the column follow it, like a table rename's.
+    /// The keys Canyon named after the column get new names, like with a table rename. On
+    /// MySQL a foreign key keeps its old name, because it can't be renamed.
     RenameColumn {
         table: QualifiedName,
         from: Ident,
         to: Ident,
-        /// As in `RenameTable`.
+        /// Like in `RenameTable`.
         names_taken: Vec<Ident>,
     },
     DropColumn {
@@ -80,22 +83,22 @@ pub enum Op {
         table: QualifiedName,
         key: UniqueKey,
     },
-    /// `name` is the constraint's name once the renames ran.
+    /// `name` is the constraint's name after the renames ran.
     DropUnique {
         table: QualifiedName,
         name: Ident,
     },
-    /// SQL Server only (`DdlDialect::needs_rebuild`): a new table, the rows copied, the
-    /// old one dropped and the new one renamed. Other tables' foreign keys to it must be
-    /// dropped before and added back after.
+    /// Only SQL Server (`DdlDialect::needs_rebuild`): create a new table, copy the rows,
+    /// drop the old one and rename the new one. The foreign keys of other tables that
+    /// point to it must be dropped before and added back after.
     RebuildTable {
-        /// The table as it is now (with its defaults).
+        /// The table as it is now, with its defaults.
         from: TableDef,
         to: TableDef,
-        /// `(column in from, column in to)` for every column whose rows are copied.
+        /// `(column in from, column in to)` for every column whose values are copied.
         column_map: Vec<(Ident, Ident)>,
     },
-    /// Same table name, another schema (`None` = the default one).
+    /// The same table name in another schema (`None` is the default one).
     MoveTable {
         from: QualifiedName,
         to_schema: Option<Ident>,
@@ -134,8 +137,7 @@ impl Op {
         }
     }
 
-    /// The table the op changes (for renames and moves, the old name). `None` for
-    /// schema ops.
+    /// The table the op changes (the old name for renames and moves). `None` for schema ops.
     pub(crate) fn table(&self) -> Option<&QualifiedName> {
         Some(match self {
             Self::CreateSchema { .. } => return None,
@@ -160,7 +162,7 @@ impl Op {
         })
     }
 
-    /// What a confirmation of this op names (`Decisions::confirmed`).
+    /// The key a confirmation of this op is stored under (`Decisions::confirmed`).
     pub(crate) fn confirm_key(&self) -> ConfirmKey {
         let name = match self {
             Self::CreateSchema { schema } => Some(schema),
@@ -253,8 +255,8 @@ impl Op {
     }
 }
 
-/// A new name an op gives a table or a column: what everything that follows names
-/// through a list of ops (keys to add back, hidden keys, grants) reads.
+/// A new name an op gives a table or a column. Everything that follows names through a
+/// list of ops (keys to add back, hidden keys, grants) reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NameChange<'a> {
     /// `RenameTable` (same schema) or `MoveTable` (another schema).
@@ -270,7 +272,7 @@ pub(crate) enum NameChange<'a> {
 }
 
 impl Op {
-    /// The new name the op gives a table or a column; `None` for any other op.
+    /// The new name the op gives a table or a column. `None` for any other op.
     pub(crate) fn name_change(&self) -> Option<NameChange<'_>> {
         match self {
             Self::RenameTable { from, to, .. } => Some(NameChange::Table {
@@ -311,16 +313,16 @@ impl Op {
     }
 }
 
-/// `describe()` of a rebuild of `table`, for a rebuild not planned yet.
+/// The `describe()` line of a rebuild of `table`, for a rebuild that isn't planned yet.
 pub(crate) fn rebuild_description(table: &QualifiedName) -> String {
     format!("rebuild table {table}")
 }
 
-/// A confirmed op, by kind and by what it changes: unlike the `describe()` line, two
-/// ops never share one, and rewording a message doesn't lose a confirmation.
+/// A confirmed op, by kind and by what it changes. Unlike the `describe()` line, two ops
+/// never share one, and changing the words of a message doesn't lose a confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConfirmKey {
-    /// `Op::kind()`, or what a confirmation not tied to one op is about
+    /// `Op::kind()`, or what a confirmation that isn't tied to one op is about
     /// (`"CopyForKeys"`, see [`ConfirmKey::key_copy`]).
     pub(crate) kind: &'static str,
     /// `Op::table()`.
@@ -330,8 +332,8 @@ pub struct ConfirmKey {
 }
 
 impl ConfirmKey {
-    /// The confirmation of a rebuild of `table` (`Op::RebuildTable`), asked before the
-    /// planner turns the ops that need it into one.
+    /// The confirmation of a rebuild of `table` (`Op::RebuildTable`). It's asked before
+    /// the planner turns the ops that need a rebuild into one.
     pub(crate) fn rebuild(table: &QualifiedName) -> Self {
         Self {
             kind: "RebuildTable",
@@ -359,8 +361,9 @@ fn join(columns: &[Ident]) -> String {
         .join(", ")
 }
 
-/// A value bound to a statement, never written into its text. One variant per integer
-/// width: the drivers decode strictly, so the width has to match the column.
+/// A value bound to a statement, never written into its text. There's one variant for
+/// each integer width, because the drivers are strict and the width has to match the
+/// column.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Param {
@@ -394,12 +397,12 @@ impl Param {
 pub struct Statement {
     pub sql: String,
     pub params: Vec<Param>,
-    /// Can run inside the plan's transaction (false for MySQL DDL, which commits implicitly).
+    /// It can run inside the plan's transaction. False for MySQL DDL, which commits on its own.
     pub transactional: bool,
 }
 
 impl Statement {
-    /// The parameters, as the connection takes them.
+    /// The parameters, in the shape the connection takes them.
     pub(crate) fn query_params(&self) -> Vec<&dyn QueryParameter> {
         self.params.iter().map(Param::as_query_param).collect()
     }
@@ -412,13 +415,13 @@ pub struct ServerVersion {
     pub patch: u16,
 }
 
-/// What a dialect may look at while lowering an op.
+/// What a dialect can look at while it turns an op into SQL.
 #[derive(Debug, Clone, Copy)]
 pub struct Ctx<'a> {
-    /// The connection's default schema (MySQL: its database), for ops on unqualified names.
+    /// The connection's default schema (MySQL: its database), for ops on names without schema.
     pub default_schema: &'a str,
-    /// MySQL's `NO_BACKSLASH_ESCAPES` sql_mode, as introspection read it: a comment is
-    /// escaped for it. Assumed the same on every pooled connection.
+    /// MySQL's `NO_BACKSLASH_ESCAPES` sql_mode, as introspection read it. We escape a
+    /// comment for it, and assume it's the same on every connection of the pool.
     pub no_backslash_escapes: bool,
     pub actual: &'a SchemaModel,
 }
@@ -525,7 +528,7 @@ mod tests {
 
     #[test]
     fn confirm_keys_tell_apart_ops_that_read_alike() {
-        // Catalog names aren't checked: both read "drop column t.x.y"
+        // Catalog names aren't checked, so both ops read "drop column t.x.y"
         let a = Op::DropColumn {
             table: QualifiedName::parse("t").unwrap(),
             column: Ident::from_catalog("x.y"),

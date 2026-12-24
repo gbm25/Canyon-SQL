@@ -1,4 +1,4 @@
-//! The runner for one datasource on real databases: plan, apply, history, snapshot, lock.
+//! The runner for one datasource, on real databases: plan, apply, history, snapshot and lock.
 
 use crate::support::Backend;
 use crate::support::migrations::apply as run_op;
@@ -54,8 +54,8 @@ async fn apply(staged: Staged, options: &ApplyOptions) -> Result<DatasourceRepor
     canyon_migrations::with_dialect!(staged.db_type(), D => staged.apply_with::<D>(&run_id, options).await)
 }
 
-/// Another session can take the lock. Polls a little: a closed connection frees it a
-/// few ms later.
+/// `true` if another session can take the lock. It tries for a few seconds, because a
+/// closed connection frees the lock a few ms later.
 async fn lock_is_free(db: &TestDb) -> CanyonResult<bool> {
     let (try_lock, unlock) = lock_for(db.db_type());
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -121,7 +121,7 @@ db_test!(applies_then_has_nothing_to_do, async |db| {
     assert_eq!(stored, [q("league")], "the model, without Canyon's tables");
     assert!(lock_is_free(db).await?, "lock released after the run");
 
-    // Nothing changed: nothing planned, nothing written, not even a snapshot
+    // Nothing changed, so nothing is planned and nothing is written, not even a snapshot
     let staged = prepare(db, &[league()], &settings(5), &Decisions::default()).await?;
     assert!(render(&staged).is_empty());
     let report = apply(staged, &ApplyOptions::default()).await?;
@@ -137,7 +137,7 @@ db_test!(conflicts_write_nothing, async |db| {
     db.conn()
         .execute("INSERT INTO player (id, name) VALUES (1, 'a')", &[])
         .await?;
-    // Every row of the new NOT NULL key gets 7, which `league` doesn't have
+    // Every row gets 7 in the new NOT NULL key column, and `league` has no 7
     let mut decisions = Decisions::default();
     decisions
         .fill_values
@@ -163,7 +163,7 @@ db_test!(conflicts_write_nothing, async |db| {
     assert_eq!(after.model, before.model);
     assert!(after.canyon_tables.is_empty(), "not even Canyon's tables");
 
-    // Once the target has the value, the same answers go through
+    // Once `league` has the value, the same decisions go through
     db.conn()
         .execute("INSERT INTO league (id, name) VALUES (7, 'l')", &[])
         .await?;
@@ -182,7 +182,7 @@ db_test!(conflicts_write_nothing, async |db| {
 });
 
 db_test!(nulls_filled_under_a_new_key_must_exist, async |db| {
-    // `player.league` exists but is nullable and has no key yet
+    // `player.league` exists, but it's nullable and has no key yet
     let loose = TableDef::builder("Player", "player")
         .column("id", SqlType::Int, false)
         .primary_key(None)
@@ -199,7 +199,7 @@ db_test!(nulls_filled_under_a_new_key_must_exist, async |db| {
     ] {
         db.conn().execute(sql, &[]).await?;
     }
-    // The NULL gets 7, which `league` doesn't have; the row with 1 is fine
+    // The NULL gets 7, and `league` has no 7. The row with 1 is fine
     let mut decisions = Decisions::default();
     decisions
         .fill_values
@@ -239,7 +239,7 @@ db_test!(a_failure_rolls_back_or_stops, async |db| {
     let desired = [league(), player(true)];
     let staged = prepare(db, &desired, &settings(5), &Decisions::default()).await?;
     let plan = render(&staged);
-    // Canyon's two tables and `league`
+    // Canyon's two tables and `league`, then we fail on purpose
     assert_eq!(plan[2].description, "create table league");
     let n = statements(&plan[..3]);
     let err = apply(
@@ -266,7 +266,7 @@ db_test!(a_failure_rolls_back_or_stops, async |db| {
         assert!(tables.is_empty(), "{tables:?}");
         assert!(catalog.canyon_tables.is_empty());
 
-        // With the history table there before the run, the failure stays recorded
+        // When the history table exists before the run, the failure stays in it
         let staged = prepare(db, &[league()], &settings(5), &Decisions::default()).await?;
         let applied = apply(staged, &ApplyOptions::default()).await?.statements;
         let staged = prepare(db, &desired, &settings(5), &Decisions::default()).await?;
@@ -301,7 +301,7 @@ db_test!(a_failure_rolls_back_or_stops, async |db| {
         assert_eq!(rows(db, &format!("SELECT 1 FROM {SNAPSHOT}")).await?, 1);
         return Ok(());
     }
-    // MySQL: what ran stays, with its history, and no snapshot
+    // MySQL: what ran stays, with its history, and there's no snapshot
     assert!(!transactional);
     assert_eq!(tables, [q("league")]);
     assert_eq!(catalog.canyon_tables, [HISTORY, SNAPSHOT]);
@@ -366,9 +366,9 @@ fn player_name(max_len: u32) -> TableDef {
         .expect("a valid table")
 }
 
-/// PostgreSQL: a text column made shorter over a row written after the checks ran (here,
-/// after staging) fails the ALTER instead of cutting the value. Trailing spaces are
-/// still trimmed, as on any assignment.
+/// PostgreSQL: we make a text column shorter, and a row that doesn't fit is written after
+/// the checks ran (here, after staging). The ALTER fails instead of cutting the value.
+/// Trailing spaces are still cut, like on any assignment.
 #[cfg(feature = "postgres")]
 async fn pg_text_shrink_refuses_a_row_written_after_the_checks(
     datasource: &str,
@@ -380,7 +380,7 @@ async fn pg_text_shrink_refuses_a_row_written_after_the_checks(
             .execute("INSERT INTO player (id, name) VALUES (1, 'short')", &[])
             .await?;
 
-        // The snapshot says 20, so 5 is the code's intent: a checked type change
+        // The snapshot says 20, so the code really asks for 5 now. It's a type change with a check
         let staged = prepare(db, &[player_name(5)], &settings(5), &Decisions::default()).await?;
         assert_eq!(
             descriptions(&render(&staged)),
@@ -411,7 +411,7 @@ async fn pg_text_shrink_refuses_a_row_written_after_the_checks(
         assert_eq!(rows(db, long).await?, 1, "the row is intact");
         assert!(lock_is_free(db).await?);
 
-        // Only spaces over the length: trimmed, the change goes through
+        // Only spaces go over the length, so they're cut and the change goes through
         db.conn()
             .execute("UPDATE player SET name = 'abc      ' WHERE id = 2", &[])
             .await?;
@@ -437,10 +437,10 @@ async fn probe(db: &TestDb, desired: &[TableDef]) -> Result<Option<Staged>, Migr
     })
 }
 
-// The startup probe plans an up to date database as a run would, and stops at a
-// change before any precheck, without the lock.
+// The startup probe plans an up to date database like a run would. When there's a
+// change, it stops before any precheck, and it never takes the lock.
 db_test!(the_probe_stops_at_a_change, async |db| {
-    // Nothing there yet: Canyon's tables and `league` to create
+    // The database is empty, so Canyon's tables and `league` must be created
     assert!(probe(db, &[league()]).await?.is_none());
     let staged = prepare(db, &[league()], &settings(5), &Decisions::default()).await?;
     apply(staged, &ApplyOptions::default()).await?;
@@ -451,7 +451,7 @@ db_test!(the_probe_stops_at_a_change, async |db| {
     assert!(lock_is_free(db).await?, "a probe takes no lock");
     staged.release().await?;
 
-    // `name` made NOT NULL needs a precheck; a new table none
+    // Making `name` NOT NULL needs a precheck, and a new table is a change. The probe stops at both
     db.conn()
         .execute("INSERT INTO league (id, name) VALUES (1, NULL)", &[])
         .await?;

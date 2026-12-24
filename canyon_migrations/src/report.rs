@@ -11,8 +11,8 @@ pub struct RenderedOp {
     pub phase: u8,
     pub description: String,
     pub statements: Vec<Statement>,
-    /// The op whose statement does this one too (its index in the plan), when this one
-    /// has none of its own: MySQL adds the foreign keys of a table in one statement.
+    /// The op whose statement also does this one (its index in the plan), when this one
+    /// has no statement of its own. MySQL adds the foreign keys of a table in one statement.
     pub grouped_with: Option<usize>,
 }
 
@@ -82,13 +82,13 @@ pub struct DatasourceReport {
     pub duration: Duration,
     pub infos: Vec<Info>,
     pub warnings: Vec<Warning>,
-    /// The warnings were shown before the first statement (a run without a
-    /// transaction, MySQL): the report leaves them out.
+    /// The warnings were shown before the first statement (a run without a transaction,
+    /// MySQL), so the report leaves them out.
     pub(crate) warnings_shown: bool,
 }
 
 impl DatasourceReport {
-    /// The warnings the report shows: none when they were shown before the run.
+    /// The warnings the report shows. None when they were already shown before the run.
     pub(crate) fn warnings_to_show(&self) -> &[Warning] {
         if self.warnings_shown {
             &[]
@@ -129,17 +129,17 @@ impl fmt::Display for Report {
     }
 }
 
-/// Writes `text` to stderr, ignoring a failed write: a message that can't be shown
-/// isn't worth stopping a started app for (`eprint!` panics when the write fails, e.g.
-/// a pipe whose reader is gone).
+/// Writes `text` to stderr and ignores a failed write. A message we can't show isn't
+/// worth stopping a running app for (`eprint!` panics when the write fails, for example
+/// on a pipe whose reader is gone).
 pub(crate) fn to_stderr(text: &str) {
     use std::io::Write as _;
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
-/// The plan's warnings, before a run without a transaction (MySQL) starts: a failed or
-/// killed run keeps what ran, and its report would never show them. Through
-/// `tracing` when a subscriber is set, else on stderr.
+/// Shows the warnings of the plan before a run without a transaction (MySQL) starts. A
+/// failed or killed run keeps what ran, and its report would never show them. They go
+/// through `tracing` when a subscriber is set, or else to stderr.
 pub(crate) fn warn_before_running(datasource: &str, warnings: &[Warning]) {
     if tracing::dispatcher::has_been_set() {
         for w in warnings {
@@ -235,7 +235,7 @@ mod tests {
                                 "ALTER TABLE \"player\" ADD CONSTRAINT \"fk\" FOREIGN KEY (\"league\") REFERENCES \"league\" (\"id\")",
                             )],
                         },
-                        // Added in the statement above (MySQL groups a table's adds)
+                        // Added in the statement above (MySQL adds a table's keys in one statement)
                         RenderedOp {
                             grouped_with: Some(1),
                             phase: 11,

@@ -1,4 +1,4 @@
-//! Server versions as each backend reports them.
+//! Server versions, as each backend gives them.
 
 use crate::op::ServerVersion;
 
@@ -19,7 +19,7 @@ pub(crate) fn parse_mssql(product_version: &str) -> Option<ServerVersion> {
     leading_numbers(product_version)
 }
 
-/// `SELECT VERSION()`: `8.0.16`, `8.4.3-commercial`, `26.7.0`…
+/// `SELECT VERSION()`: `8.0.16`, `8.4.3-commercial`, `26.7.0`, ...
 #[cfg(feature = "mysql")]
 pub(crate) fn parse_mysql(version: &str) -> Option<ServerVersion> {
     leading_numbers(version)

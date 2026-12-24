@@ -143,7 +143,7 @@ impl DatasourceConfig {
             .is_some_and(|migrations| migrations.has_migrations_enabled())
     }
 
-    /// Migration settings, or `None` when migrations are disabled or not configured.
+    /// The migration settings, or `None` when migrations are disabled or not configured.
     pub fn migrations_settings(&self) -> Option<MigrationsConfig> {
         self.properties
             .migrations
@@ -448,8 +448,8 @@ pub enum MigrationsSwitch {
     Disabled,
 }
 
-/// Migration settings of one datasource, the `migrations` table of its properties in
-/// `canyon.toml`. Only `enabled` is required; an unknown key is an error.
+/// The migration settings of one datasource: the `migrations` table of its properties in
+/// `canyon.toml`. Only `enabled` is required, and an unknown key is an error.
 /// `migrations = 'enabled'` is the same as `enabled = true` with every other key at its
 /// default.
 ///
@@ -473,18 +473,18 @@ pub struct MigrationsConfig {
     #[serde(default = "default_at_startup")]
     pub at_startup: bool,
     /// Whether changes that can lose data (dropping a column or a primary key, a type
-    /// change that can't keep every value) apply. Default `false`: they stop the
-    /// migrations before any change.
+    /// change that can't keep every value) are applied. Default `false`, and then they stop
+    /// the migrations before any change.
     #[serde(default)]
     pub allow_destructive: bool,
-    /// Whether a table rename Canyon guesses from shared columns applies without asking
-    /// (it shows in the summary). Default `false`: the migrations stop before any change
-    /// and `--canyon-interactive` asks.
+    /// Whether a table rename Canyon guesses from shared columns is applied without asking
+    /// (it shows in the summary). Default `false`, and then the migrations stop before any
+    /// change and `--canyon-interactive` asks.
     #[serde(default)]
     pub allow_inferred_renames: bool,
-    /// Share of the old table's columns besides the key, in whole percent from 1 to 100,
-    /// that a new table must have (same name, a type the values fit) to be a guessed
-    /// rename of it. Rounded up. Default `50`.
+    /// How many of the old table's columns besides the key a new table must have (same
+    /// name, a type the values fit in) to be a guessed rename of it, in whole percent from
+    /// 1 to 100. Rounded up. Default `50`.
     #[serde(
         default = "default_inferred_rename_threshold",
         deserialize_with = "inferred_rename_threshold"
@@ -492,12 +492,12 @@ pub struct MigrationsConfig {
     pub inferred_rename_threshold: u8,
     /// SQL Server rebuilds a table to turn autoincrement (identity) on or off on a column,
     /// and MySQL copies a table to add back the foreign keys a plan drops. Over this many
-    /// rows the migrations stop before any change; raise it to let them run. Default
+    /// rows the migrations stop before any change. Raise it to let them run. Default
     /// `100000`.
     #[serde(default = "default_rebuild_confirm_rows")]
     pub rebuild_confirm_rows: u64,
-    /// Seconds to wait while another instance holds the migrations lock of the same
-    /// database. Default `60`.
+    /// How many seconds to wait while another instance holds the migrations lock of the
+    /// same database. Default `60`.
     #[serde(default = "default_lock_timeout_secs")]
     pub lock_timeout_secs: u64,
 }

@@ -1,8 +1,8 @@
-//! `Crud` on entities with `schema = "..."`: the migrations create the schema and the
-//! tables, then every CRUD operation and the foreign key lookups run on them.
+//! `Crud` on entities with `schema = "..."`. The migrations create the schema and the
+//! tables, then we run every CRUD operation and the foreign key lookups on them.
 //!
-//! The schema name is fixed at compile time. On MySQL a schema is a database outside
-//! the test database: `with_fixed_schema` drops it before and after the run.
+//! The schema name is fixed at compile time. On MySQL a schema is a database outside the
+//! test database, so `with_fixed_schema` drops it before and after the run.
 
 use crate::support::migrations::*;
 use crate::support::per_backend;
@@ -12,7 +12,8 @@ use canyon_sql::crud::{Delete, Insert, Read, Update};
 use canyon_sql::macros::*;
 use canyon_sql::migrations::{EntitySchema, run_models};
 
-// Passes `is_safe_name`, so `drop_database` takes it, and `sweep_stale` never sees it as stale
+// It passes `is_safe_name`, so `drop_database` accepts it. It has no time in it, so
+// `sweep_stale` never drops it
 const SCHEMA: &str = "canyon_test_crud_schema";
 
 #[derive(Debug, Clone, Fields, Crud, CanyonMapper, PartialEq)]

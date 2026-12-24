@@ -1,6 +1,6 @@
-//! Running a plan: one transaction where the backend's DDL allows it (PostgreSQL, SQL
-//! Server), statement by statement elsewhere (MySQL), a history row for each statement
-//! and the snapshot last.
+//! Running a plan: in one transaction where the backend allows DDL in one (PostgreSQL,
+//! SQL Server), statement by statement where it doesn't (MySQL). Each statement gets a
+//! history row, and the snapshot goes last.
 
 use super::missing::{Missing, missing_keys};
 use super::render::render_ops;
@@ -25,44 +25,45 @@ use std::time::Instant;
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct ApplyOptions {
-    /// Fail on purpose once this many statements ran.
+    /// Fail on purpose after this many statements ran.
     pub fail_after: Option<usize>,
 }
 
-/// A statement every backend refuses (the function doesn't exist).
+/// A statement every backend refuses, because the function doesn't exist.
 const FORCED_FAILURE: &str = "SELECT canyon_forced_failure()";
 
 impl Staged {
     /// Applies the plan and stores the new snapshot, then gives back the lock and the
-    /// session, whatever happened. `options` are for tests (the default runs normally).
+    /// session, whatever happened. `options` are for tests, the default runs normally.
     ///
-    /// An empty plan writes nothing, unless the model or the declined offers differ from
-    /// the newest snapshot: then only a new snapshot.
+    /// An empty plan writes nothing. If the model or the declined offers differ from the
+    /// newest snapshot, it only writes a new snapshot.
     ///
     /// # Errors
-    /// The plan has conflicts, can't be written, or a statement fails. On PostgreSQL and
-    /// SQL Server everything is rolled back; on MySQL the statements before the failing
-    /// one stay, with their history rows, and the next run continues from there. MySQL
-    /// can't roll back DDL and Canyon doesn't try to fix what's left: the error lists the
-    /// ops that ran and the foreign keys the run dropped to make a change and didn't get
-    /// to add back, each with the SQL that adds it back. The next run adds back the ones
-    /// on the entities' tables.
+    /// The plan has conflicts, can't be turned into SQL, or a statement fails. On
+    /// PostgreSQL and SQL Server everything is rolled back. On MySQL the statements before
+    /// the failing one stay, with their history rows, and the next run goes on from there.
+    /// MySQL can't roll back DDL, and Canyon doesn't try to fix what's left. The error
+    /// lists the ops that ran, and the foreign keys the run dropped to make a change and
+    /// didn't add back, each one with the SQL that adds it back. The next run adds back
+    /// the ones on the entities' tables.
     ///
-    /// On MySQL the plan's warnings are shown before the first statement (`tracing`, or
-    /// stderr without a subscriber), since a run that fails or stops keeps what ran; the
-    /// report marks them as shown. A failed run's error carries them too.
+    /// On MySQL we show the warnings of the plan before the first statement, because a
+    /// run that fails or stops keeps what already ran. They go to `tracing`, or to stderr
+    /// if there's no subscriber. The report marks them as shown, and the error of a
+    /// failed run has them too.
     ///
-    /// A MySQL table rename drops the foreign keys named after the table at the start
-    /// and adds them back at the end: rows the app writes meanwhile aren't checked, and
-    /// one that breaks a key makes adding it back fail.
+    /// A MySQL table rename drops the foreign keys named after the table at the start and
+    /// adds them back at the end. Rows the app writes in between aren't checked, and a row
+    /// that breaks a key makes adding it back fail.
     ///
     /// # MySQL: a run that stops halfway
-    /// The error is built in memory, so a lost connection still returns it, but then the
-    /// failing statement itself may have run too (a `DROP FOREIGN KEY` that went through
-    /// isn't listed): the error says so. If the run stops instead (the caller drops the
-    /// future, the process is killed), there's no error to read: what ran stays, and so
-    /// do the dropped keys. The next run adds back the keys of the entities' tables; a key
-    /// on a table without an entity is lost. MySQL can't undo DDL, so this is out of
+    /// We build the error in memory, so a lost connection still returns it. But then the
+    /// failing statement may have run too (a `DROP FOREIGN KEY` that went through isn't
+    /// listed), and the error says so. If the run stops instead (the caller drops the
+    /// future, the process is killed), there's no error to read. What ran stays, and so
+    /// do the dropped keys. The next run adds back the keys of the entities' tables, but a
+    /// key on a table without an entity is lost. MySQL can't undo DDL, so this is out of
     /// Canyon's hands.
     pub async fn apply_with<D: DdlDialect>(
         self,
@@ -70,7 +71,7 @@ impl Staged {
         options: &ApplyOptions,
     ) -> Result<DatasourceReport, MigrationError> {
         let applied = self.run::<D>(run_id, options).await;
-        // The work is done or reported: a failed unlock only gets logged, the server
+        // The work is done or reported, so a failed unlock is only logged. The server
         // frees the lock with the connection anyway
         quiet_release(self.session, self.unlock, &self.datasource).await;
         applied
@@ -94,15 +95,16 @@ impl Staged {
         if self.is_up_to_date() {
             return Ok(self.report(run_id, 0, started, false));
         }
-        // Built before anything runs: a snapshot that can't be stored stops the run here
+        // We build the snapshot first. If it can't be saved, we stop before running any statement
         let snapshot =
             insert_snapshot::<D>(run_id, &self.doc).map_err(|source| MigrationError::Snapshot {
                 datasource: self.datasource.clone(),
                 source,
             })?;
         let rendered = render_ops::<D>(ops, &self.catalog, &self.datasource)?;
-        // Without a transaction a failure keeps what ran, and a killed run never gets to
-        // its report: the warnings go out before the first statement
+        // Without a transaction a failure keeps what already ran. If the process is
+        // killed, the report never shows up, so we print the warnings before the first
+        // statement
         let warnings_shown = !self.session.transactional_ddl()
             && !self.warnings.is_empty()
             && rendered.iter().any(|r| !r.statements.is_empty());
@@ -139,26 +141,27 @@ impl Staged {
                 );
                 run.execute::<D>(&rendered.description, st).await?;
                 count += 1;
-                // The op ran all its statements: a failed history write below still
-                // counts it as done
+                // The op ran all its statements, so it counts as done even if writing
+                // its history row below fails
                 if j + 1 == rendered.statements.len() {
                     run.done = i + 1;
                     run.partial = 0;
                 } else {
                     run.partial = j + 1;
                 }
-                // Without a transaction (MySQL) a history row right after its statement,
-                // once the table exists; in one they wait for the end
+                // Without a transaction (MySQL) each history row is written right after
+                // its statement, once the table exists. In a transaction they wait for the end
                 run.flush::<D>(false).await?;
             }
-            // Done in the statement of the op it's grouped with, which ran: its own row
+            // This op ran inside the statement of the op it's grouped with, but it gets
+            // its own history row
             if let Some(st) =
                 (rendered.grouped_with).and_then(|head| run.rendered[head].statements.last())
             {
                 let now = chrono::Utc::now().naive_utc();
                 (run.pending).push(Ran::new(&rendered.description, st, now, Instant::now()));
             }
-            // Also an op with no statements
+            // An op with no statements counts as done too
             run.done = i + 1;
             if matches!(&op.op, Op::CreateTable(t) if t.name.schema.is_none() && t.name.name.as_str() == HISTORY_TABLE)
             {
@@ -169,7 +172,7 @@ impl Staged {
         if options.fail_after == Some(count) {
             run.forced_failure::<D>().await?;
         }
-        // In a transaction the rows wait until here: a failure rolls them back anyway
+        // In a transaction the rows wait until here, because a failure rolls them back anyway
         run.flush::<D>(true).await?;
         run.write::<D>(
             "save the schema snapshot",
@@ -234,15 +237,15 @@ struct Run<'a> {
     done: usize,
     run_id: &'a str,
     transactional: bool,
-    /// The history table exists (before the run, or created by it so far).
+    /// The history table exists, from before the run or created by it so far.
     history_ready: bool,
-    /// Statements whose history row isn't written yet: the ones that ran before the
-    /// table existed, and in a transaction all of them.
+    /// Statements whose history row isn't written yet: the ones that ran before the table
+    /// existed, and in a transaction all of them.
     pending: Vec<Ran>,
     /// The statements of `ops`, op by op.
     rendered: &'a [RenderedOp],
-    /// How many statements of `ops[done]` ran (on MySQL a rename runs its `RENAME`, then
-    /// a `RENAME INDEX` per UNIQUE that follows it).
+    /// How many statements of `ops[done]` ran. On MySQL a rename runs its `RENAME`, then a
+    /// `RENAME INDEX` for each UNIQUE that follows it.
     partial: usize,
 }
 
@@ -280,7 +283,7 @@ impl Run<'_> {
         }
     }
 
-    /// Runs one statement of the plan and queues its history row.
+    /// Runs one statement of the plan and keeps its history row for later.
     async fn execute<D: DdlDialect>(
         &mut self,
         op: &str,
@@ -303,8 +306,8 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Writes the queued history rows, once their table exists, in as few INSERTs as
-    /// fit. In a transaction only when `last` (before the snapshot).
+    /// Writes the waiting history rows once their table exists, in as few INSERTs as
+    /// possible. In a transaction only when `last`, just before the snapshot.
     async fn flush<D: DdlDialect>(&mut self, last: bool) -> Result<(), MigrationError> {
         if !self.history_ready || (self.transactional && !last) || self.pending.is_empty() {
             return Ok(());
@@ -322,8 +325,8 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Runs a statement of Canyon's own (history, snapshot). A failure is reported like
-    /// a failing statement of the plan: on MySQL what ran before it stays.
+    /// Runs one of Canyon's own statements (history, snapshot). A failure is reported like
+    /// a failing statement of the plan, and on MySQL what ran before it stays.
     async fn write<D: DdlDialect>(
         &self,
         op: &str,
@@ -340,8 +343,8 @@ impl Run<'_> {
         Err(self.apply_error::<D>(op, st, source, rolled_back))
     }
 
-    /// The error of a failed statement. Without a transaction, with the ops that ran and
-    /// the foreign keys the run left dropped.
+    /// The error of a failed statement. Without a transaction it also has the ops that ran
+    /// and the foreign keys the run left dropped.
     fn apply_error<D: DdlDialect>(
         &self,
         op: &str,
@@ -372,7 +375,7 @@ impl Run<'_> {
         }
     }
 
-    /// Writes a history row; a failure is only logged. `false` when it failed.
+    /// Writes a history row. A failure is only logged, and returns `false`.
     async fn record_quietly(&self, row: &Statement) -> bool {
         let staged = self.staged;
         match staged.session.execute(&row.sql, &row.query_params()).await {
@@ -385,15 +388,15 @@ impl Run<'_> {
         }
     }
 
-    /// The foreign keys the ops that ran dropped and a later op adds back, each with the
-    /// SQL that adds it back now. Nothing runs.
+    /// The foreign keys that the ops that ran dropped and a later op adds back, each one
+    /// with the SQL that adds it back now. Nothing runs here.
     fn missing_foreign_keys<D: DdlDialect>(&self) -> Vec<MissingKey> {
         let staged = self.staged;
         let catalog = &staged.catalog;
         let managed =
             |t: &QualifiedName| (staged.doc.tables.table(t)).is_some_and(|t| t.entity.is_some());
-        // A rename runs its `RENAME` first: once that ran, the keys follow it (the
-        // `RENAME INDEX` after it don't touch foreign keys)
+        // A rename runs its `RENAME` first. Once that ran, the keys follow it, because the
+        // `RENAME INDEX` after it don't touch foreign keys
         let renamed = self.partial > 0
             && (self.ops.get(self.done)).is_some_and(|p| p.op.name_change().is_some());
         let done = self.done + usize::from(renamed);
@@ -401,8 +404,8 @@ impl Run<'_> {
             Ok(found) => found,
             Err(detail) => {
                 tracing::warn!(datasource = %staged.datasource, run_id = self.run_id, %detail, "can't tell which foreign keys the run left dropped");
-                // Every key the run dropped, as it named them: the plan may drop some
-                // for good, but which can't be told
+                // Every key the run dropped, with the names it had. The plan may drop some
+                // of them for good, but we can't tell which
                 return (self.ops[..self.done.min(self.ops.len())].iter())
                     .filter_map(|p| match &p.op {
                         Op::DropForeignKey { table, name } => Some(MissingKey::new(
@@ -458,13 +461,14 @@ impl Run<'_> {
             transactional: true,
         };
         self.execute::<D>("forced failure", &st).await?;
-        // It ran after all: leave it out of the history
+        // It ran after all, so we leave it out of the history
         self.pending.pop();
         Ok(())
     }
 
-    /// Stops at the first failing statement (on SQL Server, anything after it would run
-    /// outside the rolled-back transaction), rolls back, then records the failure.
+    /// Stops at the first failing statement, rolls back, then writes down the failure.
+    /// We can't go on, because on SQL Server anything after it would run outside the
+    /// rolled back transaction.
     async fn fail<D: DdlDialect>(
         &mut self,
         op: &str,
@@ -475,8 +479,8 @@ impl Run<'_> {
     ) -> MigrationError {
         let session = &self.staged.session;
         let rolled_back = self.transactional && session.rollback().await.is_ok();
-        // The server's text may quote row values: only at debug level and in the
-        // returned error, the history keeps the error code
+        // The server's text may have row values in it, so it only goes to debug and to the
+        // returned error. The history only keeps the error code
         let error = chain(&source);
         tracing::error!(
             datasource = %self.staged.datasource,
@@ -491,8 +495,8 @@ impl Run<'_> {
             %error,
             "migration statement failed with"
         );
-        // After a rollback only a history table that was there before the run is left;
-        // on MySQL the statements that ran stay, and their rows go in first
+        // After a rollback, the history table is only there if it existed before the run.
+        // On MySQL the statements that ran stay, and their rows go in first
         let can_record = if self.transactional {
             self.pending.clear();
             self.staged.has_history_table()

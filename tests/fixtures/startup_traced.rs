@@ -1,7 +1,7 @@
-//! What `#[canyon_sql::main]` runs at startup, written out by hand after a `tracing`
-//! subscriber that prints `info` events is set: the startup report then goes through
-//! `tracing` only, never also to stderr on its own. The macro can't run anything before
-//! its startup, so this app calls the same steps itself.
+//! What `#[canyon_sql::main]` runs at startup, written by hand, after setting a `tracing`
+//! subscriber that prints `info` events. Then the startup report only goes through
+//! `tracing`, never also to stderr by itself. The macro can't run anything before its
+//! startup, so this app calls the same steps itself.
 
 #![allow(dead_code)]
 
@@ -17,8 +17,8 @@ struct Traced {
     name: String,
 }
 
-// A copy of `#[canyon_sql::main]`'s expansion (`canyon_macros/src/lib.rs`: `init_tokens`,
-// then the `None` arm of `migrations_tokens`), without the flag step
+// A copy of what `#[canyon_sql::main]` expands to (`canyon_macros/src/lib.rs`:
+// `init_tokens`, then the `None` arm of `migrations_tokens`), without the flag step
 fn main() {
     log::init_info();
     canyon_sql::runtime::get_canyon_tokio_runtime()

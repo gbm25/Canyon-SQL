@@ -1,5 +1,5 @@
-//! The API over several datasources (two throwaway databases on the same server): plan,
-//! all-or-nothing run, and the interactive loop with a scripted prompt.
+//! The API over several datasources, each one a throwaway database on the same server:
+//! the plan, the all-or-nothing run, and the interactive loop with a scripted prompt.
 
 use crate::support::migrations::apply as run_op;
 use crate::support::migrations::*;
@@ -24,7 +24,7 @@ fn target<'a>(name: &'a str, db: &'a TestDb) -> Target<'a> {
     target_of(name, db.conn(), settings(5))
 }
 
-/// `player (id, name)` plus nullable text columns `extra`.
+/// `player (id)`, with `name` if `name` is true, plus a nullable text column for each of `extra`.
 fn player(name: bool, extra: &[&str]) -> TableDef {
     let mut b = TableDef::builder("Player", "player")
         .column("id", SqlType::Int, false)
@@ -89,7 +89,7 @@ async fn one_conflict_writes_nowhere(datasource: &str) -> CanyonResult<()> {
             let desired = [with_score()];
             let (clean_before, busy_before) = (read(clean, &[]).await, read(busy, &[]).await);
 
-            // A NOT NULL column without a value: only `busy` has rows
+            // A new NOT NULL column with no value. Only `busy` has rows, so only `busy` has a conflict
             let err = run_models(&targets, &desired)
                 .await
                 .expect_err("a conflict on `busy`");
@@ -113,12 +113,12 @@ async fn one_conflict_writes_nowhere(datasource: &str) -> CanyonResult<()> {
                 assert!(lock_free_now(db).await?, "lock released after the conflict");
             }
 
-            // `plan` reports it per datasource instead of failing
+            // `plan` doesn't fail, it shows the conflict on its datasource
             let plan = plan_models(&targets, &desired).await?;
             assert!(plan.datasources[0].outcome.is_ok());
             assert!(plan.datasources[1].outcome.is_err());
 
-            // Clean everywhere: both apply, under one run id
+            // With no rows anywhere both datasources apply, with the same run id
             busy.conn().execute("DELETE FROM player", &[]).await?;
             let report = run_models(&targets, &desired).await?;
             let names: Vec<&str> = (report.datasources.iter())
@@ -145,8 +145,8 @@ per_backend!(one_conflict_writes_nowhere);
 
 type Asked = Arc<Mutex<Vec<Question>>>;
 
-/// Answers in order, then stops. On a "yes" to a confirmation it can add a column by
-/// hand first, as someone else migrating in between would.
+/// Gives the answers in order, then aborts. On a "yes" to a confirmation it can first add
+/// a column by hand, like someone else changing the database while we ask.
 struct Scripted {
     answers: std::vec::IntoIter<Answer>,
     asked: Asked,
@@ -187,8 +187,8 @@ fn asked(log: &Asked) -> Vec<Question> {
     log.lock().map(|a| a.clone()).unwrap_or_default()
 }
 
-/// The datasource's configuration, pointed at the test's database (a macro: the config
-/// type isn't exported to the tests).
+/// The datasource's configuration, pointing at the test's database. It's a macro because
+/// the tests can't name the config type.
 macro_rules! config_for {
     ($datasource:expr, $db:expr) => {{
         let mut config = Canyon::instance()?
@@ -199,13 +199,14 @@ macro_rules! config_for {
     }};
 }
 
-/// A second pool to the test's database, for a runtime of its own.
+/// A second pool to the test's database, to use from another runtime.
 async fn connect_again(datasource: &str, db: &TestDb) -> CanyonResult<DatabaseConnector> {
     DatabaseConnector::new(&config_for!(datasource, db)).await
 }
 
-/// `interactive_models` on a current-thread runtime of its own thread, with a pool
-/// made there: asking can't use `block_in_place`, which panics on such a runtime.
+/// Runs `interactive_models` on a current-thread runtime in its own thread, with a pool
+/// made there. On that kind of runtime `block_in_place` panics, so this checks the
+/// questions are asked some other way.
 async fn interactive_on_current_thread(
     datasource: &str,
     db: &TestDb,
@@ -236,7 +237,7 @@ async fn interactive_answers_a_rename(datasource: &str) -> CanyonResult<()> {
         db.conn()
             .execute("INSERT INTO player (id, name) VALUES (1, 'kept')", &[])
             .await?;
-        // `name` went, two text columns came: which one is it?
+        // `name` is gone and two text columns are new. Which one is `name` renamed?
         let desired = vec![player(false, &["nick", "alias"])];
         let (prompt, log) = scripted(vec![Answer::Choose(0)]);
         let report = interactive_on_current_thread(datasource, db, desired.clone(), prompt)
@@ -264,7 +265,7 @@ async fn interactive_answers_a_rename(datasource: &str) -> CanyonResult<()> {
         assert_eq!(rows(db, &format!("SELECT 1 FROM {SNAPSHOT}")).await?, 2);
         assert!(lock_free_now(db).await?);
 
-        // The snapshot has the answer: nothing to ask, nothing to do
+        // The answer is in the snapshot now, so there's nothing to ask and nothing to do
         let (prompt, log) = scripted(Vec::new());
         let report = interactive_models(&[target("a", db)], &desired, prompt).await?;
         assert_eq!(report.datasources[0].statements, 0);
@@ -306,7 +307,7 @@ db_test!(a_value_for_existing_rows_is_never_asked, async |db| {
         .execute("INSERT INTO player (id, name) VALUES (1, 'a')", &[])
         .await?;
     let before = read(db, &[]).await;
-    // A NOT NULL column on a table with rows: stops like `run`, nothing asked
+    // A new NOT NULL column on a table with rows. It stops like `run`, nothing is asked
     let (prompt, log) = scripted(vec![Answer::Yes]);
     let err = interactive_models(&[target("a", db)], &[with_score()], prompt)
         .await
@@ -336,7 +337,7 @@ db_test!(nulls_blocking_not_null_are_never_asked, async |db| {
         .execute("INSERT INTO player (id, name) VALUES (1, NULL)", &[])
         .await?;
     let before = read(db, &[]).await;
-    // `name` becomes NOT NULL over a NULL: stops, nothing asked
+    // `name` becomes NOT NULL but a row has a NULL. It stops, nothing is asked
     let required = TableDef::builder("Player", "player")
         .column("id", SqlType::Int, false)
         .primary_key(None)
@@ -366,7 +367,7 @@ db_test!(nulls_blocking_not_null_are_never_asked, async |db| {
     Ok(())
 });
 
-/// `player (id, x)` with one row, then `x` gone and `y`, `z` (NOT NULL) added.
+/// `player (id, x)` with one row. Then the entity drops `x` and adds `y` and `z` (NOT NULL).
 async fn rename_or_not_null(
     db: &TestDb,
     answer: usize,
@@ -396,7 +397,7 @@ async fn rename_or_not_null(
 
 async fn a_rename_is_asked_before_a_not_null_conflict(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "api_rename_z", async |db| {
-        // `x` → `z`: no column added, the conflict goes away
+        // `x` renamed to `z`: `z` isn't a new column, so the NOT NULL conflict goes away
         let (outcome, questions) = rename_or_not_null(db, 1).await?;
         outcome.expect("the rename is answered and applied");
         assert!(
@@ -405,7 +406,7 @@ async fn a_rename_is_asked_before_a_not_null_conflict(datasource: &str) -> Canyo
             "{questions:?}"
         );
         let model = read(db, &[]).await.model;
-        // Renamed in place, `y` added after it
+        // `x` is renamed in place, `y` is added after it
         assert_eq!(column_names(model.table(&q("player"))), ["id", "z", "y"]);
         let z: String = db
             .conn()
@@ -417,7 +418,7 @@ async fn a_rename_is_asked_before_a_not_null_conflict(datasource: &str) -> Canyo
     })
     .await?;
     TestDb::with(datasource, "api_rename_none", async |db| {
-        // Not a rename: `z` is added NOT NULL over the row, the run stops
+        // Not a rename: `z` is a new NOT NULL column on a table with a row, so the run stops
         let (outcome, questions) = rename_or_not_null(db, 2).await?;
         let err = outcome.expect_err("the NOT NULL conflict stays");
         assert!(
@@ -448,8 +449,8 @@ async fn a_rename_is_asked_before_a_not_null_conflict(datasource: &str) -> Canyo
 }
 per_backend!(a_rename_is_asked_before_a_not_null_conflict);
 
-/// Each "yes" is followed by someone adding a column, which the locked plan then wants
-/// to drop: asked again each round. `added` columns are added in all.
+/// After each "yes", someone adds a column by hand. The plan under the lock then wants to
+/// drop it, so we're asked again in each round. `added` columns are added in total.
 async fn meddled(
     datasource: &str,
     db: &TestDb,
@@ -480,7 +481,7 @@ async fn meddled(
 
 async fn new_conflicts_are_asked_again(datasource: &str) -> CanyonResult<()> {
     TestDb::with(datasource, "api_meddled", async |db| {
-        // One column added while asking: asked about too, then everything goes
+        // One column added while asking. We're asked about it too, then everything is applied
         meddled(datasource, db, 1).await??;
         let model = read(db, &[]).await.model;
         assert_eq!(column_names(model.table(&q("player"))), ["id"]);
@@ -488,7 +489,7 @@ async fn new_conflicts_are_asked_again(datasource: &str) -> CanyonResult<()> {
     })
     .await?;
     TestDb::with(datasource, "api_rounds", async |db| {
-        // A new one every round: it gives up, and drops nothing
+        // A new column in every round. It gives up after `MAX_ROUNDS` and drops nothing
         let err = meddled(datasource, db, MAX_ROUNDS)
             .await?
             .expect_err("the rounds run out");
@@ -504,7 +505,7 @@ async fn new_conflicts_are_asked_again(datasource: &str) -> CanyonResult<()> {
 per_backend!(new_conflicts_are_asked_again);
 
 db_test!(a_declined_tighten_is_remembered, async |db| {
-    // The database's `name` is wider than the field: offered, declined
+    // The database's `name` is wider than the field. We're offered to tighten it and say no
     let wide = TableDef::builder("Player", "player")
         .column("id", SqlType::Int, false)
         .primary_key(None)
@@ -540,7 +541,7 @@ db_test!(a_declined_tighten_is_remembered, async |db| {
         "left as it was"
     );
 
-    // Not asked again while the field stays the same
+    // We're not asked again while the field stays the same
     let (prompt, log) = scripted(Vec::new());
     let report = interactive_models(&[target("a", db)], &desired, prompt).await?;
     assert!(asked(&log).is_empty(), "{:?}", asked(&log));
@@ -553,7 +554,8 @@ async fn a_later_failure_keeps_what_was_applied(datasource: &str) -> CanyonResul
     TestDb::with(datasource, "api_part_a", async |a| {
         TestDb::with(datasource, "api_part_b", async |b| {
             TestDb::with(datasource, "api_part_c", async |c| {
-                // `a` only needs `create table player`; `b` and `c` need Canyon's tables too
+                // `a` already has `league` and Canyon's tables, so it runs one statement and
+                // doesn't reach `fail_after`. `b` starts empty and fails on purpose
                 run_models(&[target("a", a)], &[league()]).await?;
                 let targets = [target("a", a), target("b", b), target("c", c)];
                 let options = ApplyOptions {
@@ -599,7 +601,7 @@ async fn a_later_failure_keeps_what_was_applied(datasource: &str) -> CanyonResul
                     .collect::<Vec<_>>();
                 assert_eq!(tables, [q("league"), q("player")]);
 
-                // `b`: all or nothing where DDL is transactional, what ran stays on MySQL
+                // `b` is rolled back where DDL runs in a transaction. On MySQL what ran stays
                 let after_b = read(b, &[]).await;
                 if *transactional {
                     assert!(*rolled_back, "{text}");
@@ -612,7 +614,7 @@ async fn a_later_failure_keeps_what_was_applied(datasource: &str) -> CanyonResul
                     );
                 }
 
-                // `c` was never touched
+                // Nobody touched `c`
                 let after_c = read(c, &[]).await;
                 assert!(after_c.model.tables.is_empty(), "{:?}", after_c.model);
                 assert!(after_c.canyon_tables.is_empty());

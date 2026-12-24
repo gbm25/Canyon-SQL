@@ -1,4 +1,4 @@
-//! Helpers the unit tests share. Test data for one area stays with it
+//! Helpers the unit tests share. Test data for one area stays next to it
 //! (`dialect::fixtures` for the snapshot tests).
 
 use crate::dialect::{fk_name, pk_name, uq_name};
@@ -26,7 +26,7 @@ pub(crate) fn models(tables: Vec<TableDef>) -> SchemaModel {
     SchemaModel::from_tables(tables).unwrap()
 }
 
-/// The table as introspection returns it: no entity, every constraint named.
+/// The table as introspection returns it: no entity, and every constraint has a name.
 pub(crate) fn introspected(mut t: TableDef) -> TableDef {
     t.entity = None;
     if let Some(pk) = t.primary_key.as_mut() {

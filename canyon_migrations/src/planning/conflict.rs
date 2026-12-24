@@ -1,4 +1,4 @@
-//! Everything that stops a plan, plus the lines a plan shows without stopping.
+//! Everything that stops a plan, and the lines a plan shows without stopping.
 
 use crate::dialect::NAME_TRIES;
 use crate::model::MAX_IDENT_LEN;
@@ -9,7 +9,7 @@ use crate::op::Op;
 use canyon_core::types::SqlType;
 use std::fmt;
 
-/// The `#[canyon_sql::main]` flag that asks the open questions, named by the messages.
+/// The `#[canyon_sql::main]` flag that asks the open questions. The messages name it.
 pub(crate) const ANSWER_FLAG: &str = "--canyon-interactive";
 
 fn names(list: &[Ident]) -> String {
@@ -27,7 +27,7 @@ fn capitalize(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Which limit a column goes over. The numbers are the backend's.
+/// Which limit a column goes over. The numbers are the backend's limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Limit {
@@ -39,27 +39,27 @@ pub enum Limit {
     KeyLength(u32),
     /// The longest `length` of a text column.
     Length(u32),
-    /// The most fractional-second digits.
+    /// The most digits for the fractions of a second.
     Precision(u8),
 }
 
-/// A column type as an error shows it: Canyon's spelling of it for this backend and,
-/// when Canyon maps that type, the Rust field type for it.
+/// A column type the way an error shows it: Canyon's spelling of it for this backend, and
+/// the Rust field type for it when Canyon maps that type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ShownType {
     /// The type as Canyon writes it for this backend (`integer`, `nvarchar(50)`,
-    /// `tinyint(1)`), or as the database reports a type Canyon doesn't map.
+    /// `tinyint(1)`), or as the database shows a type Canyon doesn't map.
     pub(crate) sql: String,
-    /// Canyon's type; `None` for a type Canyon doesn't map.
+    /// Canyon's type. `None` for a type Canyon doesn't map.
     pub(crate) ty: Option<SqlType>,
-    /// The column accepts NULL: the field is an `Option`.
+    /// The column accepts NULL, so the field is an `Option`.
     pub(crate) nullable: bool,
 }
 
 impl ShownType {
-    /// `sql` as the backend writes it, Canyon's type (`None` when Canyon doesn't map
-    /// it), and whether the column accepts NULL.
+    /// `sql` as the backend writes it, Canyon's type (`None` when Canyon doesn't map it),
+    /// and whether the column accepts NULL.
     ///
     /// ```
     /// use canyon_core::types::SqlType;
@@ -96,7 +96,7 @@ impl fmt::Display for ShownType {
     }
 }
 
-/// The attribute a field needs besides its type to get `ty`: its `length`, or a
+/// The attribute a field needs, besides its type, to get `ty`: its `length`, or a
 /// `precision` other than the default.
 fn type_attribute(ty: SqlType) -> Option<String> {
     match ty {
@@ -110,7 +110,7 @@ fn type_attribute(ty: SqlType) -> Option<String> {
     }
 }
 
-/// A desired model that can't be turned into a schema.
+/// A desired model we can't turn into a schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ModelIssue {
@@ -119,7 +119,7 @@ pub enum ModelIssue {
         first: QualifiedName,
         second: QualifiedName,
     },
-    /// Two columns of one table whose names differ only in case.
+    /// Two columns of one table whose names only differ in case.
     ColumnCaseCollision {
         table: QualifiedName,
         first: Ident,
@@ -131,9 +131,10 @@ pub enum ModelIssue {
         target: QualifiedName,
         target_column: Ident,
     },
-    /// A foreign key column whose type isn't the type of the column it references:
-    /// `column_type` is the field's, `target_type` the target's (its field's, or the
-    /// database's column when the target's entity isn't in this run: another crate's).
+    /// A foreign key column whose type isn't the type of the column it points to.
+    /// `column_type` is the field's type, and `target_type` the target's: its field's type,
+    /// or the database column's type when the target's entity isn't in this run (an
+    /// entity of another crate).
     ForeignKeyType {
         table: QualifiedName,
         column: Ident,
@@ -152,7 +153,7 @@ pub enum ModelIssue {
         first: QualifiedName,
         second: QualifiedName,
     },
-    /// Two UNIQUE constraints Canyon names get the same name in one schema.
+    /// Two UNIQUE constraints that Canyon names get the same name in one schema.
     DuplicateUniqueName {
         name: Ident,
         first: QualifiedName,
@@ -171,7 +172,7 @@ pub enum ModelIssue {
         max: u64,
         database: &'static str,
     },
-    /// A key of more than one column whose index entry can be longer than `database` takes.
+    /// A key of more than one column whose index entry can be longer than `database` allows.
     KeyTooLong {
         table: QualifiedName,
         columns: Vec<Ident>,
@@ -184,7 +185,7 @@ pub enum ModelIssue {
         table: QualifiedName,
         column: Ident,
     },
-    /// A schema written like the default one, in another case.
+    /// A schema written like the default one, but in other case.
     SchemaCase {
         schema: Ident,
         default: String,
@@ -326,26 +327,26 @@ impl fmt::Display for ModelIssue {
     }
 }
 
-/// Why Canyon can't drop a foreign key and add it back as it is.
+/// Why Canyon can't drop a foreign key and add it back the same.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NotRestorable {
-    /// It has options Canyon doesn't write (`ON DELETE CASCADE`, `DEFERRABLE`, …).
-    /// `managed`: its table has an entity, so Canyon would add it back without them.
+    /// It has options Canyon doesn't write (`ON DELETE CASCADE`, `DEFERRABLE`, ...).
+    /// `managed` means its table has an entity, so Canyon would add it back without them.
     Options { options: String, managed: bool },
     /// The connection has no right to alter its table.
     NoAlter,
-    /// `target.target_column` changes type, and the key's `column`, on a table Canyon
-    /// doesn't manage, keeps the old one: the database won't take it back. Compared as
-    /// types, so PostgreSQL's `int` key to a `bigint` is refused too, though it would
-    /// take it.
+    /// `target.target_column` changes type, but the key's `column`, on a table Canyon
+    /// doesn't manage, keeps the old type, so the database won't accept the key back. We
+    /// compare the types, so a PostgreSQL `int` key to a `bigint` is refused too, even
+    /// though PostgreSQL would accept it.
     TypeChange {
         column: Ident,
         target: QualifiedName,
         target_column: Ident,
     },
-    /// It points at `target (columns)`, the left part of a key (MySQL 8.0 takes that), and
-    /// MySQL adds a foreign key back only on a whole key, its columns in the same order.
+    /// It points to `target (columns)`, the left part of a key (MySQL 8.0 accepts that), but
+    /// MySQL only adds a foreign key back on a whole key, with its columns in the same order.
     NotOnAWholeKey {
         target: QualifiedName,
         columns: Vec<Ident>,
@@ -353,7 +354,7 @@ pub enum NotRestorable {
 }
 
 /// Something that stops a plan until the user decides or fixes it.
-// Conflicts are few and short-lived: an `Op` inline is simpler than a `Box`.
+// There are few conflicts and they don't live long, so an `Op` inline is simpler than a `Box`
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -368,7 +369,7 @@ pub enum Conflict {
         removed: Vec<ColumnDef>,
         added: Vec<ColumnDef>,
     },
-    /// Renames that take each other's names (a swap, or longer).
+    /// Renames that take each other's names (a swap, or a longer cycle).
     RenameCycle {
         tables: Vec<QualifiedName>,
     },
@@ -377,7 +378,7 @@ pub enum Conflict {
         old: QualifiedName,
         new: QualifiedName,
     },
-    /// A column rename onto the name of a column the table has already.
+    /// A column rename onto the name of a column the table already has.
     ColumnRenameTargetTaken {
         table: QualifiedName,
         old: Ident,
@@ -408,13 +409,13 @@ pub enum Conflict {
         table: QualifiedName,
         columns: Vec<Ident>,
     },
-    /// Rows that share a value block a new UNIQUE constraint.
+    /// Rows with the same value block a new UNIQUE constraint.
     DuplicateUniqueValues {
         table: QualifiedName,
         columns: Vec<Ident>,
     },
-    /// MySQL: rows hold 0 in the column that becomes `AUTO_INCREMENT`, and MySQL gives
-    /// them a new number (or fails when it's taken).
+    /// MySQL: rows have 0 in the column that becomes `AUTO_INCREMENT`, and MySQL gives
+    /// them a new number (or fails when that number is taken).
     ZeroInIdentity {
         table: QualifiedName,
         column: Ident,
@@ -425,62 +426,63 @@ pub enum Conflict {
         column: Ident,
     },
     /// A primary key the plan drops or moves is the target of a foreign key the plan
-    /// keeps (one Canyon doesn't manage): adding the key back would fail.
+    /// keeps (one Canyon doesn't manage). Adding the key back would fail.
     KeyReferenced {
         table: QualifiedName,
         columns: Vec<Ident>,
         referenced_by: QualifiedName,
     },
-    /// The name of a new UNIQUE, and every name Canyon tries after it (`_2_ukey`,
-    /// `_3_ukey`, … up to the identifier limit; up to `_9_ukey` for names cut with a hash),
-    /// are taken in the database: by another key, or by an object the model can't see
-    /// (PostgreSQL: any relation of the schema; SQL Server: any object of the schema; any
-    /// backend: an index of the table).
+    /// The name of a new UNIQUE, and every name Canyon tries after it, are taken in the
+    /// database. Canyon tries `_2_ukey`, `_3_ukey`, ... up to the name length limit, or up
+    /// to `_9_ukey` for names cut with a hash. A name is taken by another key, or by an
+    /// object the model can't see: on PostgreSQL any relation of the schema, on SQL Server
+    /// any object of the schema, and on any backend an index of the table.
     UniqueNameTaken {
         table: QualifiedName,
         name: Ident,
     },
     /// The same for a new foreign key: `name` and every name Canyon tries after it are
-    /// taken by other constraints (PostgreSQL: of the table; SQL Server: any object of
-    /// the schema; MySQL: foreign keys of the database).
+    /// taken by other constraints. On PostgreSQL by constraints of the table, on SQL Server
+    /// by any object of the schema, and on MySQL by foreign keys of the database.
     ForeignKeyNameTaken {
         table: QualifiedName,
         name: Ident,
     },
     /// A UNIQUE constraint the plan drops is the target of a foreign key the plan keeps
-    /// (one Canyon doesn't manage): the database refuses the drop.
+    /// (one Canyon doesn't manage). The database refuses the drop.
     UniqueReferenced {
         table: QualifiedName,
         columns: Vec<Ident>,
         referenced_by: QualifiedName,
     },
-    /// The plan has to drop the foreign key `name` of `table` (to change what it uses)
-    /// and Canyon can't do it safely: see [`NotRestorable`].
+    /// The plan has to drop the foreign key `name` of `table` (to change what it uses),
+    /// and Canyon can't do it safely. See [`NotRestorable`].
     ForeignKeyNotRestorable {
         table: QualifiedName,
         name: Ident,
         reason: NotRestorable,
     },
-    /// MySQL: the plan changes what the foreign key `name` of `referenced_by` points at
-    /// (`columns` of `table`), and the privilege views hid that key: the login has no
-    /// right on `referenced_by`. Found in `INNODB_FOREIGN`; the run would fail halfway.
+    /// MySQL: the plan changes what the foreign key `name` of `referenced_by` points to
+    /// (`columns` of `table`), and the privilege views hid that key, because the login has
+    /// no right on `referenced_by`. We found it in `INNODB_FOREIGN`. The run would fail in
+    /// the middle.
     HiddenForeignKey {
         table: QualifiedName,
         columns: Vec<Ident>,
         name: Ident,
         referenced_by: QualifiedName,
     },
-    /// SQL Server rebuilds `table`, and a foreign key of `referenced_by` points at
-    /// columns that are neither its primary key nor one of its UNIQUE constraints (a
-    /// unique index): the rebuild loses the index and the key can't be added back.
+    /// SQL Server rebuilds `table`, and a foreign key of `referenced_by` points to columns
+    /// that are neither its primary key nor one of its UNIQUE constraints (a unique index).
+    /// The rebuild loses the index, and the key can't be added back.
     RebuildLosesKey {
         table: QualifiedName,
         columns: Vec<Ident>,
         referenced_by: QualifiedName,
     },
-    /// SQL Server rebuilds `table` (a new table, the rows copied), and Canyon's login
-    /// can't read the real values of its masked `columns` (no `UNMASK` on them): the copy
-    /// would keep the masks' values for good.
+    /// SQL Server rebuilds `table` (a new table, with the rows copied), and Canyon's login
+    /// can't read the real values of its masked `columns` (no `UNMASK` on them). The copy
+    /// would keep the masked values for good.
     RebuildCopiesMasks {
         table: QualifiedName,
         columns: Vec<Ident>,
@@ -494,14 +496,15 @@ pub enum Conflict {
         table: QualifiedName,
         estimated_rows: u64,
     },
-    /// The plan drops foreign keys of `table` and adds them back (a rename, a type or key
-    /// change needs it), and MySQL copies the table to add them: more rows than
-    /// `rebuild_confirm_rows`, so it asks first. A key the code adds doesn't ask.
+    /// The plan drops foreign keys of `table` and adds them back (a rename, a type change
+    /// or a key change needs it), and MySQL copies the table to add them. The table has
+    /// more rows than `rebuild_confirm_rows`, so we ask first. A new key from the code
+    /// doesn't ask.
     LargeKeyCopy {
         table: QualifiedName,
         estimated_rows: u64,
     },
-    /// `op` is the op's `describe()` text.
+    /// `op` is the `describe()` text of the op.
     GeneratedColumn {
         table: QualifiedName,
         column: Ident,
@@ -518,7 +521,7 @@ pub enum Conflict {
         generated: Vec<Ident>,
     },
     /// The column's default is a value `to` can't hold, and changing the type writes the
-    /// default again (MySQL refuses it halfway through the plan).
+    /// default again. MySQL would refuse it in the middle of the run.
     DefaultDoesntFit {
         table: QualifiedName,
         column: Ident,
@@ -532,19 +535,19 @@ pub enum Conflict {
         column: Ident,
         op: String,
     },
-    /// The value set in the decisions for the existing rows doesn't fit the column's type.
+    /// The value in the decisions for the existing rows doesn't fit the column's type.
     FillValueType {
         table: QualifiedName,
         column: Ident,
         expected: Logical,
     },
-    /// NULLs block NOT NULL on a column whose type no fill value binds to.
+    /// NULLs block NOT NULL on a column whose type no fill value can be bound to.
     FillByHand {
         table: QualifiedName,
         column: Ident,
         column_type: Logical,
     },
-    /// The planner broke its own rules: a bug, not something the user can decide.
+    /// The planner broke its own rules. It's a bug, not something the user can decide.
     Internal(String),
 }
 
@@ -828,7 +831,7 @@ impl fmt::Display for Conflict {
     }
 }
 
-/// Adds the conflicts of `more` that `out` doesn't have yet.
+/// Adds the conflicts of `more` that aren't in `out` yet.
 pub(crate) fn push_new(out: &mut Vec<Conflict>, more: impl IntoIterator<Item = Conflict>) {
     for c in more {
         if !out.contains(&c) {
@@ -837,7 +840,7 @@ pub(crate) fn push_new(out: &mut Vec<Conflict>, more: impl IntoIterator<Item = C
     }
 }
 
-/// The text `run()` fails with and startup prints.
+/// The text `run()` fails with, and that the startup prints.
 pub(crate) struct ConflictReport<'a> {
     pub(crate) datasource: &'a str,
     pub(crate) conflicts: &'a [Conflict],
@@ -856,7 +859,7 @@ impl fmt::Display for ConflictReport<'_> {
     }
 }
 
-/// `conflicts` as a numbered list, each after an empty line.
+/// `conflicts` as a numbered list, each one after an empty line.
 pub(crate) fn write_numbered(f: &mut fmt::Formatter<'_>, conflicts: &[Conflict]) -> fmt::Result {
     for (i, conflict) in conflicts.iter().enumerate() {
         write!(f, "\n  {}. {conflict}\n", i + 1)?;
@@ -877,8 +880,8 @@ pub enum Info {
     Unmanaged {
         table: QualifiedName,
     },
-    /// `from` was renamed to `to` on a guess from `shared` of its `counted` columns
-    /// besides the key, without asking (`allow_inferred_renames`).
+    /// `from` was renamed to `to` without asking (`allow_inferred_renames`), on a guess
+    /// from `shared` of its `counted` columns besides the key.
     InferredRename {
         from: QualifiedName,
         to: QualifiedName,
@@ -928,43 +931,44 @@ pub enum Warning {
         field: SqlType,
     },
     /// MySQL: the plan changes `tables` in a way a foreign key into them could block, and
-    /// the login can't read `INNODB_FOREIGN` (no `PROCESS`, or, with `no_view`, the server
-    /// has no such table), so the keys of tables it has no right on weren't checked.
+    /// the login can't read `INNODB_FOREIGN` (no `PROCESS`, or with `no_view` the server
+    /// doesn't have that table). So the keys of tables it has no right on weren't checked.
     HiddenKeysUnchecked {
         tables: Vec<QualifiedName>,
         no_view: bool,
     },
-    /// The table `from` ends the run as `to` and loses its grants on the way: a move
-    /// (SQL Server, MySQL), a rename (MySQL), or a rename or move followed by a rebuild
-    /// (SQL Server). With `left_on_old_name` (MySQL) they stay on `from`.
+    /// The table `from` ends the run as `to` and loses its grants on the way. That happens
+    /// on a move (SQL Server, MySQL), a rename (MySQL), or a rename or move followed by a
+    /// rebuild (SQL Server). With `left_on_old_name` (MySQL) they stay on `from`.
     GrantsDontFollow {
         from: QualifiedName,
         to: QualifiedName,
         left_on_old_name: bool,
     },
     /// The plan rebuilds `table` (SQL Server: a new table, the rows copied, the old one
-    /// dropped), and every permission on it goes with the old table, DENY too. A table
-    /// the run also moves or renames gets a `GrantsDontFollow` instead, under its final name.
+    /// dropped), and every permission on it goes away with the old table, DENY too. A
+    /// table the run also moves or renames gets a `GrantsDontFollow` instead, with its
+    /// final name.
     RebuildDropsGrants { table: QualifiedName },
-    /// The plan rebuilds `table` (SQL Server) and the new table has no masks: `columns`
+    /// The plan rebuilds `table` (SQL Server) and the new table has no masks. `columns`
     /// were masked, and every login that can read the table sees their real values until
-    /// the masks are added back. Only when Canyon's login can read those values (it has
-    /// `UNMASK`); otherwise the plan stops (`Conflict::RebuildCopiesMasks`).
+    /// the masks are added back. We only warn when Canyon's login can read those values
+    /// (it has `UNMASK`). Otherwise the plan stops (`Conflict::RebuildCopiesMasks`).
     RebuildDropsMasks {
         table: QualifiedName,
         columns: Vec<Ident>,
     },
-    /// The name Canyon gives a new key of `table` (`wanted`) is taken, so the key gets
-    /// the next free one Canyon tries (`used`: `<table>_<columns>_2_fkey`, `_3_`, …).
+    /// The name Canyon gives a new key of `table` (`wanted`) is taken, so the key gets the
+    /// next free one Canyon tries (`used`: `<table>_<columns>_2_fkey`, `_3_`, ...).
     NameTaken {
         table: QualifiedName,
         wanted: Ident,
         used: Ident,
     },
     /// The plan drops the foreign key `name` of `table` and adds it back, which needs
-    /// `REFERENCES` on `target`, and MySQL's privilege views show none for this login (a
-    /// grant through a role doesn't show, so it may still be there). Without it the add
-    /// fails and the key stays dropped (no transaction).
+    /// `REFERENCES` on `target`, and MySQL's privilege views show none for this login. A
+    /// grant through a role doesn't show, so it may still be there. Without it the add
+    /// fails and the key stays dropped, because there's no transaction.
     NoReferencesGrant {
         table: QualifiedName,
         name: Ident,

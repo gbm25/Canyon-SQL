@@ -1,4 +1,4 @@
-//! MySQL: DDL commits implicitly, so statements run one by one, outside a transaction.
+//! MySQL: DDL commits on its own, so statements run one by one, outside a transaction.
 //! A schema is a database.
 
 use super::fk_name_of;
@@ -17,7 +17,7 @@ use canyon_core::types::SqlType;
 
 type W = DdlWriter<MySql>;
 
-/// 47 characters (the limit is 64), different for each database.
+/// The lock name: 47 characters (the limit is 64), different for each database.
 const LOCK_NAME: &str = "CONCAT('canyon_', LEFT(SHA2(DATABASE(), 256), 40))";
 
 impl DdlDialect for MySql {
@@ -46,7 +46,7 @@ impl DdlDialect for MySql {
     const TEXT_PARAM_TYPES: &'static [&'static str] =
         &["char", "varchar", "tinytext", "text", "mediumtext"];
 
-    // utf8mb4: 4 bytes per character, the length bytes not counted
+    // utf8mb4 takes 4 bytes per character, without counting the length bytes
     fn key_bytes(ty: SqlType) -> u64 {
         match ty {
             SqlType::Bool => 1,
@@ -92,13 +92,13 @@ impl DdlDialect for MySql {
             ("date", _) => SqlType::Date,
             ("time", _) => SqlType::Time { precision },
             ("datetime", _) => SqlType::Timestamp { precision },
-            // text/mediumtext can't hold every String; TIMESTAMP converts time zones
+            // text and mediumtext can't hold every String, and TIMESTAMP converts time zones
             _ => return Logical::Other(native.clone()),
         })
     }
 
-    // Hex: no quote or backslash to escape, so `sql_mode` (NO_BACKSLASH_ESCAPES) can't
-    // change how it reads
+    // Hex has no quote or backslash to escape, so `sql_mode` (NO_BACKSLASH_ESCAPES) can't
+    // change how it's read
     fn text_literal(value: &str) -> String {
         use std::fmt::Write;
         let mut out = String::with_capacity(value.len() * 2 + 12);
@@ -111,7 +111,7 @@ impl DdlDialect for MySql {
     }
 
     // MySQL wants expression defaults in parentheses (`modify` writes CURRENT_TIMESTAMP
-    // bare on a timestamp column)
+    // without them on a timestamp column)
     fn default_sql(w: &mut W, default: &ColumnDefault) {
         match default {
             ColumnDefault::Expr { sql, .. } => w.raw("(").catalog_sql(sql).raw(")"),
@@ -129,9 +129,9 @@ impl DdlDialect for MySql {
                     .raw(" AND TABLE_NAME = ")
                     .param(Param::Text(table.name.as_str().to_owned()));
             }
-            // Index names are per table, foreign key names per database. A foreign key
-            // takes an index of its name that starts with its columns; any other index of
-            // its table with that name refuses it (1061)
+            // Index names are per table, and foreign key names per database. A foreign key
+            // uses an index with its name if the index starts with its columns. Any other
+            // index of its table with that name makes it fail (1061)
             Precheck::NameTaken {
                 schema,
                 table,
@@ -157,13 +157,13 @@ impl DdlDialect for MySql {
                     names_match(w, "INDEX_NAME", names, None);
                     w.raw(" GROUP BY INDEX_NAME");
                     if !columns.is_empty() {
-                        // Column names never differ in case only on MySQL: `=` is right
+                        // On MySQL column names can't only differ in case, so `=` is right
                         w.raw(" HAVING SUM(");
                         for (i, column) in columns.iter().enumerate() {
                             if i > 0 {
                                 w.raw(" OR ");
                             }
-                            // A prefix index (`SUB_PART`) can't back a key
+                            // A foreign key can't use a prefix index (`SUB_PART`)
                             w.raw("(SEQ_IN_INDEX = ")
                                 .number(i + 1)
                                 .raw(" AND SUB_PART IS NULL AND COLUMN_NAME = ")
@@ -182,7 +182,7 @@ impl DdlDialect for MySql {
                     names_match(w, "INDEX_NAME", names, None);
                 }
             }
-            // Never asked: `prepare` keeps it only where a table is rebuilt (SQL Server)
+            // Never asked, because `prepare` only keeps it where a table is rebuilt (SQL Server)
             Precheck::MaskedColumns(_) => {
                 w.raw("SELECT NULL AS name FROM DUAL WHERE FALSE");
             }
@@ -194,9 +194,9 @@ impl DdlDialect for MySql {
                     ") AND FIND_IN_SET('NO_AUTO_VALUE_ON_ZERO', @@SESSION.sql_mode) = 0 AS SIGNED)",
                 );
             }
-            // Direct grants only (global, schema, table, column), the way introspection
-            // reads the right to alter. A grant on any column of the table counts: one on
-            // other columns than the key's misses the warning (the add still fails, 1142)
+            // Only direct grants (global, schema, table, column), like introspection reads
+            // the right to alter. A grant on any column of the table counts, so a grant on
+            // other columns than the key's doesn't get the warning (the add still fails, 1142)
             Precheck::NoReferencesGrant(table) => {
                 let schema = table.schema.as_ref().map_or(default_schema, Ident::as_str);
                 w.raw(
@@ -236,7 +236,7 @@ impl DdlDialect for MySql {
                     max_len,
                 } = p
                 {
-                    // Trailing spaces count: MODIFY refuses to cut them (1265), unlike
+                    // Trailing spaces count, because MODIFY refuses to cut them (1265), unlike
                     // PostgreSQL and SQL Server
                     w.raw("SELECT 1 FROM ")
                         .qualified(table)
@@ -252,7 +252,8 @@ impl DdlDialect for MySql {
         }
     }
 
-    // GET_LOCK names are server-wide: one per database, so two databases migrate at once
+    // GET_LOCK names are for the whole server, so one name per database, and two databases
+    // can migrate at the same time
     fn try_lock() -> Statement {
         let mut w = W::new();
         w.raw("SELECT CAST(GET_LOCK(")
@@ -275,13 +276,13 @@ impl DdlDialect for MySql {
         w.finish_with(true)
     }
 
-    // The pool resets the session when it comes back: the app's connections keep the
-    // server's setting
+    // The pool resets the session when it gets the connection back, so the app's
+    // connections keep the server's setting
     fn fresh_estimates() -> Option<&'static str> {
         Some("SET SESSION information_schema_stats_expiry = 0")
     }
 
-    // Every add copies the table: one ALTER for all of them, one copy
+    // Every add copies the table, so one ALTER for all of them means one copy
     fn add_foreign_keys(
         table: &QualifiedName,
         keys: &[&ForeignKey],
@@ -317,9 +318,9 @@ impl DdlDialect for MySql {
                     .raw(" TO ")
                     .qualified(&renamed);
                 let mut out = vec![w.finish()];
-                // The primary key is always called PRIMARY. Foreign keys can't be renamed:
-                // the plan drops the ones Canyon named before the renames and adds them
-                // back after (`RENAMES_RECREATE_FOREIGN_KEYS`). A UNIQUE is an index;
+                // The primary key is always called PRIMARY. Foreign keys can't be renamed,
+                // so the plan drops the ones Canyon named before the renames and adds them
+                // back after (`RENAMES_RECREATE_FOREIGN_KEYS`). A UNIQUE is an index, and
                 // renaming it doesn't touch the keys that use it
                 for (_, old, new) in followed_by::<Self>(ctx.actual, op) {
                     let mut w = W::new();
@@ -350,7 +351,7 @@ impl DdlDialect for MySql {
                     .raw(" TO ")
                     .ident(to);
                 let mut out = vec![w.finish()];
-                // A UNIQUE Canyon named after the column follows it
+                // A UNIQUE Canyon named after the column follows the column
                 for (_, old, new) in followed_by::<Self>(ctx.actual, op) {
                     let mut w = W::new();
                     w.raw("ALTER TABLE ")
@@ -376,7 +377,7 @@ impl DdlDialect for MySql {
                     .ident(column);
                 one(w)
             }
-            // Only the type: the column keeps the nullability it has now
+            // Only the type, the column keeps the nullability it has now
             Op::AlterColumnType { table, column } => {
                 let (actual_table, actual) = actual_column(ctx, table, &column.name)?;
                 rewritable(actual)?;
@@ -443,7 +444,7 @@ impl DdlDialect for MySql {
                 w.raw("CREATE DATABASE IF NOT EXISTS ").ident(schema);
                 one(w)
             }
-            // Back to the default schema means the connection's own database, by name
+            // Back to the default schema means the connection's own database, by its name
             Op::MoveTable { from, to_schema } => {
                 let target = QualifiedName {
                     schema: Some(
@@ -464,8 +465,8 @@ impl DdlDialect for MySql {
     }
 }
 
-// An unqualified REFERENCES points into the child table's database, not the connection's:
-// a table in another schema names the default one explicitly
+// A REFERENCES without database points into the child table's database, not the
+// connection's, so a table in another schema names the default one explicitly
 fn add_fk(table: &QualifiedName, name: &Ident, key: &ForeignKey, ctx: &Ctx<'_>) -> W {
     add_foreign_key::<MySql>(table, name, key, &fk_target(table, key, ctx))
 }
@@ -501,9 +502,9 @@ pub(crate) const CURRENT_GRANTEE: &str = "CONCAT('''', \
     LEFT(CURRENT_USER(), CHAR_LENGTH(CURRENT_USER()) - CHAR_LENGTH(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)) - 1), \
     '''@''', SUBSTRING_INDEX(CURRENT_USER(), '@', -1), '''')";
 
-// MODIFY restates the whole column: the default, AUTO_INCREMENT (an AUTO_INCREMENT column
-// can't have a default) and the column's `extra` are written again, or MySQL drops them.
-// `column` already has the type it gets (see `restated`)
+// MODIFY writes the whole column again, so we write again the default, AUTO_INCREMENT (an
+// AUTO_INCREMENT column can't have a default) and the column's `extra`, or MySQL drops
+// them. `column` already has its new type (see `restated`)
 fn modify(
     table: &QualifiedName,
     column: &ColumnDef,
@@ -528,16 +529,16 @@ fn modify(
         w.raw(" AUTO_INCREMENT");
     } else {
         match &column.default {
-            // In parentheses they're stored as expressions (`now(6)`, `0x01`): bare where
-            // MySQL takes them, so they read back the same
+            // In parentheses they're stored as expressions (`now(6)`, `0x01`), so we write
+            // them without parentheses where MySQL accepts it, and they read back the same
             Some(ColumnDefault::Expr { sql, .. })
                 if (is_current_timestamp(sql.as_str()) && is_timestamp(&column.ty))
                     || is_bit_value(sql.as_str()) =>
             {
                 w.raw(" DEFAULT ").catalog_sql(sql);
             }
-            // A text, blob or JSON column only takes a default written as an expression
-            // (1101 otherwise): a literal goes in parentheses
+            // A text, blob or JSON column only accepts a default written as an expression
+            // (1101 otherwise), so a literal goes in parentheses
             Some(ColumnDefault::Literal { value, .. }) if takes_expression_default(&column.ty) => {
                 w.raw(" DEFAULT (").literal(value).raw(")");
             }
@@ -561,15 +562,15 @@ fn modify(
     w
 }
 
-/// A `bit` value as MySQL reports it: `b'101'`.
+/// `true` for a `bit` value as MySQL shows it: `b'101'`.
 pub(crate) fn is_bit_value(sql: &str) -> bool {
     sql.strip_prefix("b'")
         .and_then(|v| v.strip_suffix('\''))
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b == b'0' || b == b'1'))
 }
 
-/// A type whose default MySQL only takes as an expression: `longtext` (Canyon's
-/// unbounded text) and the other text, blob and JSON types.
+/// `true` for a type whose default MySQL only accepts as an expression: `longtext`
+/// (Canyon's text without length) and the other text, blob and JSON types.
 fn takes_expression_default(ty: &Logical) -> bool {
     match ty {
         Logical::Known(ty) => matches!(ty, SqlType::Text { max_len: None }),
@@ -588,7 +589,8 @@ fn takes_expression_default(ty: &Logical) -> bool {
     }
 }
 
-/// DATETIME or TIMESTAMP, the only types a bare `CURRENT_TIMESTAMP` default fits.
+/// DATETIME or TIMESTAMP, the only types where a `CURRENT_TIMESTAMP` default without
+/// parentheses fits.
 fn is_timestamp(ty: &Logical) -> bool {
     match ty {
         Logical::Known(ty) => matches!(ty, SqlType::Timestamp { .. }),

@@ -1,9 +1,9 @@
-//! One datasource's run: take the session and the lock, read the database, plan, and
-//! later render and apply the plan (`apply.rs`).
+//! The run of one datasource: take the session and the lock, read the database, plan,
+//! and later turn the plan into SQL and apply it (`apply.rs`).
 //!
-//! Everything up to the plan is read-only, so a run with conflicts on any datasource
-//! changes nothing anywhere. The lock is taken before reading and given back on every
-//! path: by [`Staged::apply_with`] or [`Staged::release`], or by the server when the
+//! Everything up to the plan only reads, so a run with conflicts on any datasource
+//! changes nothing anywhere. We take the lock before reading, and it's always given
+//! back: by [`Staged::apply_with`], by [`Staged::release`], or by the server when the
 //! session's connection goes away.
 
 mod apply;
@@ -35,22 +35,22 @@ use canyon_core::connection::session::Session;
 use canyon_core::error::CanyonError;
 use std::time::{Duration, Instant};
 
-/// How long to wait between two tries for the migration lock.
+/// How long we wait between two tries to take the migration lock.
 const LOCK_RETRY: Duration = Duration::from_millis(500);
 
-/// One datasource, read and planned, still holding its session (and the migration lock,
-/// if it was asked for). Consume it with [`Staged::apply_with`] or [`Staged::release`].
+/// One datasource, read and planned. It still holds its session, and the migration lock
+/// if we asked for it. Finish it with [`Staged::apply_with`] or [`Staged::release`].
 pub struct Staged {
     pub(crate) session: Session,
-    /// What gives the lock back; `None` when no lock was taken.
+    /// The statement that gives the lock back. `None` when no lock was taken.
     pub(crate) unlock: Option<Statement>,
     pub(crate) datasource: String,
-    /// The database as it was read: rendering starts from it.
+    /// The database as we read it. Turning the plan into SQL starts from it.
     pub(crate) catalog: Catalog,
-    /// What the run stores in the snapshot, built once: the model (default schema as
-    /// `None`) and the tighten offers the user said no to.
+    /// What the run stores in the snapshot, built once: the model (with the default
+    /// schema as `None`) and the tighten offers the user said no to.
     pub(crate) doc: SnapshotDoc,
-    /// The newest snapshot, `None` on a first run.
+    /// The newest snapshot. `None` on a first run.
     pub(crate) previous: Option<SnapshotDoc>,
     pub(crate) outcome: Result<Vec<PlannedOp>, Vec<Conflict>>,
     pub(crate) infos: Vec<Info>,
@@ -59,11 +59,11 @@ pub struct Staged {
 
 /// Opens a session on `conn`, takes the migration lock when `lock` is set (waiting up to
 /// `settings.lock_timeout_secs`), reads the database and plans `desired` against it.
-/// Nothing is written. Conflicts don't make it fail: they are in [`Staged::conflicts`].
+/// Nothing is written. Conflicts don't make it fail, they're in [`Staged::conflicts`].
 ///
 /// # Errors
 /// The lock isn't free in time, or reading the database or the snapshot fails. The lock
-/// and the session are given back first.
+/// and the session are given back before it returns.
 pub async fn prepare_one<D: DdlDialect>(
     conn: &DatabaseConnector,
     datasource: &str,
@@ -72,7 +72,7 @@ pub async fn prepare_one<D: DdlDialect>(
     decisions: &Decisions,
     lock: bool,
 ) -> Result<Staged, MigrationError> {
-    // Only a probe stops before the plan
+    // Only a probe stops before the plan, so `None` here is a bug
     stage::<D>(conn, datasource, desired, settings, decisions, lock, false)
         .await?
         .ok_or_else(|| {
@@ -84,13 +84,13 @@ pub async fn prepare_one<D: DdlDialect>(
         })
 }
 
-/// [`prepare_one`] without the lock, that stops as soon as it knows the plan has
-/// something to do (a precheck to run, an op): `None` then, and the session is given
-/// back. A probe never runs a precheck or reads `INNODB_FOREIGN`, so instances that start
-/// at once scan no table without the lock.
+/// [`prepare_one`] without the lock. It stops as soon as it knows the plan has something
+/// to do (a precheck to run, an op), returns `None` and gives the session back. A probe
+/// never runs a precheck or reads `INNODB_FOREIGN`, so instances that start at the same
+/// time don't scan any table without the lock.
 ///
 /// # Errors
-/// As [`prepare_one`].
+/// The same errors as [`prepare_one`].
 pub async fn probe_one<D: DdlDialect>(
     conn: &DatabaseConnector,
     datasource: &str,
@@ -155,14 +155,14 @@ impl Staged {
         self.session.db_type()
     }
 
-    /// No ops, no conflict, and the snapshot already holds this model and these declined
-    /// offers: applying writes nothing.
+    /// No ops, no conflict, and the snapshot already has this model and these declined
+    /// offers. Applying it writes nothing.
     pub(crate) fn is_up_to_date(&self) -> bool {
         matches!(&self.outcome, Ok(ops) if ops.is_empty())
             && self.previous.as_ref() == Some(&self.doc)
     }
 
-    /// Everything that stops this datasource's plan; empty when it can be applied.
+    /// Everything that stops this datasource's plan. Empty when it can be applied.
     pub fn conflicts(&self) -> &[Conflict] {
         match &self.outcome {
             Ok(_) => &[],
@@ -181,8 +181,8 @@ impl Staged {
     /// Gives the lock back and closes the session, without applying anything.
     ///
     /// # Errors
-    /// Unlocking or closing fails. The server frees the lock when the connection
-    /// closes anyway.
+    /// Unlocking or closing fails. The server frees the lock anyway when the connection
+    /// closes.
     pub async fn release(self) -> Result<(), MigrationError> {
         release(self.session, self.unlock, &self.datasource).await
     }
@@ -197,8 +197,9 @@ struct Planned {
     warnings: Vec<Warning>,
 }
 
-/// Read the database and the snapshot, run the prechecks, plan. A `probe` gives `None`
-/// instead of running a precheck or checking hidden keys: the plan has something to do.
+/// Reads the database and the snapshot, runs the prechecks, and plans. A `probe` returns
+/// `None` instead of running a precheck or checking hidden keys, because then the plan
+/// has something to do.
 async fn plan<D: DdlDialect>(
     session: &Session,
     datasource: &str,
@@ -225,7 +226,8 @@ async fn plan<D: DdlDialect>(
     } else {
         None
     };
-    // A table may have left a schema the entities no longer use: read those too
+    // A table may have moved out of a schema the entities don't use anymore, so we read
+    // the schemas of the snapshot too
     if let Some(doc) = &previous {
         let more: Vec<Ident> = (schemas_of(&doc.tables).into_iter())
             .filter(|s| !schemas.contains(s))
@@ -236,11 +238,11 @@ async fn plan<D: DdlDialect>(
             catalog = read(session, datasource, &schemas).await?;
         }
     }
-    // Where the server ignores case, the names read here get the entities' spelling (the
-    // previous snapshot's for a table they no longer have): `player` and `Player` are
-    // one table there, and the plan sees them so
+    // Where the server ignores case, `player` and `Player` are one table. So the names we
+    // read, and the snapshot's names, get the spelling the entities use. A table the
+    // entities don't have anymore gets the snapshot's spelling. The plan then sees one table
     let mut previous_tables = previous.as_ref().map(|doc| doc.tables.clone());
-    // With the default schema left out, as the catalog has it (`dbo.Player` is `player`)
+    // Without the default schema, like the catalog has it (`dbo.Player` is `player`)
     let rules = catalog.names;
     let local = |m: &SchemaModel| normalise(m, &catalog.default_schema).ok();
     if rules != NameRules::default()
@@ -297,7 +299,7 @@ async fn plan<D: DdlDialect>(
         &catalog.default_schema,
         &catalog.existing_schemas,
     );
-    // A precheck only comes with a change
+    // A precheck only comes with a change, so the probe can stop here
     if probe && !prepared.prechecks.is_empty() {
         return Ok(None);
     }
@@ -308,7 +310,7 @@ async fn plan<D: DdlDialect>(
         &catalog.default_schema,
     )
     .await?;
-    // `finalize` only gives them back with a plan
+    // `finalize` only returns the infos and warnings with a plan, so we keep the diff's ones
     let (diff_infos, diff_warnings) = (prepared.diff.infos.clone(), prepared.diff.warnings.clone());
     let declined = carried_declines(previous.as_ref(), &prepared.desired);
     let (outcome, infos, warnings) = match finalize::<D>(
@@ -344,9 +346,10 @@ async fn plan<D: DdlDialect>(
     }))
 }
 
-/// MySQL: the foreign keys `INNODB_FOREIGN` shows into the tables the plan changes, that
-/// the catalog didn't (the login has no right on their table), and that the plan breaks.
-/// Only read when an op could break one; when the login can't read it, a warning instead.
+/// MySQL: the foreign keys into the tables the plan changes that `INNODB_FOREIGN` shows
+/// but the catalog didn't (the login has no right on their table), and that the plan
+/// breaks. We only read it when an op could break one. If the login can't read it, we
+/// return a warning instead.
 async fn hidden_key_conflicts(
     session: &Session,
     datasource: &str,
@@ -389,7 +392,7 @@ async fn read(
         })
 }
 
-/// The schemas a model's tables and foreign keys name, sorted.
+/// The schemas used by a model's tables and foreign keys, sorted.
 fn schemas_of(model: &SchemaModel) -> Vec<Ident> {
     let mut found: Vec<Ident> = (model.tables.values())
         .flat_map(|t| {
@@ -403,8 +406,8 @@ fn schemas_of(model: &SchemaModel) -> Vec<Ident> {
     found
 }
 
-/// The previous snapshot's declines whose column is still in the model, with the type
-/// that was declined: a field changed since gets asked again.
+/// The declined offers of the previous snapshot whose column is still in the model with
+/// the type that was declined. If the field changed since, we ask again.
 fn carried_declines(previous: Option<&SnapshotDoc>, desired: &SchemaModel) -> Vec<Declined> {
     let Some(doc) = previous else {
         return Vec::new();
@@ -420,7 +423,7 @@ fn carried_declines(previous: Option<&SnapshotDoc>, desired: &SchemaModel) -> Ve
         .collect()
 }
 
-/// `infos` without the tighten offers the user said no to before: the note would send
+/// `infos` without the tighten offers the user said no to before. The note would send
 /// them to `--canyon-interactive`, which doesn't ask again.
 fn without_declined_tighten(infos: Vec<Info>, declined: &[Declined]) -> Vec<Info> {
     (infos.into_iter())
@@ -437,10 +440,10 @@ fn without_declined_tighten(infos: Vec<Info>, declined: &[Declined]) -> Vec<Info
         .collect()
 }
 
-/// Canyon's tables the database lacks are created with the plan (phase 3, the phase
-/// of `CreateTable`), but before every other op: no statement runs before the history
-/// table that records it exists. They are never in the desired model, or every run
-/// would see them as new.
+/// Canyon's tables that the database doesn't have are created with the plan, in phase 3
+/// like any `CreateTable`, but before every other op. That way no statement runs before
+/// the history table that records it exists. They're never in the desired model,
+/// otherwise every run would see them as new.
 fn add_canyon_tables(ops: &mut Vec<PlannedOp>, existing: &[String]) -> Result<(), Vec<Conflict>> {
     let tables = canyon_tables()
         .map_err(|e| vec![Conflict::Internal(format!("Canyon's own tables: {e}"))])?;
@@ -458,8 +461,8 @@ fn add_canyon_tables(ops: &mut Vec<PlannedOp>, existing: &[String]) -> Result<()
     Ok(())
 }
 
-/// Tries every [`LOCK_RETRY`] until `timeout_secs` have passed. Never takes the lock
-/// twice: a try that answered 0 took nothing.
+/// Tries every [`LOCK_RETRY`] until `timeout_secs` have passed. It never takes the lock
+/// twice, because a try that answered 0 took nothing.
 async fn take_lock<D: DdlDialect>(
     session: &Session,
     datasource: &str,
@@ -467,7 +470,7 @@ async fn take_lock<D: DdlDialect>(
 ) -> Result<(), MigrationError> {
     let st = D::try_lock();
     let started = Instant::now();
-    // `None`: too far away to count, so no limit
+    // `None` means the deadline is too far away to count, so there's no limit
     let deadline = started.checked_add(Duration::from_secs(timeout_secs));
     loop {
         let taken: i64 = session
@@ -493,13 +496,13 @@ async fn take_lock<D: DdlDialect>(
     }
 }
 
-/// Unlocks (only a lock this session took) and closes the session.
+/// Gives back the lock, only if this session took it, and closes the session.
 async fn release(
     session: Session,
     unlock: Option<Statement>,
     datasource: &str,
 ) -> Result<(), MigrationError> {
-    // What `unlock` answers differs per backend: run it, never decode it
+    // Each backend answers `unlock` with something else, so we run it and never read the answer
     let unlocked = match &unlock {
         Some(st) => session
             .query_rows(&st.sql, &st.query_params())
@@ -512,7 +515,7 @@ async fn release(
     closed.map_err(|source| database(datasource, "closing the session", source))
 }
 
-/// [`release`] on a path that already has an error to return: this one is only logged.
+/// [`release`] when we already have an error to return. A release error is only logged.
 async fn quiet_release(session: Session, unlock: Option<Statement>, datasource: &str) {
     if let Err(error) = release(session, unlock, datasource).await {
         tracing::warn!(datasource, %error, "releasing the migration session failed");
@@ -551,7 +554,7 @@ mod tests {
         let infos = vec![tighten("region"), tighten("name"), unmanaged.clone()];
         let kept = without_declined_tighten(infos, &declined);
         assert_eq!(kept, [tighten("name"), unmanaged]);
-        // Another target type than the declined one is offered
+        // A target type other than the declined one is offered
         let other = Declined {
             column_type: SqlType::Text { max_len: Some(20) },
             ..declined[0].clone()

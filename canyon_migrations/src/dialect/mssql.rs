@@ -1,8 +1,8 @@
-//! SQL Server: one transaction per plan. `IDENTITY` can't be added to or removed from a
-//! column, so identity changes rebuild the table.
+//! SQL Server: one transaction for each plan. `IDENTITY` can't be added to or removed from
+//! a column, so identity changes rebuild the table.
 //!
-//! Every statement goes out as its own `sp_executesql` call: a `SET` inside one is undone
-//! when it returns, so anything that needs a `SET` keeps it in the same statement.
+//! Every statement goes out as its own `sp_executesql` call. A `SET` inside one is undone
+//! when the call returns, so anything that needs a `SET` keeps it in the same statement.
 
 use super::{DdlDialect, DdlWriter, LowerError, TypeSql, fill_column};
 use super::{SNAPSHOT_TABLE, exists_body, length_param, restated, rewritable};
@@ -30,19 +30,19 @@ impl DdlDialect for MsSql {
     const MAX_KEY_LENGTH: Option<u32> = Some(450);
     const MAX_LENGTH: u32 = 4000;
     const MAX_PRECISION: u8 = 7;
-    // Assumes a clustered key (900 bytes); a nonclustered PK takes 1700, so this can stop a key
-    // the server would take when a clustered index already exists.
+    // We assume a clustered key (900 bytes). A nonclustered primary key takes 1700, so this
+    // can stop a key the server would accept when a clustered index already exists.
     const MAX_PRIMARY_KEY_BYTES: Option<u64> = Some(900);
     const MAX_UNIQUE_KEY_BYTES: Option<u64> = Some(1700);
     const KEY_COLUMNS_BLOCK_TYPE_CHANGE: bool = true;
     const UNIQUE_NULLS_DISTINCT: bool = false;
     const REWRITES_COLUMN: bool = true;
     const GENERATED_BLOCKS_BASE_TYPE_CHANGE: bool = true;
-    // The value goes as nvarchar and the server converts it
+    // The value goes as nvarchar, and the server converts it
     const TEXT_PARAM_TYPES: &'static [&'static str] =
         &["char", "varchar", "nchar", "text", "ntext"];
 
-    // nvarchar: 2 bytes per character
+    // nvarchar takes 2 bytes per character
     fn key_bytes(ty: SqlType) -> u64 {
         // time and datetime2 take 3 to 5 bytes for the fraction, plus 3 for the date
         let fraction = |p: u8| match p {
@@ -107,7 +107,7 @@ impl DdlDialect for MsSql {
     fn precheck_sql(w: &mut W, p: &Precheck, default_schema: &str) {
         match p {
             Precheck::RowEstimate(table) => {
-                // heap (0) or clustered index (1): the other indexes repeat the count
+                // Only the heap (0) or the clustered index (1), because the other indexes repeat the count
                 let mut name = W::new();
                 name.qualified(table);
                 w.raw("SELECT CAST(COALESCE(SUM(p.rows), 0) AS BIGINT) FROM sys.partitions p ")
@@ -115,7 +115,7 @@ impl DdlDialect for MsSql {
                     .param(Param::Text(name.into_sql()))
                     .raw(") AND p.index_id IN (0, 1)");
             }
-            // Constraint names are objects of the schema; index names are per table
+            // Constraint names are objects of the schema, and index names are per table
             Precheck::NameTaken {
                 schema,
                 table,
@@ -128,7 +128,7 @@ impl DdlDialect for MsSql {
                     .param(Param::Text(schema.to_owned()))
                     .raw(") AND ");
                 names_match(w, "name", names, None);
-                // A foreign key is no index
+                // A foreign key isn't an index
                 if !foreign_key {
                     let mut quoted = W::new();
                     quoted.qualified(table);
@@ -138,11 +138,11 @@ impl DdlDialect for MsSql {
                     names_match(w, "name", names, None);
                 }
             }
-            // Every masked column, `-` before the name when the login can't read its real
-            // values, `+` when it can. `UNMASK` on the column (2022 and later: granted on
-            // the column, the table, the schema or the database); before 2022 the column
-            // check answers NULL and only the database-wide one exists. db_owner and
-            // sysadmin have it
+            // Every masked column, with `-` before the name when the login can't read its
+            // real values, and `+` when it can. We check `UNMASK` on the column (from 2022 on
+            // it can be granted on the column, the table, the schema or the database).
+            // Before 2022 the column check returns NULL and only the database-wide one
+            // exists. db_owner and sysadmin have it
             Precheck::MaskedColumns(table) => {
                 let mut quoted = W::new();
                 quoted.qualified(table);
@@ -156,7 +156,7 @@ impl DdlDialect for MsSql {
                     .param(Param::Text(quoted))
                     .raw(") ORDER BY c.column_id");
             }
-            // Never asked: `prepare` asks it where adding a key copies the table (MySQL)
+            // Never asked, because `prepare` only asks it where adding a key copies the table (MySQL)
             Precheck::NoReferencesGrant(_) => {
                 w.raw("SELECT CAST(0 AS BIGINT)");
             }
@@ -173,7 +173,7 @@ impl DdlDialect for MsSql {
                     max_len,
                 } = p
                 {
-                    // LEN skips trailing spaces, as ALTER COLUMN does when it shrinks
+                    // LEN skips trailing spaces, like ALTER COLUMN does when the column gets shorter
                     w.raw("SELECT 1 FROM ")
                         .qualified(table)
                         .raw(" WHERE LEN(")
@@ -218,8 +218,8 @@ impl DdlDialect for MsSql {
             Op::CreateTable(table) => one(create_table(table, &table.name, true)?),
             Op::RenameTable { from, to, .. } => {
                 let mut out = vec![sp_rename(object_name(from, None), to.as_str(), None)];
-                // Canyon names constraints after the table: rename them too, or a new
-                // table with the old name collides with them
+                // Canyon names constraints after the table, so we rename them too, or a new
+                // table with the old name would collide with them
                 let renamed = QualifiedName {
                     schema: from.schema.clone(),
                     name: to.clone(),
@@ -258,7 +258,7 @@ impl DdlDialect for MsSql {
                     to.as_str(),
                     Some("COLUMN"),
                 )];
-                // A UNIQUE or a foreign key Canyon named after the column follows it
+                // A UNIQUE or a foreign key Canyon named after the column follows the column
                 for (_, old, new) in followed_by::<Self>(ctx.actual, op) {
                     let constraint = QualifiedName {
                         schema: table.schema.clone(),
@@ -288,7 +288,7 @@ impl DdlDialect for MsSql {
                 out.push(w.finish());
                 Ok(out)
             }
-            // Only the type: the column keeps the nullability it has now
+            // Only the type, the column keeps the nullability it has now
             Op::AlterColumnType { table, column } => {
                 let (_, actual) = actual_column(ctx, table, &column.name)?;
                 rewritable(actual)?;
@@ -327,13 +327,13 @@ impl DdlDialect for MsSql {
             } => rebuild(from, to, column_map),
             Op::AddUnique { table, key } => one(add_unique::<Self>(table, key)),
             Op::DropUnique { table, name } => one(drop_constraint::<Self>(table, name)),
-            // `needs_rebuild`: the planner sends a RebuildTable instead
+            // `needs_rebuild` says so, and the planner sends a RebuildTable instead
             Op::AddIdentity { .. } | Op::DropIdentity { .. } => {
                 Err(LowerError::NotForThisDialect(op.kind()))
             }
             // CREATE SCHEMA must be alone in its batch, so it goes through EXEC. EXEC only
-            // takes literals and variables, hence the variable; QUOTENAME quotes the bound
-            // name, so no name reaches the batch text
+            // takes literals and variables, so we use a variable. QUOTENAME quotes the bound
+            // name, so no name ends up in the batch text
             Op::CreateSchema { schema } => {
                 let mut w = W::new();
                 w.raw("DECLARE @canyon_sql nvarchar(max) = N'CREATE SCHEMA ' + QUOTENAME(")
@@ -343,7 +343,7 @@ impl DdlDialect for MsSql {
                     .raw(") IS NULL EXEC(@canyon_sql)");
                 one(w)
             }
-            // TRANSFER needs the source schema even when it's the default one
+            // TRANSFER needs the source schema, even when it's the default one
             Op::MoveTable { from, to_schema } => {
                 let default = Ident::from_catalog(ctx.default_schema);
                 let source = QualifiedName {
@@ -362,11 +362,11 @@ impl DdlDialect for MsSql {
 }
 
 fn column_def(w: &mut W, column: &ColumnDef, identity: bool) -> Result<(), LowerError> {
-    // A rebuild copies columns read from the database: an unmapped type goes back as the
-    // catalog wrote it. Desired columns are always `Known`
+    // A rebuild copies columns read from the database, so a type Canyon doesn't map goes
+    // back as the catalog wrote it. Desired columns are always `Known`
     let ty = actual_type::<MsSql>(column)?;
     w.ident(&column.name).raw(" ").ty(&ty);
-    // Only a column read from the database has one (a rebuild's copy)
+    // Only a column read from the database has one (in the copy of a rebuild)
     if let Some(collation) = &column.extra.collation {
         w.raw(" COLLATE ").catalog_sql(collation);
     }
@@ -381,8 +381,8 @@ fn column_def(w: &mut W, column: &ColumnDef, identity: bool) -> Result<(), Lower
     Ok(())
 }
 
-// A rebuild's copy goes `with_keys = false`: constraint names are per schema, and the old
-// table holds them until it is dropped
+// The copy of a rebuild uses `with_keys = false`, because constraint names are per schema
+// and the old table has them until it's dropped
 fn create_table(table: &TableDef, name: &QualifiedName, with_keys: bool) -> Result<W, LowerError> {
     let mut w = W::new();
     w.raw("CREATE TABLE ").qualified(name).raw(" (");
@@ -407,8 +407,8 @@ fn create_table(table: &TableDef, name: &QualifiedName, with_keys: bool) -> Resu
     Ok(w)
 }
 
-/// `[schema].[table]` or `[schema].[table].[column]`: `sp_rename` splits its object name
-/// on dots, so every part is quoted. The new name is taken as it is.
+/// `[schema].[table]` or `[schema].[table].[column]`. `sp_rename` splits its object name on
+/// dots, so every part is quoted. The new name is used as it is.
 fn object_name(table: &QualifiedName, column: Option<&Ident>) -> String {
     let mut w = W::new();
     w.qualified(table);
@@ -432,8 +432,8 @@ fn sp_rename(object: String, new_name: &str, kind: Option<&'static str>) -> Stat
     w.finish()
 }
 
-// Without COLLATE a text column falls back to the database collation, so the column's
-// own is written again. `column` already has the type it gets (see `restated`)
+// Without COLLATE a text column falls back to the database collation, so we write the
+// column's own collation again. `column` already has its new type (see `restated`)
 fn alter_column(
     table: &QualifiedName,
     column: &ColumnDef,
@@ -494,12 +494,12 @@ fn rebuild(
         schema: to.name.schema.clone(),
         name: Ident::from_catalog(&format!("{}__canyon_rebuild", to.name.name)),
     };
-    // A computed column would come back as a plain one
+    // A computed column would come back as a plain column
     if let Some(column) = from.columns.iter().find(|c| c.extra.generated) {
         rewritable(column)?;
     }
-    // The copy keeps each column's collation, like it keeps the defaults below, as far as
-    // its type can hold one
+    // The copy keeps each column's collation, like it keeps the defaults below, when its
+    // type can have one
     let mut target = to.clone();
     for (old, new) in column_map {
         if let (Some(old), Some(column)) = (
@@ -513,7 +513,7 @@ fn rebuild(
     }
     let mut out = vec![create_table(&target, &temp, false)?.finish()];
 
-    // ON, the copy and OFF in one statement: a SET doesn't outlive its sp_executesql call
+    // ON, the copy and OFF in one statement, because a SET is undone when its sp_executesql call ends
     let (old_cols, new_cols): (Vec<Ident>, Vec<Ident>) = column_map.iter().cloned().unzip();
     let copies_identity = new_cols.iter().any(|c| to.is_identity(c));
     let mut copy = W::new();
@@ -545,15 +545,15 @@ fn rebuild(
         to.name.name.as_str(),
         None,
     ));
-    // Keys back in the order foreign keys need them: the primary key, then the uniques
-    // (hand-made ones too, under their own names)
+    // The keys come back in the order foreign keys need them: the primary key, then the
+    // UNIQUEs (hand-made ones too, with their own names)
     if let Some(pk) = &to.primary_key {
         out.push(add_primary_key::<MsSql>(&to.name, pk).finish());
     }
     for key in &to.unique_keys {
         out.push(add_unique::<MsSql>(&to.name, key).finish());
     }
-    // The defaults went with the old table; their names are free again now
+    // The defaults went away with the old table, so their names are free again now
     for (old, new) in column_map {
         let default = from.column(old.as_str()).and_then(|c| c.default.as_ref());
         if let Some(default) = default

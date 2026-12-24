@@ -1,22 +1,26 @@
-//! Migrations over every datasource at once: plan, run, or ask and run.
+//! Migrations over every datasource at once: plan, run, or ask and then run.
 //!
-//! Every datasource is read and planned before any of them is written. If one has a
-//! conflict, none gets a statement: only the read-only checks ran. Each session (and its
-//! lock) is given back on every path; a dropped future drops the sessions, and the
-//! server frees their locks.
+//! We read and plan every datasource before we write to any of them. If one has a
+//! conflict, none of them gets a statement, only the read-only checks ran. Each session
+//! and its lock are given back whatever happens. If the future is dropped, the sessions
+//! are dropped too, and the server frees their locks.
 //!
 //! Events through `tracing`:
 //! - `info`: a datasource was applied (run id, statements, time).
 //! - `error`: a statement or one of Canyon's own writes failed (datasource, run id, op).
-//!   The database's message goes to `debug` only, it may quote row values.
-//! - `warn`: giving back a session, or recording the history of a failure, failed.
-//! - `debug`: each statement applied.
+//!   The database's message only goes to `debug`, because it may have row values in it.
+//! - `error`: the prompt of `--canyon-interactive` failed.
+//! - `warn`: giving back a session failed, or writing the history of a failure failed.
+//! - `warn`: after a failed MySQL run, we can't tell which foreign keys it left dropped,
+//!   or can't write the SQL to add one back.
+//! - `warn`: an entity with `#[canyon_entity]` that isn't migrated.
+//! - `debug`: each statement applied, and why `INNODB_FOREIGN` couldn't be read.
 //! - `info` (`warn` when a datasource has a warning): the startup report.
-//! - `warn`, one per warning: the plan's warnings, before a run without a transaction
-//!   (MySQL) starts. The report after it leaves them out.
+//! - `warn`, one per warning: the warnings of the plan, before a run without a
+//!   transaction (MySQL) starts. The report after it doesn't repeat them.
 //!
-//! At startup without a subscriber, the report (only when something was applied or
-//! warned) and the warnings go to stderr. The same for the warnings before a MySQL run,
+//! At startup without a subscriber, the report goes to stderr, but only when something
+//! was applied or there's a warning. The warnings before a MySQL run also go to stderr,
 //! at startup or not.
 
 pub use crate::error::MigrationError;
@@ -34,11 +38,11 @@ use canyon_core::canyon::Canyon;
 use canyon_core::error::CanyonError;
 use std::sync::OnceLock;
 
-// Defined before the modules below: they use it by its plain name
+// Defined before the modules below, because they use it by its plain name
 /// Runs `$body` with `$D` set to the dialect of the backend `$db` (a `DatabaseType`).
 ///
-/// For Canyon's tests. Its `cfg`s are read in the crate that calls it, so that crate
-/// needs the same backend features as this one (Canyon's `tests` crate has them).
+/// For Canyon's tests. Its `cfg`s are checked in the crate that calls it, so that crate
+/// needs the same backend features as this one. Canyon's `tests` crate has them.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! with_dialect {
@@ -75,13 +79,14 @@ pub use targets::{DbIdentity, Target};
 use models::{apply_all, release_all};
 use targets::configured_targets;
 
-/// Rounds of questions `interactive_models` asks while the plan still has conflicts
-/// (new ones can show up when someone else migrates in between) before it gives up.
+/// How many rounds of questions `interactive_models` asks while the plan still has
+/// conflicts, before it gives up. New conflicts can show up if someone else migrates
+/// while we ask.
 #[doc(hidden)]
 pub const MAX_ROUNDS: usize = 5;
 
-/// The crate with `#[canyon_sql::main]`, stored by [`__startup`]: whose entities
-/// [`plan`], [`run`] and [`interactive`] migrate.
+/// The crate with `#[canyon_sql::main]`, stored by [`__startup`]. [`plan`], [`run`] and
+/// [`interactive`] migrate its entities.
 static OWN_CRATE: OnceLock<&'static str> = OnceLock::new();
 
 /// What the migrations would do on every datasource with migrations enabled, for the
@@ -89,7 +94,7 @@ static OWN_CRATE: OnceLock<&'static str> = OnceLock::new();
 ///
 /// # Errors
 /// [`MigrationError::NoEntities`] without `#[canyon_sql::main]` (use [`plan_with`]), and
-/// as [`plan_models`].
+/// the same errors as [`plan_models`].
 #[doc(hidden)]
 pub async fn plan() -> Result<PlanReport, MigrationError> {
     plan_set(OWN_CRATE.get().copied(), &[]).await
@@ -100,13 +105,13 @@ pub async fn plan() -> Result<PlanReport, MigrationError> {
 ///
 /// # Errors
 /// [`MigrationError::NoEntities`] without `#[canyon_sql::main]` (use [`run_with`]), and
-/// as [`run_models`].
+/// the same errors as [`run_models`].
 #[doc(hidden)]
 pub async fn run() -> Result<Report, MigrationError> {
     run_set(OWN_CRATE.get().copied(), &[]).await
 }
 
-/// [`run`], asking on the terminal about the conflicts ([`interactive_models`]).
+/// [`run`], but it asks about the conflicts on the terminal ([`interactive_models`]).
 ///
 /// # Errors
 /// As [`run`] and [`interactive_models`].
@@ -124,7 +129,7 @@ pub async fn plan_with(lists: &[Entities]) -> Result<PlanReport, MigrationError>
     plan_set(None, lists).await
 }
 
-/// [`run`] for exactly the entities in `lists`: for a program without
+/// [`run`] for exactly the entities in `lists`. For a program without
 /// `#[canyon_sql::main]`, or with `at_startup = false`.
 ///
 /// # Errors
@@ -134,12 +139,12 @@ pub async fn run_with(lists: &[Entities]) -> Result<Report, MigrationError> {
     run_set(None, lists).await
 }
 
-/// Called by `#[canyon_sql::main]` before the body: stores `own_crate` for [`run`] & co.,
-/// then migrates the datasources with `at_startup` to the entities of `own_crate`. Only
-/// the first call stores its crate.
+/// `#[canyon_sql::main]` calls it before the body. It stores `own_crate` for [`run`] and
+/// the others, then migrates the datasources with `at_startup` to the entities of
+/// `own_crate`. Only the first call stores its crate.
 ///
-/// A datasource with migrations enabled but `at_startup = false` can still stop it:
-/// every enabled datasource is checked (`configured_targets`).
+/// A datasource with migrations enabled but `at_startup = false` can still stop it,
+/// because we check the configuration of every enabled datasource (`configured_targets`).
 ///
 /// # Errors
 /// As [`run`].
@@ -154,9 +159,10 @@ pub async fn __startup(own_crate: &'static str) -> Result<(), MigrationError> {
     Ok(())
 }
 
-/// The startup report: through `tracing` when a subscriber is set (a `warn` event when a
-/// datasource has a warning, else `info`); else on stderr, like [`warn`], when a
-/// datasource changed something or has a warning ([`startup_text`]).
+/// Shows the startup report. With a `tracing` subscriber it's an event: `warn` when a
+/// datasource has a warning, `info` otherwise. Without one it goes to stderr like
+/// [`warn`], but only when a datasource changed something or has a warning
+/// ([`startup_text`]).
 fn tell_startup(report: &Report) {
     if tracing::dispatcher::has_been_set() {
         if report
@@ -173,9 +179,9 @@ fn tell_startup(report: &Report) {
     }
 }
 
-/// What a startup run without a `tracing` subscriber prints: the whole report when a
-/// datasource applied statements or has a warning, nothing when every one is up to date
-/// (an app starts often; its infos show up again on the next change).
+/// What a startup without a `tracing` subscriber prints: the whole report when a
+/// datasource applied statements or has a warning, and nothing when all of them are up
+/// to date. An app starts often, and its infos show up again on the next change.
 fn startup_text(report: &Report) -> Option<String> {
     let changed = |d: &DatasourceReport| d.statements > 0 || !d.warnings_to_show().is_empty();
     report
@@ -185,11 +191,12 @@ fn startup_text(report: &Report) -> Option<String> {
         .then(|| report.to_string())
 }
 
-/// Called by `#[canyon_sql::main]` instead of [`__startup`] and the body when a flag
-/// asks for a step: stores `own_crate` like [`__startup`], then runs `step` on every
-/// datasource with migrations enabled, `at_startup` or not. Returns what to print.
+/// `#[canyon_sql::main]` calls it instead of [`__startup`] and the body when a flag asks
+/// for a step. It stores `own_crate` like [`__startup`], then runs `step` on every
+/// datasource with migrations enabled, with `at_startup` or not. Returns what to print.
 ///
-/// `--canyon-plan` returns its report also when there are conflicts: it only shows them.
+/// `--canyon-plan` returns its report also when there are conflicts, because it only
+/// shows them.
 ///
 /// # Errors
 /// As [`plan`], [`run`] and [`interactive`].
@@ -219,17 +226,18 @@ pub async fn __on_demand(
     Ok(text)
 }
 
-/// [`run_models`], with a probe without the lock first: when every datasource is up to
-/// date, nothing is locked or written, so instances that start at once don't queue on
-/// the lock. The probe stops at the first datasource with something to do, before any
-/// precheck; then the lock is taken and the plan made, as in [`run_models`].
+/// [`run_models`], but first a probe without the lock. When every datasource is up to
+/// date, nothing is locked or written, so instances that start at the same time don't
+/// wait for each other on the lock. The probe stops at the first datasource with
+/// something to do, before any precheck. Then we take the lock and plan, like
+/// [`run_models`].
 async fn run_unlocked_first(
     targets: &[Target<'_>],
     desired: &[TableDef],
 ) -> Result<Report, MigrationError> {
     if let Some(staged) = probe_all(targets, desired).await? {
         if staged.iter().all(Staged::is_up_to_date) {
-            // Writes nothing: each one only reports and gives its session back
+            // Writes nothing, each one only reports and gives its session back
             return apply_all(staged, &ApplyOptions::default()).await;
         }
         release_all(staged).await;
@@ -237,8 +245,8 @@ async fn run_unlocked_first(
     run_models(targets, desired).await
 }
 
-/// Probes every target in turn ([`probe_one`]). `None` as soon as one has something to
-/// do; the ones probed so far are released then, and on an error.
+/// Probes the targets one by one ([`probe_one`]). Returns `None` as soon as one has
+/// something to do. Then, and also on an error, the ones probed so far are released.
 async fn probe_all(
     targets: &[Target<'_>],
     desired: &[TableDef],
@@ -288,12 +296,12 @@ async fn interactive_set(own_crate: Option<&str>) -> Result<Report, MigrationErr
     interactive_models(&targets, &desired, Box::new(StdinPrompt)).await
 }
 
-/// What every entry point does before a migration session starts: the configuration,
-/// the datasources (only the `at_startup` ones for `startup`) and the entity set. `None`
-/// when no datasource migrates.
+/// What every entry point does before a migration session starts: read the
+/// configuration, pick the datasources (only the `at_startup` ones when `startup`) and
+/// build the set of entities. `None` when no datasource migrates.
 ///
 /// [`MigrationError::NoEntities`] and [`MigrationError::InvalidEntities`] come before any
-/// session, lock or catalog read; `Canyon::init` may have opened the pools by then.
+/// session, lock or catalog read. `Canyon::init` may have opened the pools by then.
 async fn entry(
     own_crate: Option<&str>,
     lists: &[Entities],
@@ -319,8 +327,8 @@ async fn entry(
     Ok(Some((targets, resolved.tables)))
 }
 
-/// The warning for an entity of another crate nobody listed. With `own_crate` (startup,
-/// the flags, `run()`) there is no list to add it to.
+/// The warning for an entity of another crate that nobody listed. With `own_crate`
+/// (startup, the flags, `run()`) there's no list to add it to.
 fn unlisted_warning(path: &str, own_crate: bool) -> String {
     if own_crate {
         format!(
@@ -343,8 +351,8 @@ fn init_failed(source: CanyonError) -> MigrationError {
     }
 }
 
-/// A warning the user must see: through `tracing` when a subscriber is set, else on
-/// stderr (startup runs before `main`'s body could set one).
+/// A warning the user must see. It goes through `tracing` when a subscriber is set, or
+/// else to stderr, because the startup runs before `main`'s body could set one.
 fn warn(text: &str) {
     if tracing::dispatcher::has_been_set() {
         tracing::warn!("{text}");
@@ -405,7 +413,7 @@ mod tests {
         assert!(text.contains("`mysql`: nothing to change"), "{text}");
     }
 
-    /// A warning is printed even when nothing ran; up to date with infos only is quiet.
+    /// A warning is printed even when nothing ran. Up to date with only infos prints nothing.
     #[test]
     fn startup_text_warnings_and_quiet_runs() {
         let warned = Report {
@@ -417,7 +425,7 @@ mod tests {
         };
         assert_eq!(startup_text(&quiet), None);
         assert_eq!(startup_text(&Report::default()), None);
-        // Warnings shown before a MySQL run aren't a reason to print the report again
+        // Warnings already shown before a MySQL run aren't a reason to print the report again
         let mut shown = ds("mysql", 0, 1, 0);
         shown.warnings_shown = true;
         let shown = Report {

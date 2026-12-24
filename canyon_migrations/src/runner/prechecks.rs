@@ -1,6 +1,6 @@
-//! The prechecks of a plan, asked in as few round trips as fit: the cheap counts in one
-//! row, the names in one set of rows, each chunk a single statement. A check that may scan
-//! a table goes alone, so a server's per-statement timeout covers one scan.
+//! The prechecks of a plan, sent in as few round trips as possible: the cheap counts in
+//! one row, the names in one set of rows, each chunk as one statement. A check that may
+//! scan a table goes alone, so a server's per-statement timeout only covers one scan.
 
 use super::database;
 use crate::dialect::{DdlDialect, DdlWriter, MAX_PARAMS};
@@ -11,28 +11,28 @@ use crate::planning::{Precheck, PrecheckResults};
 use canyon_core::connection::contracts::DbConnection;
 use canyon_core::connection::session::Session;
 
-/// Most prechecks in one statement.
+/// The most prechecks we put in one statement.
 const MAX_PRECHECKS: usize = 200;
 
-/// What a batch's statement answers.
+/// What the statement of a batch returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Answer {
-    /// One row, column `i` the count of the batch's precheck `i`. Only checks that read
-    /// the catalog or a row or two.
+    /// One row, where column `i` is the count of precheck `i` of the batch. Only for
+    /// checks that read the catalog or a row or two.
     Counts,
-    /// One precheck that may scan its table, one row of one count: alone, so a
-    /// per-statement timeout (PostgreSQL `statement_timeout`, MySQL `max_execution_time`)
-    /// covers one scan, as when each check was its own query.
+    /// One precheck that may scan its table, answered with one row with one count. It goes
+    /// alone, so a per-statement timeout (PostgreSQL `statement_timeout`, MySQL
+    /// `max_execution_time`) only covers one scan, like when each check was its own query.
     Scan,
-    /// Rows of `k`, the place of a precheck in the batch, and a `name` it found.
+    /// Rows of `k`, the position of a precheck in the batch, and a `name` it found.
     Names,
-    /// One precheck as [`DdlDialect::precheck`] writes it: `MaskedColumns` comes in the
-    /// order of the columns, which a derived table doesn't keep on SQL Server (it takes
-    /// no `ORDER BY` there).
+    /// One precheck, just as [`DdlDialect::precheck`] writes it. `MaskedColumns` must come
+    /// in the order of the columns, and on SQL Server a derived table doesn't keep it,
+    /// because it can't have an `ORDER BY` there.
     Alone,
 }
 
-/// Prechecks asked in one statement.
+/// Prechecks sent in one statement.
 #[derive(Debug)]
 struct Batch<'a> {
     answer: Answer,
@@ -41,7 +41,7 @@ struct Batch<'a> {
 }
 
 /// `prechecks` in batches: every cheap count in as few statements as [`MAX_PRECHECKS`] and
-/// [`MAX_PARAMS`] allow, the same for the name checks, and a scan or `MaskedColumns`
+/// [`MAX_PARAMS`] allow, the same for the name checks, and each scan or `MaskedColumns`
 /// alone. A single precheck over the limits goes in a batch of its own.
 fn batches<'a, D: DdlDialect>(prechecks: &'a [Precheck], default_schema: &str) -> Vec<Batch<'a>> {
     batches_within::<D>(prechecks, default_schema, MAX_PRECHECKS, MAX_PARAMS)
@@ -79,17 +79,17 @@ fn batches_within<'a, D: DdlDialect>(
     out
 }
 
-// Every variant by name: a new precheck has to pick its batch
+// Every variant is named here, so a new precheck has to pick its batch
 fn answer_of(p: &Precheck) -> Answer {
     match p {
         Precheck::MaskedColumns(_) => Answer::Alone,
         Precheck::NameTaken { .. } => Answer::Names,
-        // The catalog, or a row or two
+        // They read the catalog, or a row or two
         Precheck::TableHasRows(_)
         | Precheck::RowCount(_)
         | Precheck::RowEstimate(_)
         | Precheck::NoReferencesGrant(_) => Answer::Counts,
-        // A whole table when no row matches
+        // They read the whole table when no row matches
         Precheck::NonNull { .. }
         | Precheck::HasNulls { .. }
         | Precheck::OutOfRange { .. }
@@ -147,10 +147,10 @@ fn batch<'a, D: DdlDialect>(
     }
 }
 
-/// Every precheck, by the exact value the plan looks it up with: one round trip for the
-/// cheap counts and one for the name checks (more past the batch limits),
-/// plus one per check that may scan a table and one per `MaskedColumns`.
-/// Runs under the migration lock.
+/// The answer to every precheck, keyed by the exact value the plan looks it up with. One
+/// round trip for the cheap counts and one for the name checks (more past the batch
+/// limits), plus one for each check that may scan a table and one for each
+/// `MaskedColumns`. In a run it happens under the migration lock, in a plan without it.
 ///
 /// # Errors
 /// A query fails, or its answer can't be read.
@@ -220,8 +220,8 @@ pub async fn run_prechecks<D: DdlDialect>(
     Ok(found)
 }
 
-/// A failed query as a database error (the stage names the check), an answer that
-/// can't be read as an introspection one.
+/// A failed query becomes a database error (the stage names the check), and an answer we
+/// can't read becomes an introspection error.
 fn failed(datasource: &str, error: IntrospectError) -> MigrationError {
     match error {
         IntrospectError::Query { stage, source } => database(datasource, stage, source),
@@ -241,7 +241,7 @@ mod tests {
         all_prechecks().into_iter().map(|(_, p)| p).collect()
     }
 
-    // Every precheck in its batch, in order, and each kind in one statement
+    // Every precheck is in its batch, in order, and each kind is in one statement
     fn kinds<D: DdlDialect>() -> Vec<(Answer, usize)> {
         let prechecks = all();
         let batches = batches::<D>(&prechecks, "main");
@@ -253,7 +253,7 @@ mod tests {
             .collect()
     }
 
-    // One batch for the cheap counts, one for the names, the rest one each
+    // One batch for the cheap counts, one for the names, and one for each of the rest
     fn assert_one_each(kinds: &[(Answer, usize)]) {
         let shared = kinds
             .iter()
@@ -306,25 +306,25 @@ mod tests {
     fn batches_split_at_the_limits() {
         use crate::test_support::q;
         use canyon_core::query::querybuilder::syntax::dialect::PgDialect;
-        // 1 parameter each: the precheck limit splits first
+        // 1 parameter each, so the limit on prechecks splits first
         let estimate = |i: usize| Precheck::RowEstimate(q(&format!("t{i}")));
         let many: Vec<Precheck> = (0..450).map(estimate).collect();
         let sizes: Vec<usize> = (batches::<PgDialect>(&many, "main").iter())
             .map(|b| b.prechecks.len())
             .collect();
         assert_eq!(sizes, [MAX_PRECHECKS, MAX_PRECHECKS, 50]);
-        // The last parameter of a batch is numbered from its own start
+        // The parameters of each batch are numbered from that batch's start
         let first = &batches::<PgDialect>(&many, "main")[1].statement;
         assert_eq!(first.params.len(), MAX_PRECHECKS);
         assert!(first.sql.contains("$200") && !first.sql.contains("$201"));
 
-        // 1 parameter each, 2 at most: two per batch
+        // 1 parameter each and 2 at most, so two per batch
         let few: Vec<Precheck> = (0..5).map(estimate).collect();
         let sizes: Vec<usize> = (batches_within::<PgDialect>(&few, "main", 10, 2).iter())
             .map(|b| b.prechecks.len())
             .collect();
         assert_eq!(sizes, [2, 2, 1]);
-        // One over the limit goes alone
+        // A precheck over the limit goes alone
         let sizes: Vec<usize> = (batches_within::<PgDialect>(&few[..2], "main", 10, 0).iter())
             .map(|b| b.prechecks.len())
             .collect();

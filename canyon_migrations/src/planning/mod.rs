@@ -32,27 +32,27 @@ use conflict::push_new;
 use diff::name_in_db;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What `prepare` found: the diff, the conflicts so far and the checks to run on the database.
+/// What `prepare` found: the diff, the conflicts so far, and the checks to run on the database.
 #[derive(Debug)]
 pub(crate) struct Prepared {
     pub(crate) diff: DiffOutput,
-    /// From validation, the renames and the diff. Pass them to `finalize` as they are.
+    /// From the validation, the renames and the diff. Pass them to `finalize` as they are.
     pub(crate) conflicts: Vec<Conflict>,
     pub(crate) prechecks: Vec<Precheck>,
-    /// The desired model with the default schema as `None`: write this to the snapshot.
+    /// The desired model with the default schema as `None`. This goes into the snapshot.
     pub(crate) desired: SchemaModel,
-    /// The decisions with the default schema as `None`, as the diff used them. Pass
+    /// The decisions with the default schema as `None`, like the diff used them. Pass
     /// these to `finalize`.
     pub(crate) decisions: Decisions,
 }
 
-/// Validate, resolve the renames and diff. Collects every conflict instead of stopping
-/// at the first, so the report has all of them.
+/// Validates, finds the renames, and compares the models. It collects every conflict
+/// instead of stopping at the first one, so the report has all of them.
 ///
-/// `default_schema` is the connection's (`public`, `dbo`, the MySQL database): a table
-/// in it is the same as one with no schema, in the desired model, the previous one and
-/// the decisions. `existing_schemas` are the ones the database has; the others the
-/// model uses get a `CreateSchema`.
+/// `default_schema` is the connection's (`public`, `dbo`, the MySQL database). A table in
+/// it is the same as one without schema, in the desired model, the previous one and the
+/// decisions. `existing_schemas` are the schemas the database has. The others the model
+/// uses get a `CreateSchema`.
 pub(crate) fn prepare<D: DdlDialect>(
     desired: &SchemaModel,
     actual: &SchemaModel,
@@ -93,8 +93,8 @@ pub(crate) fn prepare<D: DdlDialect>(
     };
     let (renames, from_renames) = resolve(previous.model(), &desired, actual, &decisions);
     let mut diff = diff(&desired, actual, &previous, &renames, &decisions);
-    // Against the tables as this run's moves and renames leave them: a renamed target
-    // keeps its UNIQUEs
+    // We validate against the tables as this run's moves and renames leave them, so a
+    // renamed target still has its UNIQUEs
     let mut conflicts = validate::<D>(&desired, &diff.after_renames);
     conflicts.extend(from_renames);
     let mut missing: Vec<&Ident> = (desired.tables.keys())
@@ -112,9 +112,11 @@ pub(crate) fn prepare<D: DdlDialect>(
         .collect();
     diff.changes.splice(0..0, create);
     push_new(&mut conflicts, std::mem::take(&mut diff.conflicts));
-    // Only where an identity renumbers a 0, and masks only where the table is rebuilt; a
-    // new table's foreign key names can't be taken where they are per table, and a
-    // rename's foreign keys keep their names where they don't follow (MySQL)
+    // Only keep the prechecks this backend needs: `ZeroInKey` where an identity gives a 0
+    // a new number, `MaskedColumns` where the table is rebuilt. Where foreign key names
+    // are per table, a new table's key can't find its name taken. On MySQL a rename
+    // doesn't rename foreign keys (they're dropped and added back), so it doesn't need
+    // the name check for them
     for change in &mut diff.changes {
         let rebuilds = D::needs_rebuild(&change.op);
         let rename = matches!(change.op, Op::RenameTable { .. } | Op::RenameColumn { .. });
@@ -151,12 +153,12 @@ pub(crate) fn prepare<D: DdlDialect>(
     }
 }
 
-/// What the planner reads about a foreign key it may drop and add back where an add
-/// copies the table (MySQL): the rows of its table (a big copy asks first) and whether
-/// the login visibly holds `REFERENCES` on its target, under the name the target has
-/// when the key is added (MySQL's grants stay with a name). The keys are only known
-/// once the plan is, so every key of a table a change touches, on either side, is asked
-/// about; a run with no changes asks nothing.
+/// What the planner needs to know about a foreign key it may drop and add back, where an
+/// add copies the table (MySQL): the rows of its table (a big copy asks first), and if we
+/// can see that the login has `REFERENCES` on its target, under the name the target has
+/// when the key is added (on MySQL grants stay with a name). We only know the keys once
+/// the plan is made, so we ask about every key of a table a change touches, on either
+/// side. A run with no changes asks nothing.
 fn add_back_prechecks(actual: &SchemaModel, diff: &DiffOutput) -> Vec<Precheck> {
     let new_names: BTreeMap<&QualifiedName, &QualifiedName> = (diff.old_names.iter())
         .map(|(new, old)| (old, new))
@@ -192,9 +194,9 @@ fn local(n: &QualifiedName, default_schema: &str) -> QualifiedName {
     }
 }
 
-/// The default schema becomes `None`, in table names and foreign key targets: a table
-/// in it reads the same with or without the schema.
-/// `public.player` and `player` both declared are the same table twice.
+/// The default schema becomes `None`, in table names and in foreign key targets, so a
+/// table in it reads the same with or without the schema. If both `public.player` and
+/// `player` are declared, it's the same table twice.
 pub(crate) fn normalise(
     model: &SchemaModel,
     default_schema: &str,
@@ -209,8 +211,8 @@ pub(crate) fn normalise(
     SchemaModel::from_tables(tables.collect())
 }
 
-/// Schemas written like the default one but in another case: one database would take
-/// them as the default schema, another as a new one.
+/// Schemas written like the default one but in other case. One database would take them
+/// as the default schema, another one as a new schema.
 fn schema_case(model: &SchemaModel, default_schema: &str) -> Vec<Conflict> {
     let mut found: Vec<&Ident> = (model.tables.values())
         .flat_map(|t| {
@@ -241,7 +243,7 @@ fn normalise_decisions(decisions: &Decisions, default_schema: &str) -> Decisions
         .map(|key| {
             let mut key = key.clone();
             key.table = key.table.as_ref().map(l);
-            // A move's target schema
+            // The target schema of a move
             if key.kind == "MoveTable" {
                 key.name = key.name.filter(|s| s.as_str() != default_schema);
             }
@@ -316,7 +318,7 @@ mod tests {
             prepared.conflicts[1],
             Conflict::AmbiguousColumnRename { .. }
         ));
-        // `match` is new: on PostgreSQL its foreign key's name can't be taken
+        // `match` is new, and on PostgreSQL its foreign key's name can't be taken
         assert_eq!(prepared.prechecks, [Precheck::TableHasRows(q("player"))]);
 
         let results = PrecheckResults::from(std::collections::BTreeMap::from([(
@@ -369,7 +371,8 @@ mod tests {
 
     #[test]
     fn a_table_with_and_without_the_default_schema_is_declared_twice() {
-        // Another entity: `from_tables` already rejects one table name twice, not two names
+        // A second entity. `from_tables` only rejects the same name twice, and
+        // `public.player` and `player` are two names
         let mut other = player(None);
         other.entity = Some("Other".into());
         let desired = SchemaModel::from_tables(vec![player(Some("public")), other]).unwrap();
@@ -490,7 +493,7 @@ mod tests {
         );
     }
 
-    /// `details` (`code` with a UNIQUE made by hand) as the database has it, and the
+    /// `details` (with a hand-made UNIQUE on `code`) as the database has it, and the
     /// entities: `Details` on `table` with `column`, and `Entry` with a foreign key to it.
     fn fk_to_a_renamed_target(table: &str, column: &str) -> (SchemaModel, SchemaModel, Previous) {
         let details = |entity: Option<&str>, table: &str, column: &str| {
@@ -558,7 +561,7 @@ mod tests {
 
     #[test]
     fn answers_with_the_default_schema_are_normalised() {
-        // Nothing in common: only the answer makes it a rename
+        // Nothing in common, so only the answer makes it a rename
         let a = TableDef::builder("A", "a")
             .column("x", Int, true)
             .build()
@@ -645,7 +648,7 @@ mod tests {
             }
             crate::test_support::introspected(b.build().unwrap())
         };
-        // `b` points at `a`, `c` at `d`; only `a` changes (renamed to `a2`)
+        // `b` points to `a` and `c` to `d`. Only `a` changes (renamed to `a2`)
         let actual = SchemaModel::from_tables(vec![
             table("a", None),
             table("b", Some("a")),

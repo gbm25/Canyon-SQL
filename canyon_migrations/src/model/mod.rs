@@ -1,4 +1,4 @@
-//! The schema model the migrations work on: what the code wants and what the database has.
+//! The schema model the migrations work with: what the code asks for and what the database has.
 
 mod error;
 mod ident;

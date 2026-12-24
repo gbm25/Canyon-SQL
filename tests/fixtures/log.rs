@@ -1,6 +1,6 @@
-//! Prints Canyon's `warn` and `error` events (or, with `init_info`, `info` too) to
-//! stderr, `WARN <message> <fields>`, so a test can read them. Only what's logged after
-//! `init` shows up.
+//! Prints Canyon's `warn` and `error` events (with `init_info`, also `info`) to stderr as
+//! `WARN <message> <fields>`, so a test can read them. Only what's logged after `init`
+//! shows up.
 
 use std::fmt::{self, Write as _};
 use tracing::field::{Field, Visit};

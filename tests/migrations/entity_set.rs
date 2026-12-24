@@ -1,10 +1,10 @@
-//! Which entities migrate, from a user's point of view: `migrator_app` (no
-//! `#[canyon_sql::main]`) migrates `entity_lib`'s entities through `run_with`, each run
-//! from a temp dir whose `canyon.toml` points at one throwaway database.
+//! Which entities migrate, seen as a user sees it. `migrator_app` has no
+//! `#[canyon_sql::main]` and migrates the entities of `entity_lib` with `run_with`. Each
+//! run starts from a temp dir with a `canyon.toml` that points at one throwaway database.
 //!
-//! `entity_lib`'s schema entities live in `canyon_test_lib_schema`. On MySQL a schema is a
-//! database of the server, outside the test database: these tests take turns and drop it
-//! before and after each run.
+//! The entities of `entity_lib` with a schema live in `canyon_test_lib_schema`. On MySQL
+//! a schema is a database of its own on the server, outside the test database, so these
+//! tests take turns and drop it before and after each run.
 
 use crate::support::migrations::apps::*;
 use crate::support::migrations::*;
@@ -26,8 +26,8 @@ fn warning(path: &str) -> String {
     format!("WARN `{path}` has `#[canyon_entity]` but isn't migrated: list it in `run_with`")
 }
 
-/// `body` on a new database; on MySQL `canyon_test_lib_schema` is dropped before and
-/// after, one test at a time.
+/// Runs `body` on a new database. On MySQL we drop `canyon_test_lib_schema` before and
+/// after, and only one test at a time uses it.
 async fn with_lib_db(
     datasource: &str,
     tag: &str,
@@ -60,9 +60,9 @@ fn statements(stdout: &str, prefix: &str) -> usize {
         .unwrap_or_else(|| panic!("stdout: {stdout}"))
 }
 
-/// `run_with(&[entity_lib::ENTITIES])`: the lib's tables (schema and FK included), not
-/// the app's own `AppOnly`, which is warned about by path. Listing the lib twice is the
-/// same set, the same statements.
+/// `run_with(&[entity_lib::ENTITIES])` creates the lib's tables, with their schema and
+/// foreign key. It doesn't create the app's own `AppOnly`, it warns about it by path.
+/// Listing the lib twice is the same set and runs the same statements.
 async fn run_with_migrates_another_crate(datasource: &str) -> CanyonResult<()> {
     let mut counts = Vec::new();
     for mode in ["run_with", "twice"] {
@@ -95,8 +95,8 @@ async fn run_with_migrates_another_crate(datasource: &str) -> CanyonResult<()> {
 }
 per_backend!(run_with_migrates_another_crate);
 
-/// `run()` with no `#[canyon_sql::main]` and `run_with(&[])`: `NoEntities`, the database
-/// untouched (not even Canyon's tables).
+/// `run()` without `#[canyon_sql::main]`, and `run_with(&[])`, both stop with
+/// `NoEntities`. The database stays empty, not even Canyon's tables are created.
 async fn no_set_is_no_entities(datasource: &str) -> CanyonResult<()> {
     for mode in ["run", "empty"] {
         with_lib_db(datasource, "set_none", async |db, dir| {
@@ -121,8 +121,9 @@ async fn no_set_is_no_entities(datasource: &str) -> CanyonResult<()> {
 }
 per_backend!(no_set_is_no_entities);
 
-/// `run_with(&[entity_lib::PARTIAL])`: only `lib_entity`. The lib's other entities are
-/// registered here (the binary also names `ENTITIES`): warned, never created.
+/// `run_with(&[entity_lib::PARTIAL])` only creates `lib_entity`. The lib's other entities
+/// are registered too, because the binary also names `ENTITIES`. We warn about them and
+/// never create them.
 async fn a_partial_list_migrates_only_its_entities(datasource: &str) -> CanyonResult<()> {
     with_lib_db(datasource, "set_partial", async |db, dir| {
         let app = dir.run_args(MIGRATOR, &["partial"]).await;
@@ -145,8 +146,8 @@ async fn a_partial_list_migrates_only_its_entities(datasource: &str) -> CanyonRe
 }
 per_backend!(a_partial_list_migrates_only_its_entities);
 
-/// The app lists its own entity next to the lib's: all created, no warning for it (only
-/// for `AppClash`, left out).
+/// The app lists its own entity next to the lib's. All of them are created, and the only
+/// warning is for `AppClash`, which isn't listed.
 async fn own_entities_listed_with_the_lib(datasource: &str) -> CanyonResult<()> {
     with_lib_db(datasource, "set_with_app", async |db, dir| {
         let app = dir.run_args(MIGRATOR, &["with_app"]).await;
@@ -166,7 +167,8 @@ async fn own_entities_listed_with_the_lib(datasource: &str) -> CanyonResult<()> 
 }
 per_backend!(own_entities_listed_with_the_lib);
 
-/// Two entities of two lists on one table: `InvalidEntities`, nothing touched.
+/// Two entities from two lists on the same table stop with `InvalidEntities`, and nothing
+/// is touched.
 async fn a_table_listed_twice_stops_the_run(datasource: &str) -> CanyonResult<()> {
     with_lib_db(datasource, "set_clash", async |db, dir| {
         let app = dir.run_args(MIGRATOR, &["clash"]).await;
@@ -203,8 +205,8 @@ async fn plan_with_writes_nothing(datasource: &str) -> CanyonResult<()> {
 }
 per_backend!(plan_with_writes_nothing);
 
-/// What the registry of `migrator_app` holds: the lib's three entities (it names
-/// `ENTITIES`) and its own `AppClash` and `AppOnly`. No database.
+/// What the registry of `migrator_app` has: the lib's three entities, because it names
+/// `ENTITIES`, and its own `AppClash` and `AppOnly`. No database needed.
 #[test]
 fn a_migrator_registers_the_named_lib_and_its_own_crate() {
     let output = std::process::Command::new(MIGRATOR)
@@ -226,10 +228,10 @@ fn a_migrator_registers_the_named_lib_and_its_own_crate() {
     );
 }
 
-/// A binary that names one entity of a lib through `PARTIAL`: the record of what the
-/// linker keeps (design: informational, nothing depends on it; listed or not, the lib's
-/// other entities never migrate). Today all three registrations survive, debug and
-/// release; a failure here means the linker changed, not Canyon.
+/// A binary that names only one entity of a lib, through `PARTIAL`. This test only
+/// records what the linker keeps, nothing depends on it: the lib's other entities never
+/// migrate anyway. Today all three registrations are kept, in debug and release. If it
+/// fails, the linker changed, not Canyon.
 #[test]
 fn a_binary_naming_one_entity_of_a_lib() {
     let output = std::process::Command::new(PARTIAL)

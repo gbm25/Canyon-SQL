@@ -1,5 +1,5 @@
-//! What `#[canyon_entity]` generates with the `migrations` feature: the entity's desired
-//! table (`EntitySchema`), its registration, and the checks the compiler can run.
+//! What `#[canyon_entity]` generates with the `migrations` feature: the table the entity
+//! asks for (`EntitySchema`), its registration, and the checks the compiler can run.
 
 use crate::entity::CanyonEntity;
 use crate::entity_fields::EntityField;
@@ -22,7 +22,7 @@ pub fn is_valid_ident(name: &str) -> bool {
         && name.len() <= MAX_IDENT_LEN
 }
 
-/// Same text as the migrations' `ModelError::InvalidIdent`.
+/// The same text as `ModelError::InvalidIdent` in the migrations.
 fn invalid_ident(name: &str, span: Span) -> TokenStream {
     error(
         span,
@@ -36,7 +36,7 @@ fn error(span: Span, message: &str) -> TokenStream {
     syn::Error::new(span, message).to_compile_error()
 }
 
-/// One backend's limits: the values of its `DdlDialect` consts.
+/// The limits of one backend: the values of its `DdlDialect` consts.
 #[derive(Debug, Clone, Copy)]
 struct Backend {
     name: &'static str,
@@ -68,7 +68,7 @@ const MYSQL: Backend = Backend {
     precision: 6,
 };
 
-/// The limits every enabled backend accepts: the smallest of each.
+/// The limits every enabled backend accepts: the smallest of each one.
 #[derive(Debug, Clone)]
 pub struct BackendLimits {
     pub text_key_needs_length: bool,
@@ -131,7 +131,7 @@ impl BackendLimits {
 }
 
 /// `impl EntitySchema`, the `inventory` registration and the compile-time checks of one
-/// entity. `table` and `schema` come with the span of where they were written.
+/// entity. `table` and `schema` come with the span of the place they were written.
 pub fn schema_tokens(
     entity: &CanyonEntity,
     table: (&str, Span),
@@ -168,7 +168,7 @@ pub fn schema_tokens(
             const TABLE: &'static str = #qualified;
             const PATH: &'static str = ::core::concat!(::core::module_path!(), "::", #entity_name);
             fn table() -> ::core::result::Result<::canyon_sql::migrations::TableDef, ::canyon_sql::migrations::ModelError> {
-                // the path is the struct's identity for renames
+                // The path is how renames know which struct is which
                 ::canyon_sql::migrations::TableDef::builder(<Self as ::canyon_sql::migrations::EntitySchema>::PATH, #table)
                     #schema_call
                     #(#columns)*
@@ -182,7 +182,7 @@ pub fn schema_tokens(
     }
 }
 
-/// The builder calls of one field; its checks go to `checks`.
+/// The builder calls of one field. Its checks go to `checks`.
 fn column_tokens(
     field: &EntityField,
     struct_name: &syn::Ident,
@@ -237,7 +237,8 @@ fn column_tokens(
     let mut out = quote! { .column(#column, #sql, #nullable) };
     if options.unique.is_some() {
         out.extend(quote! { .unique() });
-        // SQL Server takes one NULL in a UNIQUE column, PG and MySQL many
+        // SQL Server only allows one NULL in a UNIQUE column, PostgreSQL and MySQL many,
+        // so an `Option` is refused to keep the same behaviour everywhere
         checks.push(quote_spanned! {ty_span=>
             const _: () = ::core::assert!(!#column_type::NULLABLE, "`unique` can't be on an `Option` field yet");
         });
@@ -315,8 +316,8 @@ fn spanned_literal(mut literal: Literal, span: Span) -> Literal {
     literal
 }
 
-/// `Self::id` means the entity itself; the checks live outside its `impl`, where `Self`
-/// isn't defined.
+/// Turns `Self::id` into the entity's own name, because the checks are outside its
+/// `impl`, where `Self` isn't defined.
 fn self_to_struct(path: &syn::Path, struct_name: &syn::Ident) -> syn::Path {
     let mut path = path.clone();
     if path.leading_colon.is_none()
@@ -337,7 +338,7 @@ mod tests {
         syn::parse2(quote::quote!(#item)).unwrap()
     }
 
-    /// Whitespace-free, so the expected text can be written readably.
+    /// Without whitespace, so the expected text can be written in a readable way.
     fn squash(tokens: impl ToString) -> String {
         tokens
             .to_string()
@@ -456,7 +457,7 @@ mod tests {
     fn player_schema() {
         let out = render(player(), "players", None);
         assert!(out.starts_with(&squash(PLAYER_IMPL)), "{out}");
-        // the checks follow
+        // The checks come after
         let checks = &out[squash(PLAYER_IMPL).len()..];
         for check in [
             r#"const _: () = ::core::assert!(<i32 as ::canyon_sql::core::ColumnType>::SQL.is_integer(), "`primary_key` with autoincrement needs an integer field; use `#[primary_key(autoincremental = false)]`");"#,
@@ -469,7 +470,7 @@ mod tests {
                 "missing {check}\nin {checks}"
             );
         }
-        // Postgres only: no text-key rule
+        // Only PostgreSQL, so no rule for text keys
         assert!(!checks.contains("max_len"), "{checks}");
     }
 
@@ -634,7 +635,7 @@ mod tests {
             )),
             "{out}"
         );
-        // No unique, no `.unique()` and no check
+        // No `unique`, so no `.unique()` and no check
         let plain = render(player(), "players", None);
         assert!(!plain.contains("unique"), "{plain}");
     }

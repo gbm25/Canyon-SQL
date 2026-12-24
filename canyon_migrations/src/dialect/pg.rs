@@ -1,4 +1,4 @@
-//! PostgreSQL: one transaction per plan, identity with `GENERATED ALWAYS`.
+//! PostgreSQL: one transaction for each plan, and identity with `GENERATED ALWAYS`.
 
 use super::names_match;
 use super::restated;
@@ -15,7 +15,7 @@ use canyon_core::types::SqlType;
 
 type W = DdlWriter<PgDialect>;
 
-/// The advisory lock key: "canyon" as a number.
+/// The key of the advisory lock: "canyon" written as a number.
 const LOCK_KEY: i64 = 0x6361_6e79_6f6e;
 
 impl DdlDialect for PgDialect {
@@ -25,7 +25,7 @@ impl DdlDialect for PgDialect {
     const MAX_PRECISION: u8 = 6;
     const GENERATED_BLOCKS_BASE_TYPE_CHANGE: bool = true;
     const FK_NAMES_PER_TABLE: bool = true;
-    // tokio-postgres binds a String to these too
+    // tokio-postgres can bind a String to these too
     const TEXT_PARAM_TYPES: &'static [&'static str] = &["bpchar", "citext"];
 
     fn type_sql(ty: SqlType) -> Result<TypeSql, LowerError> {
@@ -59,12 +59,12 @@ impl DdlDialect for PgDialect {
         })
     }
 
-    // E'…' reads backslashes the same whatever `standard_conforming_strings` says
+    // E'…' reads backslashes the same way, whatever `standard_conforming_strings` says
     fn text_literal(value: &str) -> String {
         format!("E'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
     }
 
-    // An `int2` column rejects both `i32` and `i64`: the cast makes the bound value `bigint`
+    // An `int2` column refuses both `i32` and `i64`, so the cast makes the bound value a `bigint`
     fn bigint_param(w: &mut DdlWriter<Self>, value: i64) {
         w.raw("CAST(")
             .param(Param::BigInt(value))
@@ -74,7 +74,7 @@ impl DdlDialect for PgDialect {
     fn precheck_sql(w: &mut W, p: &Precheck, default_schema: &str) {
         match p {
             Precheck::RowEstimate(table) => {
-                // -1 is "never analyzed"; no row at all is a missing table
+                // -1 means "never analyzed", and no row at all means the table doesn't exist
                 let mut name = W::new();
                 name.qualified(table);
                 w.raw("SELECT CAST(GREATEST(COALESCE((SELECT reltuples FROM pg_catalog.pg_class ")
@@ -82,7 +82,7 @@ impl DdlDialect for PgDialect {
                     .param(Param::Text(name.into_sql()))
                     .raw(")), 0), 0) AS BIGINT)");
             }
-            // A UNIQUE's index is a relation of the schema; constraint names are per table
+            // The index of a UNIQUE is a relation of the schema, and constraint names are per table
             Precheck::NameTaken {
                 schema,
                 table,
@@ -109,11 +109,11 @@ impl DdlDialect for PgDialect {
                     names_match(w, "c.relname", names, Some("text"));
                 }
             }
-            // Never asked: `prepare` keeps it only where a table is rebuilt (SQL Server)
+            // Never asked, because `prepare` only keeps it where a table is rebuilt (SQL Server)
             Precheck::MaskedColumns(_) => {
                 w.raw("SELECT CAST(NULL AS text) AS name WHERE false");
             }
-            // Never asked: `prepare` asks it where adding a key copies the table (MySQL)
+            // Never asked, because `prepare` only asks it where adding a key copies the table (MySQL)
             Precheck::NoReferencesGrant(_) => {
                 w.raw("SELECT CAST(0 AS BIGINT)");
             }
@@ -130,7 +130,7 @@ impl DdlDialect for PgDialect {
                     max_len,
                 } = p
                 {
-                    // trailing spaces don't count: ALTER COLUMN trims them when it shrinks
+                    // Trailing spaces don't count, because ALTER COLUMN cuts them when the column gets shorter
                     w.raw("SELECT 1 FROM ")
                         .qualified(table)
                         .raw(" WHERE pg_catalog.char_length(pg_catalog.rtrim(")
@@ -184,9 +184,9 @@ impl DdlDialect for PgDialect {
                     .raw(" RENAME TO ")
                     .ident(to);
                 let mut out = vec![table.finish()];
-                // Canyon names constraints after the table: rename them too, or a new
-                // table with the old name collides with them. A UNIQUE's index is
-                // renamed with it
+                // Canyon names constraints after the table, so we rename them too, or a new
+                // table with the old name would collide with them. The index of a UNIQUE
+                // is renamed with it
                 let pairs = (renamed_primary_key(ctx.actual_table(from), from, &renamed)
                     .into_iter())
                 .chain(
@@ -223,7 +223,7 @@ impl DdlDialect for PgDialect {
                     .raw(" TO ")
                     .ident(to);
                 let mut out = vec![w.finish()];
-                // A UNIQUE or a foreign key Canyon named after the column follows it
+                // A UNIQUE or a foreign key Canyon named after the column follows the column
                 for (_, old, new) in followed_by::<Self>(ctx.actual, op) {
                     let mut w = W::new();
                     w.raw("ALTER TABLE ")
@@ -249,8 +249,8 @@ impl DdlDialect for PgDialect {
                     .ident(column);
                 one(w)
             }
-            // Only the type: nullability is SetNotNull / DropNotNull. Without COLLATE the
-            // column gets the new type's default collation
+            // Only the type, because nullability goes through SetNotNull and DropNotNull.
+            // Without COLLATE the column gets the default collation of the new type
             Op::AlterColumnType { table, column } => {
                 let ty = desired_type::<Self>(column)?;
                 let mut w = W::new();
@@ -265,8 +265,8 @@ impl DdlDialect for PgDialect {
                 {
                     w.raw(" COLLATE ").catalog_sql(&collation);
                 }
-                // An explicit cast to varchar(n) cuts longer values without a word. Cast
-                // to text and let the column's assignment cast refuse them
+                // An explicit cast to varchar(n) cuts longer values without any error. So we
+                // cast to text and let the column's assignment cast refuse them
                 w.raw(" USING ").ident(&column.name).raw("::");
                 match known(column)? {
                     SqlType::Text { max_len: Some(_) } => w.raw("text"),
@@ -293,7 +293,7 @@ impl DdlDialect for PgDialect {
             }
             Op::AddIdentity { table, column } => {
                 let mut out = Vec::new();
-                // An identity can't be added over a default (a hand-made `serial`)
+                // An identity can't be added to a column with a default (a hand-made `serial`)
                 if ctx
                     .actual_column(table, column)
                     .is_some_and(|(_, c)| c.default.is_some())
@@ -313,9 +313,9 @@ impl DdlDialect for PgDialect {
                     .ident(column)
                     .raw(" ADD GENERATED ALWAYS AS IDENTITY");
                 out.push(add.finish());
-                // The sequence starts at 1: move it past the rows already there. Found by its
-                // internal dependency: pg_get_serial_sequence can return an old `serial`
-                // sequence the column still owns
+                // The sequence starts at 1, so we move it past the rows already there. We
+                // find it by its internal dependency, because pg_get_serial_sequence can
+                // return an old `serial` sequence the column still owns
                 let mut quoted_table = W::new();
                 quoted_table.qualified(table);
                 let mut resync = W::new();
@@ -421,7 +421,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Every function call goes through `pg_catalog.`, and so does `pg_class`.
+    /// Every function call goes through `pg_catalog.`, and `pg_class` too.
     #[test]
     fn precheck_lock_and_snapshot_functions_are_qualified() {
         let mut all: Vec<Statement> = all_prechecks()
@@ -540,7 +540,7 @@ mod tests {
                 "{native:?}"
             );
         }
-        // no precision in the catalog = PostgreSQL's default, 6
+        // No precision in the catalog means PostgreSQL's default, 6
         assert_eq!(
             PgDialect::to_logical(&native("timestamp", None, None)),
             Logical::Known(Timestamp { precision: 6 })

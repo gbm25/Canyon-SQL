@@ -1,4 +1,4 @@
-//! Test data shared by the three dialects' snapshot tests.
+//! Test data the snapshot tests of the three dialects share.
 
 use super::DdlDialect;
 use crate::model::*;
@@ -19,7 +19,7 @@ pub(crate) fn player() -> TableDef {
         .unwrap()
 }
 
-/// `player` as a catalog would report it: real constraint names, native types, one default.
+/// `player` as a catalog would show it: real constraint names, native types, one default.
 pub(crate) fn actual_player(
     raw_int: &str,
     raw_text: &str,
@@ -262,7 +262,7 @@ pub(crate) fn all_ops() -> Vec<(&'static str, Op)> {
     ]
 }
 
-/// A UNIQUE on `columns`, named `name` (as a catalog reports it) or by the dialect.
+/// A UNIQUE on `columns`, named `name` (as a catalog shows it) or named by the dialect.
 pub(crate) fn unique(name: Option<&str>, columns: &[&str]) -> UniqueKey {
     UniqueKey {
         name: name.map(Ident::from_catalog),
@@ -299,9 +299,9 @@ pub(crate) fn rebuild_op() -> Op {
     rebuild_op_from(player())
 }
 
-/// The cases the happy-path fixtures miss: defaults where they get in the way, names
-/// that need quoting, schemas. Each dialect snapshots all of them.
-/// `collation` is a text collation as the dialect's catalog reports it.
+/// The cases the normal fixtures miss: defaults where they get in the way, names that
+/// need quoting, schemas. Each dialect snapshots all of them. `collation` is a text
+/// collation as the dialect's catalog shows it.
 pub(crate) fn edge_cases(
     raw_int: &str,
     raw_text: &str,
@@ -596,8 +596,8 @@ fn with_captain(mut t: TableDef) -> TableDef {
     t
 }
 
-/// `name` with what a catalog reports besides its type: `collation` as the dialect's
-/// catalog names it, and a comment.
+/// `name` with what a catalog shows besides its type: `collation` as the dialect's catalog
+/// names it, and a comment.
 fn with_extras(mut t: TableDef, collation: &str) -> TableDef {
     t.columns[1].extra = ColumnExtra {
         collation: Some(CatalogSql::new(collation)),
@@ -608,7 +608,7 @@ fn with_extras(mut t: TableDef, collation: &str) -> TableDef {
 }
 
 /// `stamp (ts datetime(6) NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6))`
-/// as MySQL reports it (only MySQL has ON UPDATE; the others snapshot it all the same).
+/// as MySQL shows it (only MySQL has ON UPDATE, but the others snapshot it too).
 fn stamp() -> TableDef {
     let mut t = TableDef::builder("Stamp", "stamp")
         .column("ts", SqlType::Timestamp { precision: 6 }, true)

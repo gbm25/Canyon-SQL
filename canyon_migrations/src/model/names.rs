@@ -11,7 +11,7 @@ pub enum Case {
 }
 
 /// How the server compares schema and table names (`tables`) and column names
-/// (`columns`). Read from the database at each run.
+/// (`columns`). We read it from the database on every run.
 ///
 /// ```
 /// use canyon_migrations::model::{Case, NameRules};
@@ -31,8 +31,8 @@ pub struct NameRules {
 }
 
 impl NameRules {
-    /// MySQL: `lower_case_table_names` 0 compares database and table names exactly, 1
-    /// and 2 ignore case. Column names always ignore case.
+    /// MySQL: with `lower_case_table_names` 0, database and table names are compared
+    /// exactly. With 1 and 2 case is ignored. Column names always ignore case.
     pub fn mysql(lower_case_table_names: i64) -> Self {
         let tables = if lower_case_table_names == 0 {
             Case::Exact
@@ -45,7 +45,7 @@ impl NameRules {
         }
     }
 
-    /// SQL Server: the database's collation decides for every name. `_CI` ignores case;
+    /// SQL Server: the database's collation decides for every name. `_CI` ignores case,
     /// `_CS`, `_BIN` and `_BIN2` don't.
     pub fn mssql(collation: &str) -> Self {
         let ignored = (collation.split('_')).any(|part| part.eq_ignore_ascii_case("CI"));
@@ -58,26 +58,26 @@ impl NameRules {
 }
 
 impl NameRules {
-    /// `a` and `b` name the same schema or table on this server.
+    /// `true` if `a` and `b` are the same schema or table on this server.
     #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
     pub(crate) fn same_table(self, a: &str, b: &str) -> bool {
         same(self.tables, a, b)
     }
 
-    /// `a` and `b` name the same column on this server.
+    /// `true` if `a` and `b` are the same column on this server.
     #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
     pub(crate) fn same_column(self, a: &str, b: &str) -> bool {
         same(self.columns, a, b)
     }
 }
 
-/// `name` as a server that ignores case compares it. Every comparison that ignores case
-/// goes through it, so they all agree on what "differs only in case" means.
+/// `name` the way a server that ignores case compares it. Every comparison that ignores
+/// case goes through here, so they all agree on what "only differs in case" means.
 pub(crate) fn fold(name: &str) -> String {
     name.to_lowercase()
 }
 
-/// `a` and `b` are the same name under `case`.
+/// `true` if `a` and `b` are the same name under `case`.
 pub(crate) fn same(case: Case, a: &str, b: &str) -> bool {
     match case {
         Case::Exact => a == b,

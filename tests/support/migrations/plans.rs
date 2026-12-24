@@ -1,6 +1,7 @@
-//! The plan-and-run harness of the UNIQUE and privileges tests: plan or run through a
-//! given connection, check that a plan applies (and reads back as the target) or stops
-//! with given conflicts and changes nothing. Plus the tables both use.
+//! Helpers to plan and run through a given connection, used by the UNIQUE and the
+//! privileges tests. They check that a plan applies and the database reads back as the
+//! target, or that it stops with the given conflicts and changes nothing. Also the
+//! tables both kinds of tests use.
 
 use super::*;
 use crate::support::Backend;
@@ -13,8 +14,8 @@ use canyon_sql::CanyonResult;
 use canyon_sql::connection::{DatabaseConnector, DbConnection};
 use canyon_sql::migrations::{MigrationError, Report, Target, plan_models_with, run_models_with};
 
-/// Runs each statement as written, but `VARCHAR(` becomes `NVARCHAR(` on SQL Server
-/// (what Canyon makes for a text column there).
+/// Runs each statement as written. On SQL Server `VARCHAR(` becomes `NVARCHAR(`, because
+/// that's what Canyon creates for a text column there.
 pub(crate) async fn exec(db: &TestDb, statements: &[&str]) -> CanyonResult<()> {
     for sql in statements {
         let sql = match db.backend() {
@@ -26,8 +27,8 @@ pub(crate) async fn exec(db: &TestDb, statements: &[&str]) -> CanyonResult<()> {
     Ok(())
 }
 
-/// The statement fails because a key refuses the row: a foreign key or UNIQUE / primary
-/// key violation, not any error (a typo, a NOT NULL).
+/// Checks the statement fails because a key refuses the row: a foreign key, UNIQUE or
+/// primary key violation. Any other error (a typo, a NOT NULL) fails the check.
 pub(crate) async fn refused(db: &TestDb, sql: &str) {
     let Err(err) = db.conn().execute(sql, &[]).await else {
         panic!("the database took `{sql}`");
@@ -39,7 +40,7 @@ pub(crate) async fn refused(db: &TestDb, sql: &str) {
             text.contains("violates foreign key constraint")
                 || text.contains("violates unique constraint")
         }
-        // 547 foreign key (or CHECK: Canyon makes none), 2627 / 2601 unique
+        // 547 foreign key (also CHECK, but Canyon makes none), 2627 / 2601 unique
         Backend::Mssql => ["(code: 547,", "(code: 2627,", "(code: 2601,"]
             .iter()
             .any(|c| text.contains(c)),
@@ -49,20 +50,20 @@ pub(crate) async fn refused(db: &TestDb, sql: &str) {
     assert!(by_a_key, "`{sql}` failed, but not on a key: {text}");
 }
 
-/// The decisions a run takes; `allow_destructive` as given.
+/// The default decisions, with `allow_destructive` as given.
 pub(crate) fn decisions(allow_destructive: bool) -> Decisions {
     Decisions::from_config(allow_destructive, Decisions::DEFAULT_REBUILD_CONFIRM_ROWS)
 }
 
-/// `conn` as the datasource `uniques`, destructive changes allowed as `d` says.
+/// `conn` as the only target, called `uniques`. Destructive changes are allowed if `d` allows them.
 pub(crate) fn target_on<'a>(conn: &'a DatabaseConnector, d: &Decisions) -> [Target<'a>; 1] {
     let mut s = settings(5);
     s.allow_destructive = d.allow_destructive;
     [target_of("uniques", conn, s)]
 }
 
-/// The plan's ops (Canyon's own tables left out), or its conflicts, planned through
-/// `conn`, a connection to `db`.
+/// The ops of the plan, or its conflicts, planned through `conn`, a connection to `db`.
+/// We leave out the creation of Canyon's own tables.
 pub(crate) async fn plan_on(
     conn: &DatabaseConnector,
     db: &TestDb,
@@ -103,7 +104,7 @@ pub(crate) async fn run_on(
     report_on(conn, desired, d).await.map(|_| ())
 }
 
-/// [`run_on`], with the run's report.
+/// [`run_on`], returning the report of the run.
 pub(crate) async fn report_on(
     conn: &DatabaseConnector,
     desired: &[TableDef],
@@ -118,7 +119,7 @@ pub(crate) async fn report_on(
     .await
 }
 
-/// [`run_on`], failing on purpose once `fail_after` statements ran.
+/// [`run_on`], but it fails on purpose after `fail_after` statements ran.
 #[cfg(feature = "mysql")]
 pub(crate) async fn run_failing_on(
     conn: &DatabaseConnector,
@@ -134,9 +135,10 @@ pub(crate) async fn run_failing_on(
         .map(|_| ())
 }
 
-/// Plans `want` (`"<phase> <description>"`) through `conn`, a connection to `db`, runs
-/// it, and then plans nothing (the database reads back as the target). Returns the
-/// rendered ops, for checks on their SQL.
+/// Checks the plan through `conn` (a connection to `db`) is `want`, as
+/// `"<phase> <description>"`. Then runs it and checks a second plan has nothing to do,
+/// so the database reads back as the target. Returns the rendered ops, so the test can
+/// check their SQL.
 pub(crate) async fn applies_on(
     conn: &DatabaseConnector,
     db: &TestDb,
@@ -159,8 +161,9 @@ pub(crate) async fn applies_on(
     Ok(ops)
 }
 
-/// The plan and the run through `conn` stop with exactly `want`; read through `db`'s
-/// own connection, the database is unchanged (model, Canyon's tables, their rows).
+/// Checks the plan and the run through `conn` both stop with exactly `want`. Then reads
+/// the database with `db`'s own connection and checks nothing changed: tables, Canyon's
+/// tables and their rows.
 pub(crate) async fn refuses_on(
     conn: &DatabaseConnector,
     db: &TestDb,
@@ -209,11 +212,12 @@ pub(crate) fn t0(with_old: bool) -> TableDef {
 
 pub(crate) const T0: &str = "CREATE TABLE t0 (id_old INT NOT NULL PRIMARY KEY, c0 INT NULL)";
 
-/// `CREATE SCHEMA` for `s1` (a database on MySQL), and how a table of `s1` names `t0`.
+/// The `CREATE SCHEMA` for `s1` (a database on MySQL), and the name a table in `s1` uses
+/// to point at `t0`.
 pub(crate) fn other_schema(db: &TestDb, s1: &str) -> (String, String) {
     let create = match db.backend() {
         Backend::Mysql => format!("CREATE DATABASE {s1}"),
-        // Alone in its batch
+        // CREATE SCHEMA must be alone in its batch, so we wrap it in EXEC
         Backend::Mssql => format!("EXEC('CREATE SCHEMA {s1}')"),
         Backend::Pg => format!("CREATE SCHEMA {s1}"),
     };

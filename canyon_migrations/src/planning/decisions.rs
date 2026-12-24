@@ -3,31 +3,32 @@ use crate::op::{ConfirmKey, Op, Param};
 use canyon_core::connection::datasources::MigrationsConfig;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The answers that turn conflicts into a plan: from `canyon.toml` (`run()`) or from the user (`interactive()`).
+/// The answers that turn conflicts into a plan. They come from `canyon.toml` (`run()`) or
+/// from the user (`interactive()`).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Decisions {
     pub allow_destructive: bool,
-    /// `Op::confirm_key()` of each confirmed op.
+    /// The `Op::confirm_key()` of each confirmed op.
     pub confirmed: BTreeSet<ConfirmKey>,
-    /// Old name to `Some(new name)`, or `None` when it is not a rename.
+    /// Old name to `Some(new name)`, or to `None` when it's not a rename.
     pub table_renames: BTreeMap<QualifiedName, Option<QualifiedName>>,
-    /// (table, old column) to `Some(new name)`, or `None` when it is not a rename.
+    /// (table, old column) to `Some(new name)`, or to `None` when it's not a rename.
     pub column_renames: BTreeMap<(QualifiedName, Ident), Option<Ident>>,
     pub fill_values: BTreeMap<(QualifiedName, Ident), Param>,
     pub tighten: BTreeSet<(QualifiedName, Ident)>,
     pub rebuild_confirm_rows: u64,
-    /// A rename guessed from shared columns applies without asking.
+    /// A rename guessed from shared columns is applied without asking.
     pub allow_inferred_renames: bool,
-    /// Percent (1–100) of an old table's columns besides the key a new table needs to be
-    /// its guessed rename.
+    /// The percent (1–100) of an old table's columns besides the key that a new table
+    /// needs to be a guessed rename of it.
     pub inferred_rename_threshold: u8,
 }
 
 impl Decisions {
     pub const DEFAULT_REBUILD_CONFIRM_ROWS: u64 = 100_000;
 
-    /// The answers a datasource's settings give: nothing asked yet.
+    /// The answers that come from a datasource's settings, before anything is asked.
     pub fn from_settings(settings: &MigrationsConfig) -> Self {
         Self {
             allow_destructive: settings.allow_destructive,
@@ -42,8 +43,8 @@ impl Decisions {
         }
     }
 
-    /// Only `allow_destructive` and `rebuild_confirm_rows` set, every other setting at its
-    /// `canyon.toml` default. A datasource's answers come from [`Self::from_settings`].
+    /// Only `allow_destructive` and `rebuild_confirm_rows` are set, every other setting has
+    /// its `canyon.toml` default. A datasource's answers come from [`Self::from_settings`].
     pub fn from_config(allow_destructive: bool, rebuild_confirm_rows: u64) -> Self {
         Self::from_settings(&MigrationsConfig {
             allow_destructive,
