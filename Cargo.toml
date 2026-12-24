@@ -38,11 +38,11 @@ mysql_common = { workspace = true, optional = true }
 
 
 [workspace.dependencies]
-canyon_core = { version = "0.5.1", path = "canyon_core" }
-canyon_crud = { version = "0.5.1", path = "canyon_crud" }
-canyon_entities = { version = "0.5.1", path = "canyon_entities" }
-canyon_migrations = { version = "0.5.1", path = "canyon_migrations"}
-canyon_macros = { version = "0.5.1", path = "canyon_macros" }
+canyon_core = { version = "0.7.0", path = "canyon_core" }
+canyon_crud = { version = "0.7.0", path = "canyon_crud" }
+canyon_entities = { version = "0.7.0", path = "canyon_entities" }
+canyon_migrations = { version = "0.7.0", path = "canyon_migrations"}
+canyon_macros = { version = "0.7.0", path = "canyon_macros" }
 
 tokio = { version = "1.27.0", features = ["full"]  }
 inventory = "0.3"
@@ -67,7 +67,7 @@ quote = "1.0.47"
 proc-macro2 = "1.0.107"
 
 [workspace.package]
-version = "0.5.1"
+version = "0.7.0"
 edition = "2024"
 authors = ["Alex Vergara<alex.vergara@tuta.io>, Gonzalo Busto Musi<gonzalo.busto@gmail.com>"]
 documentation = "https://zerodaycode.github.io/canyon-book/"

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Year format is defined as: `YYYY-m-d`
 
-## [Unreleased]
+## [0.7.0 - 2026 - 12 - 24]
 
 _Tested on:_
 

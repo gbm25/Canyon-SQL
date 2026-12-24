@@ -23,7 +23,7 @@ Choose at least one backend feature. Canyon has no default SQL backend; this exa
 
 ```toml
 [dependencies]
-canyon_sql = { version = "0.5.1", features = ["postgres"] }
+canyon_sql = { version = "0.7.0", features = ["postgres"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
