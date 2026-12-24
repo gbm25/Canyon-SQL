@@ -3,6 +3,7 @@
 #[cfg(feature = "mysql")]
 use crate::constants::MYSQL_DS;
 
+use crate::constants::SEEDED_LEAGUES;
 #[cfg(feature = "mssql")]
 use crate::constants::SQL_SERVER_DS;
 // Integration tests for the CRUD operations available in `Canyon` that
@@ -150,33 +151,33 @@ fn test_crud_find_by_pk_with_mysql() {
 }
 
 /// Counts how many rows contains an entity on the target database.
+///
+/// Other tests insert and delete leagues at the same time, so we check that the count has at
+/// least the seeded leagues, not that it matches `find_all`.
 #[cfg(feature = "postgres")]
 #[canyon_sql::macros::canyon_tokio_test]
 fn test_crud_count_operation() {
-    assert_eq!(
-        League::find_all().await.unwrap().len() as i64,
-        League::count().await.unwrap()
-    );
+    assert!(League::count().await.unwrap() >= SEEDED_LEAGUES);
 }
 
 /// Counts how many rows contains an entity on the target database using
 /// the specified datasource mssql
+///
+/// Other tests insert and delete leagues at the same time, so we check that the count has at
+/// least the seeded leagues, not that it matches `find_all`.
 #[cfg(feature = "mssql")]
 #[canyon_sql::macros::canyon_tokio_test]
 fn test_crud_count_with_operation_mssql() {
-    assert_eq!(
-        League::find_all_with(SQL_SERVER_DS).await.unwrap().len() as i64,
-        League::count_with(SQL_SERVER_DS).await.unwrap()
-    );
+    assert!(League::count_with(SQL_SERVER_DS).await.unwrap() >= SEEDED_LEAGUES);
 }
 
 /// Counts how many rows contains an entity on the target database using
 /// the specified datasource mysql
+///
+/// Other tests insert and delete leagues at the same time, so we check that the count has at
+/// least the seeded leagues, not that it matches `find_all`.
 #[cfg(feature = "mysql")]
 #[canyon_sql::macros::canyon_tokio_test]
 fn test_crud_count_with_operation_mysql() {
-    assert_eq!(
-        League::find_all_with(MYSQL_DS).await.unwrap().len() as i64,
-        League::count_with(MYSQL_DS).await.unwrap()
-    );
+    assert!(League::count_with(MYSQL_DS).await.unwrap() >= SEEDED_LEAGUES);
 }

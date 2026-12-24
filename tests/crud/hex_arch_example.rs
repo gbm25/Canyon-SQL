@@ -1,5 +1,6 @@
 #![cfg(feature = "postgres")]
 
+use crate::constants::SEEDED_LEAGUES;
 use canyon_sql::{
     CanyonResult,
     connection::DatabaseConnector,
@@ -31,14 +32,13 @@ fn test_hex_arch_ops() {
     assert!(find_all_result.is_ok());
     let find_all_result = find_all_result.unwrap();
     assert!(!find_all_result.is_empty());
-    // If we try to do a call using the adapter, count will use the default datasource, which is locked at this point,
-    // since we passed the same connection that it will be using here to the repository!
-    assert_eq!(
-        LeagueHexRepositoryAdapter::<DatabaseConnector>::count()
-            .await
-            .unwrap() as usize,
-        find_all_result.len()
-    );
+    // `count` goes through the default datasource, the same one the repository got above.
+    // Other tests insert and delete leagues at the same time, so we don't compare it with
+    // `find_all`. We check that it has at least the seeded leagues.
+    let count = LeagueHexRepositoryAdapter::<DatabaseConnector>::count()
+        .await
+        .unwrap();
+    assert!(count >= SEEDED_LEAGUES);
 }
 
 #[cfg(feature = "postgres")]

@@ -7,6 +7,10 @@ pub const SQL_SERVER_DS: &str = "sqlserver_docker";
 #[cfg(feature = "mysql")]
 pub const MYSQL_DS: &str = "mysql_docker";
 
+/// The leagues the fill scripts load on every backend. The CRUD tests only delete leagues
+/// they inserted themselves, so `league` never has fewer rows than this.
+pub const SEEDED_LEAGUES: i64 = 42;
+
 #[cfg(feature = "mssql")]
 pub const SQL_SERVER_CREATE_TABLES: &str = "
 IF OBJECT_ID(N'[dbo].[league]', N'U') IS NULL
